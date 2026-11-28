@@ -10,6 +10,19 @@ from services import stage1_live_pulse as stage1
 
 
 class Stage1LivePulseTests(unittest.TestCase):
+    def setUp(self):
+        stage1._memory_snapshots.clear()
+        stage1._lease_locks.clear()
+        self.turso_read = patch.object(stage1, "read_stage_cache", return_value=None)
+        self.turso_write = patch.object(stage1, "write_stage_cache")
+        self.turso_config = patch.object(stage1, "turso_is_configured", return_value=False)
+        self.turso_read.start()
+        self.turso_write.start()
+        self.turso_config.start()
+        self.addCleanup(self.turso_read.stop)
+        self.addCleanup(self.turso_write.stop)
+        self.addCleanup(self.turso_config.stop)
+
     def test_chunks_deduplicate_and_respect_the_batch_limit(self):
         keys = [f"NSE_EQ|ISIN{index}" for index in range(1001)]
         keys.extend([keys[0], ""])
@@ -124,6 +137,52 @@ class Stage1LivePulseTests(unittest.TestCase):
         self.assertEqual(other_subset["source"], "LIVE_API")
         self.assertEqual(fetch.await_count, 2)
 
+    def test_turso_snapshot_prevents_live_quote_refresh(self):
+        snapshot = {
+            "payload": {"quotes": {"NSE_EQ|ONE": {"last_price": 5.0}}},
+            "fetched_at": stage1.time.time(),
+        }
+        with (
+            patch.object(stage1, "is_indian_market_open", return_value=True),
+            patch.object(stage1, "read_stage_cache", return_value=snapshot),
+            patch.object(
+                stage1,
+                "fetch_live_market_pulse",
+                new=AsyncMock(side_effect=AssertionError("unexpected refresh")),
+            ),
+        ):
+            result = stage1.get_stage1_pulse_cached(
+                instrument_keys=["NSE_EQ|ONE"],
+                access_token="token",
+            )
+
+        self.assertEqual(result["source"], "TURSO_CACHE")
+        self.assertEqual(result["quotes"]["NSE_EQ|ONE"]["last_price"], 5.0)
+
+    def test_expired_turso_snapshot_returns_immediately_for_background_refresh(self):
+        snapshot = {
+            "payload": {"quotes": {"NSE_EQ|ONE": {"last_price": 5.0}}},
+            "fetched_at": stage1.time.time() - stage1.DEFAULT_TTL_SECONDS - 1,
+        }
+        with (
+            patch.object(stage1, "is_indian_market_open", return_value=True),
+            patch.object(stage1, "read_stage_cache", return_value=snapshot),
+            patch.object(
+                stage1,
+                "fetch_live_market_pulse",
+                new=AsyncMock(side_effect=AssertionError("refresh must be deferred")),
+            ),
+        ):
+            result = stage1.get_stage1_pulse_cached(
+                instrument_keys=["NSE_EQ|ONE"],
+                access_token="token",
+                stale_while_revalidate=True,
+            )
+
+        self.assertEqual(result["source"], "STALE_CACHE")
+        self.assertTrue(result["refresh_required"])
+        self.assertEqual(result["quotes"]["NSE_EQ|ONE"]["last_price"], 5.0)
+
     def test_closed_market_uses_the_one_hour_snapshot_ttl(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             db_path = Path(temporary_directory) / "stage1.sqlite3"
@@ -150,7 +209,7 @@ class Stage1LivePulseTests(unittest.TestCase):
         self.assertEqual(result["source"], "CACHE")
         self.assertFalse(result["market_open"])
 
-    def test_sqlite_lease_coalesces_concurrent_session_refreshes(self):
+    def test_process_lease_coalesces_concurrent_session_refreshes(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             db_path = Path(temporary_directory) / "stage1.sqlite3"
             call_count = 0

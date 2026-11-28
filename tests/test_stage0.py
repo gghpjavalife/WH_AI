@@ -1,5 +1,6 @@
 import gzip
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,9 +16,12 @@ class Stage0Tests(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.database = Path(self.temporary_directory.name) / "stage0.sqlite3"
-        self.path_patch = patch.object(stage0, "STAGE0_DB_PATH", self.database)
-        self.path_patch.start()
-        self.addCleanup(self.path_patch.stop)
+        stage0._memory_records.clear()
+        stage0._bootstrap_memory_lease = None
+        stage0._fundamentals_priority.clear()
+        self.turso_patch = patch.object(stage0, "turso_is_configured", return_value=False)
+        self.turso_patch.start()
+        self.addCleanup(self.turso_patch.stop)
         self.addCleanup(self.temporary_directory.cleanup)
 
     def test_upstox_master_is_gunzipped_filtered_and_normalized(self):
@@ -174,7 +178,32 @@ class Stage0Tests(unittest.TestCase):
             stage0.stage0_cache_is_fresh(cached, now=cached["updated_at"] - 1)
         )
 
-    def test_sqlite_lease_allows_only_one_concurrent_bootstrap_refresh(self):
+    def test_bootstrap_refresh_writes_latest_database_timestamp_with_stale_macro(self):
+        existing = {
+            "macro": {"^NSEI": {"close": 200.0}},
+            "macro_updated_at": 1_000.0,
+        }
+        with (
+            patch.object(stage0, "time") as clock,
+            patch.object(stage0, "read_stage0_cache", return_value=existing),
+            patch.object(stage0, "_write_record") as write_record,
+            patch.object(stage0, "enqueue_fundamentals"),
+            patch.object(stage0, "start_fundamentals_worker"),
+        ):
+            clock.time.return_value = 2_000.0
+            stage0._save_bootstrap(
+                [{"symbol": "ABC"}],
+                {"^NSEI": {"close": 300.0}},
+                macro_updated_at=1_000.0,
+            )
+
+        payload = write_record.call_args.args[1]
+        self.assertEqual(payload["updated_at"], 1_000.0)
+        self.assertEqual(payload["universe_updated_at"], 2_000.0)
+        self.assertEqual(write_record.call_args.args[2], 2_000.0)
+        self.assertEqual(payload["macro"], existing["macro"])
+
+    def test_memory_lease_allows_only_one_concurrent_bootstrap_refresh(self):
         first_owner = stage0._acquire_bootstrap_lease()
 
         self.assertIsNotNone(first_owner)
@@ -224,23 +253,113 @@ class Stage0Tests(unittest.TestCase):
         )
         self.assertEqual(stage0.get_fundamentals_status("STOCK9"), "PENDING")
 
+    def test_selected_symbols_are_processed_before_the_rest_of_the_universe(self):
+        stage0.enqueue_fundamentals(
+            [
+                {
+                    "symbol": f"STOCK{i:02d}",
+                    "instrument_key": f"NSE_EQ|ISIN{i:02d}",
+                }
+                for i in range(20)
+            ]
+        )
+        with patch.object(stage0, "start_fundamentals_worker") as start_worker:
+            queued = stage0.prioritize_fundamentals(
+                ["STOCK19.NS", "STOCK18"]
+            )
+
+        batch = stage0._next_fundamentals_batch()
+
+        self.assertEqual(queued, 2)
+        self.assertEqual(
+            batch[:2],
+            [
+                ("STOCK19", "NSE_EQ|ISIN19"),
+                ("STOCK18", "NSE_EQ|ISIN18"),
+            ],
+        )
+        self.assertEqual(
+            stage0._read_record("fundamentals:STOCK19")["instrument_key"],
+            "NSE_EQ|ISIN19",
+        )
+        start_worker.assert_called_once_with()
+
     def test_completed_fundamentals_are_requeued_after_their_refresh_ttl(self):
         stage0.enqueue_fundamentals([{"symbol": "ABC"}])
         batch = stage0._next_fundamentals_batch()
         stage0._save_fundamentals_batch(batch, {"ABC.NS": {}})
-        connection = stage0._connect()
+        record = stage0._read_record("fundamentals:ABC")
+        record["last_updated"] = (
+            stage0.time.time() - stage0.FUNDAMENTALS_TTL_SECONDS - 1
+        )
+        stage0._write_record("fundamentals:ABC", record)
+
+        self.assertEqual(stage0.enqueue_fundamentals([{"symbol": "ABC"}]), 1)
+        self.assertEqual(stage0.get_fundamentals_status("ABC"), "PENDING")
+        self.assertIsNone(stage0.get_fundamental_snapshot("ABC"))
+
+    def test_enqueue_does_not_reset_active_fundamentals_work_or_retry_backoff(self):
+        now = stage0.time.time()
+        stage0._write_record(
+            "fundamentals:ACTIVE",
+            {
+                "symbol": "ACTIVE",
+                "status": "IN_PROGRESS",
+                "lease_until": now + 300,
+                "lease_owner": "active-worker",
+            },
+            now,
+        )
+        stage0._write_record(
+            "fundamentals:RETRY",
+            {
+                "symbol": "RETRY",
+                "status": "PENDING",
+                "retry_after": now + 60,
+                "error": "Provider backoff",
+            },
+            now,
+        )
+
+        queued = stage0.enqueue_fundamentals(
+            [{"symbol": "ACTIVE"}, {"symbol": "RETRY"}]
+        )
+
+        self.assertEqual(queued, 0)
+        active = stage0._read_record("fundamentals:ACTIVE")
+        retry = stage0._read_record("fundamentals:RETRY")
+        self.assertEqual(active["lease_owner"], "active-worker")
+        self.assertEqual(active["status"], "IN_PROGRESS")
+        self.assertEqual(retry["retry_after"], now + 60)
+        self.assertEqual(retry["error"], "Provider backoff")
+
+    def test_fundamental_reads_retain_values_from_the_previous_local_cache(self):
+        connection = sqlite3.connect(self.database)
         try:
             connection.execute(
-                "UPDATE fundamentals_queue SET last_updated = ? WHERE symbol = 'ABC'",
-                (stage0.time.time() - stage0.FUNDAMENTALS_TTL_SECONDS - 1,),
+                "CREATE TABLE fundamentals_queue ("
+                "symbol TEXT PRIMARY KEY, status TEXT, data_json TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO fundamentals_queue(symbol, status, data_json) "
+                "VALUES(?, ?, ?)",
+                ("ABC", "COMPLETED", '{"summaryProfile":{"sector":"Energy"}}'),
             )
             connection.commit()
         finally:
             connection.close()
 
-        self.assertEqual(stage0.enqueue_fundamentals([{"symbol": "ABC"}]), 1)
-        self.assertEqual(stage0.get_fundamentals_status("ABC"), "PENDING")
-        self.assertIsNone(stage0.get_fundamental_snapshot("ABC"))
+        with (
+            patch.object(stage0, "turso_is_configured", return_value=True),
+            patch.object(stage0, "read_fundamental_records", return_value=[]),
+            patch.object(stage0, "LEGACY_STAGE0_DB_PATH", self.database),
+        ):
+            fundamentals = stage0.get_fundamental_snapshots(["ABC", "MISSING"])
+
+        self.assertEqual(
+            fundamentals,
+            {"ABC": {"summaryProfile": {"sector": "Energy"}}},
+        )
 
     def test_rate_limited_batch_is_returned_to_resumable_queue(self):
         stage0.enqueue_fundamentals([{"symbol": "ABC"}])
@@ -258,14 +377,9 @@ class Stage0Tests(unittest.TestCase):
         self.assertEqual(stage0.get_fundamentals_status("ABC"), "PENDING")
         self.assertIsNone(stage0.get_fundamental_snapshot("ABC"))
         self.assertEqual(sleeps, [stage0.RATE_LIMIT_PAUSE_SECONDS])
-        connection = stage0._connect()
-        try:
-            row = connection.execute(
-                "SELECT retry_after FROM fundamentals_queue WHERE symbol = 'ABC'"
-            ).fetchone()
-        finally:
-            connection.close()
-        self.assertGreater(row["retry_after"], stage0.time.time())
+        record = stage0._read_record("fundamentals:ABC")
+        self.assertGreater(record["retry_after"], stage0.time.time())
+        self.assertFalse(self.database.exists())
 
     def test_scanner_master_deduplicates_isin_and_prefers_nse(self):
         frame = stage0.universe_frame(
@@ -293,7 +407,7 @@ class Stage0Tests(unittest.TestCase):
             frame["Instrument_Key"].tolist(), ["NSE_EQ|INE000A01001"]
         )
 
-    def test_browser_bridge_uses_separate_indexeddb_and_small_localstorage_keys(self):
+    def test_stage0_browser_storage_bridge_is_removed(self):
         component_path = (
             Path(__file__).parents[1]
             / "src"
@@ -304,11 +418,9 @@ class Stage0Tests(unittest.TestCase):
         )
         component = component_path.read_text(encoding="utf-8")
 
-        self.assertIn('const STAGE0_DB_NAME = "GGHP_LocalStore"', component)
-        self.assertIn('const STAGE0_STORE = "stage0_cache"', component)
-        self.assertIn('localStorage.setItem("gghp_stage0_epoch"', component)
-        self.assertIn('localStorage.setItem("gghp_macro_anchors"', component)
-        self.assertIn("key: \"universe_master\"", component)
+        self.assertNotIn("localStorage", component)
+        self.assertNotIn("stage0_hydrate", component)
+        self.assertNotIn("GGHP_LocalStore", component)
 
 
 if __name__ == "__main__":

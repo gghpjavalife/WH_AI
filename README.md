@@ -7,8 +7,9 @@ AI-assisted insights and deterministic JEV risk guardrails.
 
 Install the project dependencies, configure credentials and optional runtime
 settings in the project-root `.env` file, then start Streamlit. Streamlit runs
-use browser IndexedDB for durable application data; no database key or server
-database setup is needed for this runtime.
+use browser IndexedDB for per-device settings and OAuth state. The selected-
+universe market-data cache uses Turso when configured; local runtime features
+continue to work with the existing server-side cache when Turso is unavailable.
 
 ```powershell
 uv sync
@@ -49,12 +50,11 @@ limits; context snapshots retain their original timestamps and may be stale.
 
 ## Stage 0 market-data hydration
 
-At session start, the browser checks a 12-hour Stage 0 cache before the server
-contacts any upstream provider. The epoch and five macro anchors
-(`^INDIAVIX`, `^NSEI`, `INR=X`, `BZ=F`, and `GC=F`) occupy only two small
-`localStorage` entries; the Upstox NSE/BSE equity master is stored in the
-separate `GGHP_LocalStore` IndexedDB database. A stale or empty browser cache
-uses the shared server snapshot when available, then a background refresh
+When a universe is selected, the pipeline checks the Stage 0 server snapshot
+and its matching Turso selection cache; selections are cached in Turso for
+12 hours. No universe,
+quote, technical-screen, or enrichment data is stored in browser localStorage
+or IndexedDB. A stale or empty cache triggers a background refresh that
 downloads Upstox's compressed
 [instrument master](https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz)
 and a five-day Yahoo Finance macro batch. Scanners prefer this cached master;
@@ -63,16 +63,26 @@ issuing uncoordinated exchange-list requests.
 
 The app is Streamlit rather than an HTTP API service, so bootstrap is an
 in-process background operation coordinated across sessions and server
-processes by a SQLite lease; it does not add a `/api/stage0/bootstrap` route.
-The SQLite database also persists the fundamentals queue and per-symbol
-snapshots. Fundamentals run in batches of 15, with 2.5–4.5 seconds of jitter
+processes by a Turso lease; it does not add a `/api/stage0/bootstrap` route.
+Turso also persists the fundamentals queue and per-symbol snapshots.
+Fundamentals run in batches of 15, with 2.5–4.5 seconds of jitter
 between successful batches, and resume after restarts. A provider HTTP 429
 returns the batch to `PENDING` and pauses the worker for 60 seconds. Set
-`STAGE0_CACHE_PATH` to a persistent local-volume path if the deployment does
-not preserve files across restarts. Browser and server caches are local to
-their respective browser or app deployment; the app does not upload browser
-cache data to another user's storage. Completed fundamentals are eligible for
-refresh after seven days.
+Completed fundamentals are eligible for refresh after seven days.
+
+Configure `TURSO_PRIMARY_DB_URL` and `TURSO_AUTH_TOKEN` in the project-root
+`.env` to enable shared Turso storage. The stage tables are named
+`equity_universe`, `equity_live_pulse`, `equity_technical_screen`, and
+`equity_stock_enrichment`. Operational data uses separate business tables:
+`equity_fundamentals`, `daily_equity_history`, `equity_pipeline_leases`, and
+`equity_ai_theses`. Tables are created on demand, reads respect freshness
+windows, and writes upsert silently; database failures are logged without
+interrupting live processing. No pipeline data is persisted in a local SQLite
+file; without Turso configuration, fallback is process memory only.
+Timestamp values remain in their existing columns and are stored as readable
+IST ISO date-times (for example, `2026-11-28 19:33:08.609+05:30`). Existing
+epoch values are converted when each cache table is initialized; Python cache
+APIs continue to expose timestamps as epoch seconds.
 
 Stage 0 reduces repeated bootstrap traffic; public providers can still throttle
 requests, so it cannot guarantee zero HTTP 429 responses. The instrument master
@@ -91,14 +101,18 @@ concurrent batches, staggered starts, and bounded handling for 429 and server
 errors. Quotes include OHLCV, average price/VWAP, top-level bid/ask prices and
 sizes, circuit limits, and a circuit-lock flag.
 
-`get_stage1_pulse_cached` uses the Stage 0 SQLite path by default, with a
-subset-specific snapshot and SQLite refresh lease to avoid duplicate calls
-during Streamlit reruns or concurrent sessions. It also uses
-`st.session_state` when called inside a Streamlit session; callers outside
-Streamlit can pass a mutable mapping explicitly or rely on SQLite alone.
+`get_stage1_pulse_cached` reads and upserts a subset-specific Turso snapshot
+when configured, using process memory when Turso is unavailable and a Turso
+lease to avoid duplicate calls across concurrent server processes.
+It also uses `st.session_state` when called inside a Streamlit session; callers
+outside Streamlit can pass a mutable mapping explicitly or rely on the database
+caches alone.
 Snapshots have a 180-second default TTL during market hours and at least a
-one-hour TTL when closed; a failed closed-market refresh can return the prior
-snapshot with `source = "STALE_CACHE"`. Provide the liquid instrument-key
+one-hour TTL when closed. An expired but valid snapshot can be displayed
+immediately while a live refresh runs in the background; the refreshed quotes
+automatically invalidate and rerun the dependent technical screen. A failed
+closed-market refresh can also return the prior snapshot with
+`source = "STALE_CACHE"`. Provide the liquid instrument-key
 subset to fetch: Stage 0 does not itself rank or identify 2,500 liquid stocks.
 Batching reduces calls substantially, but Upstox can still throttle requests
 and does not guarantee that 429 responses never occur.
@@ -116,7 +130,10 @@ the final history candle's date, that candle is replaced rather than double-coun
 Insufficient history rejects the candidate; unavailable fundamental risk
 metrics remain unknown and are not treated as zero.
 Pass `session_state=st.session_state` to publish the decisions by instrument
-key for the scanner's explicit Stage 4 action.
+key for the scanner's explicit Stage 4 action. The pipeline caches decisions in
+Turso using a fingerprint of all instrument, quote, history, fundamental,
+regime, and gatekeeper inputs, so changed data or rules cannot reuse an
+incompatible screen.
 
 Every decision also carries an independent equity-investment classification;
 it does not change Jev's existing technical `passed` result. The short-term
@@ -161,10 +178,17 @@ listings. Stage 0 combines the Upstox instrument master with the active public
 BSE equity list by ISIN; selecting BSE-listed stocks automatically refreshes
 an incomplete catalog instead of failing against an older local cache. Selecting
 a universe starts Stages 0, 1, and 2 in sequence; Stage 0 runs in a background
-job and checkpoints each completed symbol. Stage 3
-automatically enriches all stocks that pass Stage 2, with ten stocks fetched
-concurrently and live progress; concurrency is fixed at ten to protect provider
-rate limits. Only Stage 2-passed stocks are shown
+job and checkpoints each completed symbol. Stages 1–4 read their shared Turso
+caches by default; stale live quotes are shown while refreshing, Stage 2
+reuses matching cached decisions, and Stage 3 refreshes missing enrichment in
+the background. Stage 3 automatically enriches all stocks that pass the initial
+Stage 2 screen, with ten stocks fetched concurrently and live progress;
+concurrency is fixed at ten to protect provider rate limits. Each enrichment
+appears in the table as soon as it finishes, and stocks without displayed
+enrichment are prioritized for background work. When history sync adds candles,
+the technical screen and its dependent enrichment refresh automatically. All
+technical Stage 2 passes remain visible even when the separate investment
+horizon classification is `REJECT`. Only Stage 2-passed stocks are shown
 in the table. Expanding a stock row shows its information in category panels:
 company/listing, live quote, all 22 technical indicators with explanations,
 Jev rules and decision, investment classification, fundamentals, options,
@@ -172,9 +196,10 @@ analyst outlook, news, market
 context, and any generated AI thesis. Details stay inside the expanded stock
 row rather than appearing as a separate page section.
 The first four stage controls are progress indicators; the Stage 4 AI thesis is
-the only manual stage action and generates a thesis for every Stage 2-passed
-stock with available Stage 3 context, sequentially in the background. Each
-compact prompt includes the full Stage 2-passed candidate list for comparison.
+the only manual stage action, uses its Turso cache, and generates a thesis for
+every Stage 2-passed stock with available Stage 3 context, sequentially in the
+background. Each compact prompt includes the full Stage 2-passed candidate list
+for comparison.
 Generated confidence scores appear immediately after ticker and assessed rows
 sort highest-confidence first. Automatic work is keyed to the selected universe
 and is not restarted on ordinary Streamlit reruns.
@@ -192,6 +217,10 @@ documents the automatic investment thresholds; these remain fixed and separate
 from Jev's editable trading rules.
 The table's Strength column reports positive checks against the 22 calculated
 indicator slots; unavailable values are not represented as zero.
+Each stage's “DB” timestamp comes only from its corresponding persisted Turso
+record (`updated_at`, `fetched_at`, `computed_at`, or `created_at`); no UI
+completion time is substituted. If Turso is unavailable or there is no
+persisted record, the stage displays “No database timestamp.”
 
 The scanner defaults to all listed NSE/BSE equities. Stage counts use the
 input set for each stage: the selected universe for Stage 0, the capped
@@ -203,13 +232,14 @@ means the listing has no active listed options and is expected for non-F&O
 stocks; other missing-feed statuses identify provider gaps or throttling rather
 than Stage 2 failures.
 
-Daily OHLCV rows and per-symbol sync metadata share the Stage 0 SQLite path.
+Daily OHLCV rows and per-symbol sync metadata share the Turso technical-screen
+cache.
 Symbols below 260 cached bars receive a 380-calendar-day backfill; symbols
 with at least 260 bars fetch from three days before their last checkpoint to
 cover boundary corrections. Up to five requests can be in flight, with at
 least 90 ms between request starts, bounded exponential retry for 429/5xx, and
-`Retry-After` support. `load_cached_history_frames` returns only local,
-ascending OHLCV DataFrames for `run_stage2_batch`; Stage 2 itself remains
+`Retry-After` support. `load_cached_history_frames` returns ascending OHLCV
+DataFrames from the shared cache for `run_stage2_batch`; Stage 2 itself remains
 network-free.
 
 The latest completed date uses the Indian 15:30 market close and skips
@@ -231,7 +261,7 @@ bounded retries; `Retry-After` is honored for waits of up to ten seconds, and
 longer server-directed waits are surfaced with the endpoint and retry time.
 Rate-limited cache entries expire after the provider's retry interval (minimum
 30 seconds) rather than the normal 15-minute TTL. Stage 3 reports completed and
-recent-symbol progress and reuses the per-listing SQLite cache.
+recent-symbol progress and reuses the per-listing Turso cache.
 Upstox option contracts/chain and Yahoo Finance profile, analyst consensus,
 and recent headlines are loaded independently. The nearest non-expired option
 expiry is selected, and chain metrics include OI/volume PCR, max pain, ATM IV,
@@ -240,7 +270,7 @@ and available ATM Greeks. A listing without an active chain is marked
 does not by itself mark the entire enrichment stage as needing refresh. Rate
 limits and other provider failures stay explicit and require attention.
 
-The SQLite snapshot uses a 15-minute default TTL and per-result lease, and its
+Snapshots use a 15-minute default TTL and per-result Turso lease, and their
 key includes a one-way fingerprint of the Upstox token so tokens are never
 stored and different connected accounts do not share an entitlement-specific
 snapshot. A missing Upstox token still permits Yahoo enrichment, with
@@ -266,8 +296,9 @@ snapshots from the current selected-universe pipeline state. A valid but stale
 quote does not block the manual action; its age is disclosed to the model and
 included in the returned data-gap warnings. Missing/invalid quotes, circuit
 locks, or a failed Stage 2 decision still block the call.
-The Stage 4 SQLite cache keys the full governed context, model, and a one-way
-API-key fingerprint; its default 15-minute TTL and database lease prevent
+The Stage 4 cache keys the full governed context, model, and a one-way
+API-key fingerprint in the shared technical-screen cache; its default
+15-minute TTL and Turso lease prevent
 duplicate charges from reruns or concurrent clicks. API keys are never stored.
 Explicitly requesting a refresh is the only supported way to bypass a valid
 cached thesis. AI output is informational and is not an order or personalized

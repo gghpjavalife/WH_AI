@@ -77,6 +77,36 @@ class ContextTableFilterTests(unittest.TestCase):
             assert.ok($('head').innerHTML.indexOf('>Signal') < $('head').innerHTML.indexOf('>Price'));
         """)
 
+    def test_table_formats_iso_dates_and_timestamps_for_display(self):
+        data = row(
+            "ABC",
+            ["2026-01-01"],
+            as_of="2026-11-28T19:20:00+05:30",
+        )
+        self.run_table([data], {
+            "columns": [["stock", "Stock", 0], ["as_of", "As of", 0]],
+            "rawCols": ["History date"],
+            "rawTypes": ["text"],
+        }, r"""
+            chooseField(0);
+            assert.ok($('body').innerHTML.includes('28 Nov 2026, 07:20 PM IST'));
+            assert.ok($('body').innerHTML.includes('01 Jan 2026'));
+            assert.ok(!$('body').innerHTML.includes('2026-11-28T19:20:00+05:30'));
+        """)
+
+    def test_table_formats_epoch_timestamp_columns(self):
+        data = row("ABC", [1795874588.609])
+        self.run_table([data], {
+            "columns": [["stock", "Stock", 0]],
+            "rawCols": ["fetched_at"],
+            "rawTypes": ["number"],
+        }, r"""
+            chooseField(0);
+            assert.ok($('body').innerHTML.includes('28 Nov 2026'));
+            assert.ok($('body').innerHTML.includes('IST'));
+            assert.ok(!$('body').innerHTML.includes('1795874588.609'));
+        """)
+
     def test_investment_fit_column_has_a_working_filter(self):
         html = self.run_table(
             [
@@ -377,18 +407,21 @@ class ContextTableFilterTests(unittest.TestCase):
         html = self.run_table(
             [row("A", [], signal="STRONG BUY"), row("B", [], signal="BUY"),
              row("C", [], signal="HOLD"), row("D", [], signal="SELL"),
-             row("E", [], signal="STRONG SELL"), row("F", [], signal="NOT RATED")],
-            {"signals": ["STRONG BUY", "BUY", "HOLD", "SELL", "STRONG SELL", "NOT RATED"]},
+             row("E", [], signal="STRONG SELL"), row("F", [], signal="NOT RATED"),
+             row("G", [], signal="REJECTED")],
+            {"signals": ["STRONG BUY", "BUY", "HOLD", "SELL", "STRONG SELL",
+                         "NOT RATED", "REJECTED"]},
             r"""
             for(const [cls,label] of [['SB','STRONG BUY'],['B','BUY'],['H','HOLD'],
-                                      ['S','SELL'],['SS','STRONG SELL'],['NR','NOT RATED']])
+                                      ['S','SELL'],['SS','STRONG SELL'],['NR','NOT RATED'],
+                                      ['RJ','REJECTED']])
              assert.ok($('body').innerHTML.includes(`<span class="signal-value ${cls}">${label}</span>`));
             assert.ok(!$('body').innerHTML.includes('class="pill'));
             assert.ok(detail(DATA[0]).includes('<span class="signal-value SB">STRONG BUY</span>'));
             """,
         )
         self.assertIn('.signal-value.SB,.signal-value.B{color:var(--pos);}', html)
-        self.assertIn('.signal-value.S,.signal-value.SS{color:var(--neg);}', html)
+        self.assertIn('.signal-value.S,.signal-value.SS,.signal-value.RJ{color:var(--neg);}', html)
         self.assertIn('.signal-value.H{color:var(--fg);}', html)
 
     def test_concise_headers_and_ambiguous_provider_metrics(self):

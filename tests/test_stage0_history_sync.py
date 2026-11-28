@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta
+import sqlite3
 from unittest.mock import patch
 from urllib.parse import quote
 
@@ -15,6 +16,14 @@ FIXED_NOW = datetime.fromisoformat("2026-11-13T18:00:00+05:30")
 TARGET = date(2026, 11, 13)
 NSE_KEY = "NSE_EQ|INE002A01018"
 BSE_KEY = "BSE_EQ|INE002A01018"
+
+
+@pytest.fixture(autouse=True)
+def isolate_memory_cache():
+    history_sync._memory_history.clear()
+    history_sync._memory_sync_lease = None
+    with patch.object(history_sync, "turso_is_configured", return_value=False):
+        yield
 
 
 class FakeResponse:
@@ -89,21 +98,14 @@ def test_backfill_encodes_instrument_key_and_stores_sorted_ohlcv(tmp_path):
     assert FakeAsyncClient.headers_seen["Authorization"] == "Bearer access-token"
     assert f"/historical-candle/{quote(NSE_KEY, safe='')}/day/" in FakeAsyncClient.requests[0]
     assert f"/{(TARGET - timedelta(days=380)).isoformat()}" in FakeAsyncClient.requests[0]
-    connection = history_sync._connect(db_path)
-    try:
-        rows = connection.execute(
-            "SELECT trade_date, close FROM daily_ohlcv_history "
-            "WHERE instrument_key = ? ORDER BY trade_date",
-            (NSE_KEY,),
-        ).fetchall()
-        meta = connection.execute(
-            "SELECT last_synced_date, bar_count FROM history_sync_meta WHERE instrument_key = ?",
-            (NSE_KEY,),
-        ).fetchone()
-    finally:
-        connection.close()
-    assert rows == [("2026-11-11", 101.0), ("2026-11-12", 102.0)]
-    assert tuple(meta) == ("2026-11-13", 2)
+    record = history_sync._read_history(NSE_KEY)
+    assert [row["trade_date"] for row in record["candles"]] == [
+        "2026-11-11",
+        "2026-11-12",
+    ]
+    assert [row["close"] for row in record["candles"]] == [101.0, 102.0]
+    assert record["last_synced_date"] == "2026-11-13"
+    assert not db_path.exists()
 
 
 def test_latest_completed_date_uses_ist_close_and_skips_weekends():
@@ -120,23 +122,21 @@ def test_latest_completed_date_uses_ist_close_and_skips_weekends():
 
 def test_incremental_delta_starts_three_days_before_checkpoint(tmp_path):
     db_path = tmp_path / "history.sqlite3"
-    history_sync.init_history_sync(db_path)
-    connection = history_sync._connect(db_path)
-    try:
-        connection.executemany(
-            "INSERT INTO daily_ohlcv_history VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                (NSE_KEY, (TARGET - timedelta(days=index)).isoformat(), 100, 102, 99, 101, 1000)
-                for index in range(history_sync.MINIMUM_HISTORY_BARS)
-            ),
-        )
-        connection.execute(
-            "INSERT INTO history_sync_meta VALUES (?, ?, ?, ?)",
-            (NSE_KEY, "2026-11-10", 260, 1.0),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    candles = [
+        {
+            "trade_date": (TARGET - timedelta(days=index)).isoformat(),
+            "open": 100,
+            "high": 102,
+            "low": 99,
+            "close": 101,
+            "volume": 1000,
+        }
+        for index in range(history_sync.MINIMUM_HISTORY_BARS)
+    ]
+    history_sync._write_history(
+        NSE_KEY,
+        {"candles": candles, "last_synced_date": "2026-11-10"},
+    )
     _reset_client([FakeResponse(candles=[_candle(TARGET, 103)])])
 
     with patch.object(history_sync.httpx, "AsyncClient", FakeAsyncClient):
@@ -155,16 +155,10 @@ def test_incremental_delta_starts_three_days_before_checkpoint(tmp_path):
 
 def test_fresh_checkpoint_skips_network_request(tmp_path):
     db_path = tmp_path / "history.sqlite3"
-    history_sync.init_history_sync(db_path)
-    connection = history_sync._connect(db_path)
-    try:
-        connection.execute(
-            "INSERT INTO history_sync_meta VALUES (?, ?, ?, ?)",
-            (NSE_KEY, TARGET.isoformat(), 1, 1.0),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    history_sync._write_history(
+        NSE_KEY,
+        {"candles": [], "last_synced_date": TARGET.isoformat()},
+    )
     _reset_client([])
 
     with patch.object(history_sync.httpx, "AsyncClient", FakeAsyncClient):
@@ -175,6 +169,44 @@ def test_fresh_checkpoint_skips_network_request(tmp_path):
         )
     assert result["skipped"] == 1
     assert FakeAsyncClient.requests == []
+    assert not db_path.exists()
+
+
+def test_waits_for_existing_daily_history_sync_lease(tmp_path):
+    sleeps = []
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+
+    with (
+        patch.object(
+            history_sync,
+            "_acquire_lease",
+            side_effect=[None, None, "owner"],
+        ),
+        patch.object(
+            history_sync,
+            "_read_symbol_state",
+            return_value=(TARGET.isoformat(), history_sync.MINIMUM_HISTORY_BARS),
+        ),
+        patch.object(history_sync, "_release_lease") as release,
+    ):
+        result = asyncio.run(
+            history_sync.sync_daily_history(
+                [NSE_KEY],
+                "token",
+                tmp_path / "history.sqlite3",
+                now=FIXED_NOW,
+                sleep=record_sleep,
+            )
+        )
+
+    assert result["skipped"] == 1
+    assert sleeps == [history_sync.LEASE_POLL_SECONDS] * 2
+    release.assert_called_once_with(
+        tmp_path / "history.sqlite3",
+        "owner",
+    )
 
 
 def test_429_honors_retry_after_and_then_succeeds(tmp_path):
@@ -273,3 +305,65 @@ def test_stage2_loader_returns_latest_bars_ascending_and_expected_columns(tmp_pa
     assert isinstance(frames[NSE_KEY], pd.DataFrame)
     assert list(frames[NSE_KEY].columns) == ["open", "high", "low", "close", "volume"]
     assert frames[NSE_KEY]["close"].tolist() == [106, 105, 104]
+    assert frames[NSE_KEY].attrs["_normalized_ohlcv"] is True
+
+
+def test_stage2_loader_batches_turso_history_reads():
+    keys = [f"NSE_EQ|TEST{index}" for index in range(1001)]
+    batch_sizes = []
+
+    def read_batch(batch):
+        batch_sizes.append(len(batch))
+        return {}
+
+    with (
+        patch.object(history_sync, "turso_is_configured", return_value=True),
+        patch.object(history_sync, "read_daily_equity_histories", side_effect=read_batch),
+    ):
+        frames = history_sync.load_cached_history_frames(
+            ":memory:", keys, limit_bars=260
+        )
+
+    assert frames == {}
+    assert batch_sizes == [500, 500, 1]
+
+
+def test_stage2_loader_falls_back_to_the_previous_local_history_cache(tmp_path):
+    database = tmp_path / "legacy.sqlite3"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute(
+            "CREATE TABLE daily_ohlcv_history ("
+            "instrument_key TEXT, trade_date TEXT, open REAL, high REAL, "
+            "low REAL, close REAL, volume INTEGER, "
+            "PRIMARY KEY(instrument_key, trade_date))"
+        )
+        connection.execute(
+            "CREATE TABLE history_sync_meta ("
+            "instrument_key TEXT PRIMARY KEY, last_synced_date TEXT, "
+            "bar_count INTEGER, updated_at REAL)"
+        )
+        connection.executemany(
+            "INSERT INTO daily_ohlcv_history VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [
+                (NSE_KEY, f"2026-11-{day:02d}", 10, 12, 9, 11, 1000)
+                for day in range(1, 4)
+            ],
+        )
+        connection.execute(
+            "INSERT INTO history_sync_meta VALUES(?, ?, ?, ?)",
+            (NSE_KEY, "2026-11-03", 3, 100.0),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    with patch.object(history_sync, "LEGACY_STAGE0_DB_PATH", database):
+        frames = history_sync.load_cached_history_frames(
+            ":memory:", [NSE_KEY], limit_bars=260
+        )
+        legacy_record = history_sync._read_history(NSE_KEY)
+
+    assert frames[NSE_KEY]["close"].tolist() == [11, 11, 11]
+    assert frames[NSE_KEY].attrs["_normalized_ohlcv"] is True
+    assert legacy_record["last_synced_date"] == "2026-11-03"

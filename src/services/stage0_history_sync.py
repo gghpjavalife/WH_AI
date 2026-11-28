@@ -7,9 +7,11 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
+import logging
 import math
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from typing import Any
 from urllib.parse import quote
@@ -20,7 +22,16 @@ import httpx
 import pandas as pd
 
 from core.config import settings
-from services.stage0_bootstrap import STAGE0_DB_PATH
+from services.cloud import turso_is_configured
+from services.stage_cache import (
+    acquire_pipeline_lease,
+    read_daily_equity_histories,
+    read_daily_equity_history,
+    release_pipeline_lease,
+    renew_pipeline_lease,
+    upsert_daily_equity_history,
+)
+from services.stage0_bootstrap import LEGACY_STAGE0_DB_PATH, STAGE0_DB_PATH
 
 IST = ZoneInfo("Asia/Kolkata")
 HISTORY_DAYS = 380
@@ -29,8 +40,12 @@ MAX_CONCURRENT_REQUESTS = 5
 REQUEST_STAGGER_SECONDS = 0.09
 MAX_RETRIES = 5
 LEASE_SECONDS = 300
-LEASE_WAIT_SECONDS = 60
+LEASE_POLL_SECONDS = 1.0
 RETRY_BASE_SECONDS = 0.5
+_memory_history: dict[str, dict[str, Any]] = {}
+_memory_history_lock = threading.RLock()
+_memory_sync_lease: tuple[str, float] | None = None
+logger = logging.getLogger(__name__)
 
 
 class HistorySyncError(RuntimeError):
@@ -142,120 +157,145 @@ def normalize_upstox_candles(candles: Any) -> list[dict[str, Any]]:
     return [normalized[trade_date] for trade_date in sorted(normalized)]
 
 
-def _connect(db_path: str | Path) -> sqlite3.Connection:
-    path = Path(db_path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=30)
-    connection.execute("PRAGMA busy_timeout=30000")
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS daily_ohlcv_history (
-            instrument_key TEXT NOT NULL,
-            trade_date TEXT NOT NULL,
-            open REAL NOT NULL,
-            high REAL NOT NULL,
-            low REAL NOT NULL,
-            close REAL NOT NULL,
-            volume INTEGER NOT NULL,
-            PRIMARY KEY (instrument_key, trade_date)
-        );
-        CREATE INDEX IF NOT EXISTS daily_ohlcv_history_date_idx
-            ON daily_ohlcv_history(instrument_key, trade_date);
-        CREATE TABLE IF NOT EXISTS history_sync_meta (
-            instrument_key TEXT PRIMARY KEY,
-            last_synced_date TEXT NOT NULL,
-            bar_count INTEGER NOT NULL,
-            updated_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS history_sync_leases (
-            lease_key TEXT PRIMARY KEY,
-            owner TEXT NOT NULL,
-            expires_at REAL NOT NULL
-        );
-        """
-    )
-    return connection
-
-
 def init_history_sync(db_path: str | Path = STAGE0_DB_PATH) -> None:
-    """Create local OHLCV, checkpoint, and single-flight tables."""
-    connection = _connect(db_path)
-    connection.close()
+    """Keep the compatibility initializer; tables are created on first write."""
+
+
+def _read_legacy_local_histories(
+    instrument_keys: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    keys = list(dict.fromkeys(instrument_keys))
+    if not keys or not LEGACY_STAGE0_DB_PATH.is_file():
+        return {}
+    connection = sqlite3.connect(
+        f"file:{LEGACY_STAGE0_DB_PATH.as_posix()}?mode=ro",
+        uri=True,
+    )
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        if "daily_ohlcv_history" not in tables:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        bars = connection.execute(
+            "SELECT instrument_key, trade_date, open, high, low, close, volume "
+            "FROM daily_ohlcv_history "
+            f"WHERE instrument_key IN ({placeholders}) ORDER BY trade_date",
+            keys,
+        ).fetchall()
+        metadata = {}
+        if "history_sync_meta" in tables:
+            metadata = {
+                row[0]: {"last_synced_date": row[1], "updated_at": row[3]}
+                for row in connection.execute(
+                    "SELECT instrument_key, last_synced_date, bar_count, updated_at "
+                    f"FROM history_sync_meta WHERE instrument_key IN ({placeholders})",
+                    keys,
+                )
+            }
+    except sqlite3.Error:
+        logger.exception(
+            "Could not read legacy local daily history cache at %s.",
+            LEGACY_STAGE0_DB_PATH,
+        )
+        return {}
+    finally:
+        connection.close()
+
+    records: dict[str, dict[str, Any]] = {}
+    for instrument_key, trade_date, open_price, high, low, close, volume in bars:
+        record = records.setdefault(
+            instrument_key,
+            {"candles": [], "last_synced_date": None, "updated_at": None},
+        )
+        record["candles"].append(
+            {
+                "trade_date": trade_date,
+                "open": open_price,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": volume,
+            }
+        )
+    for key, record in records.items():
+        record.update(metadata.get(key, {}))
+        record["last_synced_date"] = record.get("last_synced_date") or (
+            record["candles"][-1]["trade_date"]
+        )
+        record["bar_count"] = len(record["candles"])
+    return records
+
+
+def _read_history(instrument_key: str) -> dict[str, Any] | None:
+    if turso_is_configured():
+        cached = read_daily_equity_history(instrument_key)
+    else:
+        with _memory_history_lock:
+            cached = _memory_history.get(instrument_key)
+    if cached is not None:
+        return cached
+    return _read_legacy_local_histories([instrument_key]).get(instrument_key)
+
+
+def _write_history(instrument_key: str, payload: dict[str, Any]) -> None:
+    if turso_is_configured():
+        upsert_daily_equity_history(instrument_key, payload)
+        return
+    with _memory_history_lock:
+        _memory_history[instrument_key] = payload
 
 
 def _read_symbol_state(
     db_path: str | Path, instrument_key: str
 ) -> tuple[str | None, int]:
-    connection = _connect(db_path)
-    try:
-        meta = connection.execute(
-            "SELECT last_synced_date FROM history_sync_meta WHERE instrument_key = ?",
-            (instrument_key,),
-        ).fetchone()
-        history_state = connection.execute(
-            "SELECT COUNT(*), MAX(trade_date) FROM daily_ohlcv_history "
-            "WHERE instrument_key = ?",
-            (instrument_key,),
-        ).fetchone()
-        checkpoint = str(meta[0]) if meta else (
-            str(history_state[1]) if history_state[1] else None
-        )
-        return checkpoint, int(history_state[0])
-    finally:
-        connection.close()
+    record = _read_history(instrument_key) or {}
+    candles = record.get("candles")
+    candles = candles if isinstance(candles, list) else []
+    checkpoint = record.get("last_synced_date") or (
+        candles[-1].get("trade_date") if candles else None
+    )
+    return str(checkpoint) if checkpoint else None, len(candles)
 
 
 def _acquire_lease(db_path: str | Path) -> str | None:
+    global _memory_sync_lease
     owner = uuid4().hex
     now = time.time()
-    connection = _connect(db_path)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM history_sync_leases WHERE lease_key = 'daily-history' "
-            "AND expires_at <= ?",
-            (now,),
+    if turso_is_configured():
+        acquired = acquire_pipeline_lease(
+            "lease:daily_history", owner, now, now + LEASE_SECONDS
         )
-        try:
-            connection.execute(
-                "INSERT INTO history_sync_leases(lease_key, owner, expires_at) "
-                "VALUES('daily-history', ?, ?)",
-                (owner, now + LEASE_SECONDS),
-            )
-        except sqlite3.IntegrityError:
-            connection.rollback()
+        if acquired is not None:
+            return owner if acquired else None
+    with _memory_history_lock:
+        if _memory_sync_lease and _memory_sync_lease[1] > now:
             return None
-        connection.commit()
+        _memory_sync_lease = (owner, now + LEASE_SECONDS)
         return owner
-    finally:
-        connection.close()
 
 
 def _renew_lease(db_path: str | Path, owner: str) -> None:
-    connection = _connect(db_path)
-    try:
-        connection.execute(
-            "UPDATE history_sync_leases SET expires_at = ? "
-            "WHERE lease_key = 'daily-history' AND owner = ?",
-            (time.time() + LEASE_SECONDS, owner),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    global _memory_sync_lease
+    now = time.time()
+    if turso_is_configured():
+        renew_pipeline_lease("lease:daily_history", owner, now + LEASE_SECONDS)
+    with _memory_history_lock:
+        if _memory_sync_lease and _memory_sync_lease[0] == owner:
+            _memory_sync_lease = (owner, now + LEASE_SECONDS)
 
 
 def _release_lease(db_path: str | Path, owner: str) -> None:
-    connection = _connect(db_path)
-    try:
-        connection.execute(
-            "DELETE FROM history_sync_leases "
-            "WHERE lease_key = 'daily-history' AND owner = ?",
-            (owner,),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    global _memory_sync_lease
+    if turso_is_configured():
+        release_pipeline_lease("lease:daily_history", owner)
+    with _memory_history_lock:
+        if _memory_sync_lease and _memory_sync_lease[0] == owner:
+            _memory_sync_lease = None
 
 
 def _store_symbol_history(
@@ -264,43 +304,25 @@ def _store_symbol_history(
     candles: Sequence[Mapping[str, Any]],
     last_synced_date: date,
 ) -> int:
-    connection = _connect(db_path)
-    try:
-        with connection:
-            connection.executemany(
-                """
-                INSERT OR REPLACE INTO daily_ohlcv_history
-                    (instrument_key, trade_date, open, high, low, close, volume)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    (
-                        instrument_key,
-                        candle["trade_date"],
-                        candle["open"],
-                        candle["high"],
-                        candle["low"],
-                        candle["close"],
-                        candle["volume"],
-                    )
-                    for candle in candles
-                ),
-            )
-            count = connection.execute(
-                "SELECT COUNT(*) FROM daily_ohlcv_history WHERE instrument_key = ?",
-                (instrument_key,),
-            ).fetchone()[0]
-            connection.execute(
-                """
-                INSERT OR REPLACE INTO history_sync_meta
-                    (instrument_key, last_synced_date, bar_count, updated_at)
-                VALUES (?, ?, ?, ?)
-                """,
-                (instrument_key, last_synced_date.isoformat(), int(count), time.time()),
-            )
-        return int(count)
-    finally:
-        connection.close()
+    record = _read_history(instrument_key) or {}
+    merged = {
+        candle["trade_date"]: candle
+        for candle in record.get("candles", [])
+        if isinstance(candle, dict) and isinstance(candle.get("trade_date"), str)
+    }
+    for candle in candles:
+        merged[str(candle["trade_date"])] = dict(candle)
+    ordered = [merged[key] for key in sorted(merged)]
+    _write_history(
+        instrument_key,
+        {
+            "candles": ordered,
+            "last_synced_date": last_synced_date.isoformat(),
+            "bar_count": len(ordered),
+            "updated_at": time.time(),
+        },
+    )
+    return len(ordered)
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
@@ -383,7 +405,7 @@ async def sync_daily_history(
     max_concurrent: int = MAX_CONCURRENT_REQUESTS,
     stagger_seconds: float = REQUEST_STAGGER_SECONDS,
     max_retries: int = MAX_RETRIES,
-    lease_wait_seconds: float = LEASE_WAIT_SECONDS,
+    lease_wait_seconds: float | None = None,
     sleep: Any = asyncio.sleep,
 ) -> dict[str, Any]:
     """Backfill or delta-sync selected equities, checkpointing each symbol."""
@@ -391,7 +413,11 @@ async def sync_daily_history(
         raise ValueError("An Upstox access token is required for history sync.")
     if max_concurrent < 1:
         raise ValueError("Maximum concurrent history requests must be positive.")
-    if stagger_seconds < 0 or max_retries < 0 or lease_wait_seconds < 0:
+    if (
+        stagger_seconds < 0
+        or max_retries < 0
+        or (lease_wait_seconds is not None and lease_wait_seconds < 0)
+    ):
         raise ValueError("Pacing, retries, and lease wait must be nonnegative.")
     keys = list(dict.fromkeys(_canonical_instrument_key(key) for key in instrument_keys))
     target_date = latest_completed_ist_trading_date(now)
@@ -406,14 +432,22 @@ async def sync_daily_history(
     init_history_sync(db_path)
     owner = _acquire_lease(db_path)
     if owner is None:
-        deadline = time.monotonic() + lease_wait_seconds
-        while time.monotonic() < deadline:
-            await sleep(0.1)
+        deadline = (
+            time.monotonic() + lease_wait_seconds
+            if lease_wait_seconds is not None
+            else None
+        )
+        while owner is None:
+            if deadline is None:
+                await sleep(LEASE_POLL_SECONDS)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "Timed out waiting for the daily history sync lease."
+                    )
+                await sleep(min(LEASE_POLL_SECONDS, remaining))
             owner = _acquire_lease(db_path)
-            if owner is not None:
-                break
-        if owner is None:
-            raise TimeoutError("Timed out waiting for the daily history sync lease.")
 
     latest = target_date.isoformat()
     to_sync: list[tuple[str, date]] = []
@@ -525,35 +559,46 @@ def load_cached_history_frames(
     instrument_keys: Sequence[str],
     limit_bars: int = MINIMUM_HISTORY_BARS,
 ) -> dict[str, pd.DataFrame]:
-    """Load latest local bars in ascending date order for the network-free Stage 2."""
+    """Load latest shared OHLCV bars in ascending date order for Stage 2."""
     if limit_bars < 1:
         raise ValueError("History bar limit must be positive.")
     keys = list(dict.fromkeys(_canonical_instrument_key(key) for key in instrument_keys))
     if not keys:
         return {}
-    connection = _connect(db_path)
-    try:
-        result: dict[str, pd.DataFrame] = {}
-        for key in keys:
-            rows = connection.execute(
-                """
-                SELECT open, high, low, close, volume
-                FROM (
-                    SELECT trade_date, open, high, low, close, volume
-                    FROM daily_ohlcv_history
-                    WHERE instrument_key = ?
-                    ORDER BY trade_date DESC
-                    LIMIT ?
-                )
-                ORDER BY trade_date ASC
-                """,
-                (key, limit_bars),
-            ).fetchall()
-            if rows:
-                result[key] = pd.DataFrame(
-                    rows,
-                    columns=["open", "high", "low", "close", "volume"],
-                )
-        return result
-    finally:
-        connection.close()
+    if turso_is_configured():
+        records = {}
+        for start in range(0, len(keys), 500):
+            records.update(read_daily_equity_histories(keys[start : start + 500]))
+    else:
+        with _memory_history_lock:
+            records = {
+                key: _memory_history[key]
+                for key in keys
+                if key in _memory_history
+            }
+    missing = [key for key in keys if key not in records]
+    records.update(_read_legacy_local_histories(missing))
+    result: dict[str, pd.DataFrame] = {}
+    for key, record in records.items():
+        candles = record.get("candles")
+        if not isinstance(candles, list):
+            continue
+        rows = [
+            candle
+            for candle in candles[-limit_bars:]
+            if isinstance(candle, dict)
+        ]
+        if rows:
+            frame = pd.DataFrame(
+                [
+                    {
+                        column: row[column]
+                        for column in ("open", "high", "low", "close", "volume")
+                    }
+                    for row in rows
+                ],
+                columns=["open", "high", "low", "close", "volume"],
+            )
+            frame.attrs["_normalized_ohlcv"] = True
+            result[key] = frame
+    return result

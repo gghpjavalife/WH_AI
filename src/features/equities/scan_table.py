@@ -46,7 +46,7 @@ th{background:var(--bg);padding:.55rem .8rem;text-align:left;
 th[data-k="investment_tag"],td.investment-horizon{min-width:9.25rem;}
 .filt td{padding:.4rem .8rem;background:rgba(201,162,39,.08);border-bottom:2px solid var(--gold);}
 .filt input,.filt select{width:100%;min-width:0;padding:.25rem .4rem;border-radius:6px;border:1px solid var(--line);background:var(--soft);color:var(--fg);font:inherit;font-size:.82rem;}
-.filt select option{color:#111;}
+.filt select option,.extra-filters select option{background:#fff;color:#111;}
 .filt .rng{display:flex;gap:.25rem;}
 .filt .rng input{width:50%;}
 .filt details{min-width:5rem;}
@@ -84,7 +84,6 @@ th.select-column,td.select-column{text-align:center;padding-left:.5rem;padding-r
 .field-list label.selected{background:rgba(201,162,39,.10);}
 .extra-filter{margin-top:.4rem;}
 .extra-filters select,.extra-filters input{padding:.25rem .4rem;border-radius:6px;border:1px solid var(--line);background:var(--soft);color:var(--fg);font:inherit;}
-.extra-filters select option{color:#111;}
 .extra-filter input{width:7rem;}
 th.nosort{cursor:default;}
 th .arrow{display:inline-block;width:1em;}
@@ -105,7 +104,7 @@ tr.row.open td{background:rgba(201,162,39,.18);}
 tr.open .caret{transform:rotate(90deg);}
 .signal-value{font-weight:600;}
 .signal-value.SB,.signal-value.B{color:var(--pos);}
-.signal-value.S,.signal-value.SS{color:var(--neg);}
+.signal-value.S,.signal-value.SS,.signal-value.RJ{color:var(--neg);}
 .signal-value.H{color:var(--fg);}
 .signal-value.NR{color:var(--muted);}
 .pos{color:var(--pos);font-weight:600;}.neg{color:var(--neg);font-weight:600;}
@@ -210,8 +209,8 @@ tr.detail td{padding:0;background:var(--soft);}
 let DATA=inputData.payload, CFG=inputData.config;
 const $=id=>parentElement.querySelector('#'+id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const RANK={'STRONG BUY':4,'BUY':3,'HOLD':2,'SELL':1,'STRONG SELL':0,'NOT RATED':-1};
-const PILL={'STRONG BUY':'SB','BUY':'B','HOLD':'H','SELL':'S','STRONG SELL':'SS','NOT RATED':'NR'};
+const RANK={'STRONG BUY':4,'BUY':3,'HOLD':2,'SELL':1,'STRONG SELL':0,'NOT RATED':-1,'REJECTED':-2};
+const PILL={'STRONG BUY':'SB','BUY':'B','HOLD':'H','SELL':'S','STRONG SELL':'SS','NOT RATED':'NR','REJECTED':'RJ'};
 const st={f:{q:'',pmin:'',pmax:'',chg:'',rmin:'',rmax:'',sig:'',investment:'',m1:'',vol:'',str:'',pass:''},ranges:Object.create(null),extra:Object.create(null),key:CFG.defaultSort?.key||'signal',dir:CFG.defaultSort?.dir??-1,page:1,size:10,open:new Set(),panelOpen:new Set(),selected:new Set()};
 const sortVal={
  stock:r=>r.label.toLowerCase(),investment_tag:r=>r.investment_tag,ai_confidence:r=>r.ai_confidence,price:r=>r.price,chg:r=>r.chg,m1:r=>r.m1,vol:r=>r.vol,rsi:r=>r.rsi,
@@ -238,6 +237,41 @@ const inRange=(value,min,max)=>{
 const text=v=>{
  if(typeof v==='boolean')return String(v);
  return typeof v==='string'&&v.trim()?v:null;
+};
+const tableDateFormat=new Intl.DateTimeFormat('en-IN',{
+ day:'2-digit',month:'short',year:'numeric',timeZone:'UTC'
+});
+const tableDateTimeFormat=new Intl.DateTimeFormat('en-IN',{
+ day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',
+ hour12:true,timeZone:'Asia/Kolkata'
+});
+const formatDateTime=(value,field='')=>{
+ const isTimestampField=/(timestamp|fetched.?at|updated.?at|created.?at|last.?updated|as.?of|date|time)/i.test(field);
+ if(isTimestampField&&(typeof value==='number'||typeof value==='string')){
+  const numeric=typeof value==='number'?value:
+   (/^\d{10}(?:\.\d+)?$|^\d{13}$/.test(value.trim())?Number(value):NaN);
+  if(Number.isFinite(numeric)){
+   const milliseconds=Math.abs(numeric)>=1e12?numeric:numeric*1000;
+   const timestamp=new Date(milliseconds);
+   if(Number.isFinite(timestamp.getTime()))
+    return `${tableDateTimeFormat.format(timestamp).replace(/\b(am|pm)\b/i,part=>part.toUpperCase())} IST`;
+  }
+ }
+ if(typeof value!=='string')return value;
+ const match=value.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](.+))?$/);
+ if(!match)return value;
+ const [,year,month,day,time]=match;
+ const dateOnly=new Date(Date.UTC(Number(year),Number(month)-1,Number(day),12));
+ if(dateOnly.getUTCFullYear()!==Number(year)||
+    dateOnly.getUTCMonth()!==Number(month)-1||
+    dateOnly.getUTCDate()!==Number(day))return value;
+ if(!time)return tableDateFormat.format(dateOnly);
+ let timestampText=time.trim();
+ if(!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestampText))
+  timestampText+='+05:30';
+ const timestamp=new Date(`${year}-${month}-${day}T${timestampText}`);
+ return Number.isNaN(timestamp.getTime())?value:
+  `${tableDateTimeFormat.format(timestamp).replace(/\b(am|pm)\b/i,part=>part.toUpperCase())} IST`;
 };
 const friendlyLabel=label=>String(label).replace(/([a-z0-9])([A-Z])/g,'$1 $2')
  .replace(/[_-]+/g,' ').replace(/\s+/g,' ').trim()
@@ -406,8 +440,9 @@ function detail(r){
    const compact=compactPanelValue(k,value,(r.panelCurrencies||{})[k]),abbreviated=compact!==null&&compact!==value;
    const rendered=abbreviated?compact:value;
    const tooltip=abbreviated?` title="${esc(value)}"`:'';
-   const displayed=rendered.length>160?`<details class="${tone(k)}"${tooltip}><summary>View full details</summary>${esc(rendered)}</details>`:
-    `<span class="${tone(k)}"${tooltip}>${esc(rendered)}</span>`;
+   const displayValue=formatDateTime(rendered,k);
+   const displayed=displayValue.length>160?`<details class="${tone(k)}"${tooltip}><summary>View full details</summary>${esc(displayValue)}</details>`:
+    `<span class="${tone(k)}"${tooltip}>${esc(displayValue)}</span>`;
    return `<div class="kv${value.length>160?' full-width':''}"><span>${esc(l)}${info(k,r,l)}</span>${displayed}</div>`;
   }).join('');
   if(kv)add(title,`<div class="metrics-grid">${kv}</div>`,green,rated);
@@ -473,14 +508,14 @@ function render(){
   if(format==='percent')return `<td class="num ${key==='allocationPct'?'neu':Number(value)>0?'pos':Number(value)<0?'neg':'neu'}">${key!=='allocationPct'&&Number(value)>0?'+':''}${Number(value).toFixed(2)}%</td>`;
   if(format==='multiplier')return `<td class="num neu">${Number(value).toFixed(2)}x</td>`;
   if(format==='number')return `<td class="num ${key==='rsi'&&['pos','neg'].includes((r.ind||{}).RSI_14?.[1])?r.ind.RSI_14[1]:'neu'}">${Number(value).toLocaleString('en-IN',{maximumFractionDigits:2})}</td>`;
-  return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">${esc(value)}</td>`;
+  return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">${esc(formatDateTime(value,key))}</td>`;
  };
  $('body').innerHTML=slice.length?slice.map(r=>{
   const open=st.open.has(r.ticker);
   const main=`<tr class="row ${open?'open':''}" data-t="${esc(r.ticker)}">
    <td><span class="caret">&#9656;</span></td><td class="select-column"><input class="row-select" type="checkbox" data-row-select="${rowIndexes.get(r)}" aria-label="Select ${esc(r.label)}"${st.selected.has(rowIndexes.get(r))?' checked':''}></td>${COLS.map(([key,, ,type])=>cell(key,type,r)).join('')}${fields.map(f=>{
     const v=(r.raw||[])[f.index],key=(CFG.rawIndicatorKeys||{})[f.rawLabel],t=(r.ind||{})[key]?.[1];
-    return `<td class="raw-value ${f.type==='number'?'num':''} ${v==null||v===''?'missing':t==='pos'||t==='neg'?t:'neu'}">${v==null||v===''?'—':esc(v)}</td>`;
+    return `<td class="raw-value ${f.type==='number'?'num':''} ${v==null||v===''?'missing':t==='pos'||t==='neg'?t:'neu'}">${v==null||v===''?'—':esc(formatDateTime(v,f.rawLabel))}</td>`;
    }).join('')}</tr>`;
   return main+(open?`<tr class="detail"><td colspan="${COLS.length+fields.length+2}">${detail(r)}</td></tr>`:'');
  }).join(''):`<tr><td colspan="${COLS.length+fields.length+2}" class="empty">No stocks match these filters.</td></tr>`;

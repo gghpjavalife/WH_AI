@@ -3,21 +3,30 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import asdict
+from datetime import datetime, timezone
 import hashlib
 from html import escape
 import json
+import logging
 import math
+import re
 from queue import Empty, Queue
 import sqlite3
+import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
 
 from core.config import configured_value
+from services.cloud import turso_is_configured
 from services.stage0_bootstrap import (
     STAGE0_DB_PATH,
+    STAGE0_TTL_SECONDS,
     get_fundamental_snapshots,
+    prioritize_fundamentals,
     read_stage0_cache,
     request_stage0_refresh,
     stage0_cache_is_fresh,
@@ -29,8 +38,10 @@ from services.stage0_history_sync import (
 )
 from services.stage1_live_pulse import get_stage1_pulse_cached
 from services.stage2_feature_gatekeeper import (
+    STAGE2_PROGRESS_INTERVAL,
     GatekeeperConfig,
     GatekeeperDecision,
+    evaluate_jev_gatekeeper,
     run_stage2_batch,
     select_liquid_universe,
 )
@@ -40,14 +51,26 @@ from services.stage4_ai_thesis import (
     build_governed_ai_payload,
     generate_governed_ai_thesis_cached,
 )
+from services.stage_cache import read_stage_cache, write_stage_cache
 
 _PIPELINE_EXECUTOR = ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="equity-pipeline"
 )
+_STAGE1_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="equity-live-pulse"
+)
+_STAGE2_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="equity-technical-screen"
+)
+_HISTORY_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="equity-history-sync"
+)
+_LOGGER = logging.getLogger(__name__)
 _STAGE4_EXECUTOR = ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="equity-ai-thesis"
 )
 _STAGE3_MAX_CONCURRENCY = 10
+_IST = ZoneInfo("Asia/Kolkata")
 
 _STAGE_NAMES = (
     "Universe",
@@ -58,22 +81,25 @@ _STAGE_NAMES = (
 )
 _STAGE_DESCRIPTIONS = (
     "INPUT: selected NSE/BSE equity listings. "
-    "LOADS: Upstox instrument master and macro anchors from the local cache; refreshes "
-    "Stage 0 when stale; syncs daily OHLCV candles into SQLite. A first sync requests "
-    "380 calendar days; later syncs request only the checkpoint delta. No live quotes "
-    "or AI are requested here.",
+    "LOADS: matching instrument and macro snapshots from Turso when fresh; refreshes "
+    "Stage 0 when needed. Daily OHLCV history syncs in the background so it does not "
+    "block live quotes. A first sync requests 380 calendar days; later syncs request "
+    "only the checkpoint delta.",
     "INPUT: the selected Stage 0 instrument keys. FETCHES: Upstox full-quote batches "
     "with last price, OHLCV, VWAP, top-of-book spread, circuit limits, and circuit "
-    "status. Quotes are cached and reused during their freshness window.",
+    "status. Quotes are cached in Turso and reused during their freshness window.",
     "INPUT: Stage 1 quotes, up to 260 cached daily candles, and cached fundamentals. "
     "PROCESSES LOCALLY (no network): 22 indicators (trend averages, MACD, RSI, "
     "Bollinger, ATR/squeeze, ADX/choppiness, MFI/VPT/relative volume, stochastic, "
     "ROC, and 52-week distance), then Jev price, spread, volume, trend, solvency, "
-    "pledge, and history rules. Missing inputs remain unavailable, not zero.",
-    "INPUT: only stocks that pass Stage 2. FETCHES IN PARALLEL (up to 10 stocks): "
+    "pledge, and history rules. Matching inputs reuse Turso-cached decisions. "
+    "Missing inputs remain unavailable, not zero.",
+    "INPUT: Stage 2 passes (and all available portfolio listings). "
+    "FETCHES IN PARALLEL (up to 10 stocks): "
     "Upstox option contracts/chain for eligibility, PCR, max pain, ATM IV/Greeks; "
     "Yahoo company profile, analyst targets/recommendations, and up to five recent "
-    "headlines. Each feed has its own cached status; non-F&O is a normal outcome.",
+    "headlines. Per-listing Turso snapshots are reused while fresh; non-F&O is a "
+    "normal outcome.",
     "INPUT: every Stage 2-passed stock with its quote, technicals, macro, "
     "fundamentals, Stage 3 context, and a compact comparison of the full Stage 2 "
     "final list. ON CLICK ONLY: generates one governed Gemini thesis for every "
@@ -91,7 +117,7 @@ _STAGE2_SIGNAL = {
     "STRONG_BUY": "STRONG BUY",
     "BUY": "BUY",
     "WATCH": "HOLD",
-    "REJECTED": "NOT RATED",
+    "REJECTED": "REJECTED",
 }
 
 
@@ -256,7 +282,7 @@ def _has_bse_listing(universe: list[dict[str, Any]]) -> bool:
 
 
 def _friendly_error(index: int, error: Exception, symbol: str | None = None) -> str:
-    """Translate provider/SQLite details into actionable scanner messages."""
+    """Translate provider/cache details into actionable scanner messages."""
     if index == 0 and isinstance(error, HistorySyncError):
         return (
             "Daily candles could not be loaded for some selected stocks. Check "
@@ -283,23 +309,52 @@ def _advance_automatic_stages(
     symbols: list[str],
     instruments: list[dict[str, Any]],
     market_regime: dict[str, float | None] | None = None,
-) -> None:
+    *,
+    enrich_rejected: bool = False,
+) -> bool:
     """Run Stages 0–3 automatically for a selected universe."""
     if not symbols:
-        return
+        return False
+    state["market_regime"] = market_regime
+    state["selected_symbols"] = list(symbols)
+    state["stage3_include_rejected"] = enrich_rejected
     if state.get("stage0_result") is None and state.get("stage0_future") is None:
         if state["statuses"][0] != "failure":
             _handle_stage0(state, symbols)
-        return
+        return False
 
     _consume_stage0_future(state)
     if state.get("stage0_result") is None:
-        return
+        return False
 
+    _consume_stage1_future(state)
     if not state.get("stage1_attempted"):
         state["stage1_attempted"] = True
         _handle_stage1(state, instruments, st.session_state)
+        if state.get("stage1_result") is not None:
+            return True
 
+    _consume_stage2_future(state, instruments)
+    _consume_stage2_fundamentals_future(state, instruments)
+    _consume_history_future(state)
+    if (
+        state.get("stage2_history_refresh_pending")
+        and not isinstance(state.get("stage2_future"), Future)
+    ):
+        state["stage2_history_refresh_pending"] = False
+        state["stage2_attempted"] = False
+        state["stage3_attempted"] = False
+        state["stage2_provisional_status"] = None
+        state["stage2_provisional_message"] = None
+        _set_stage(
+            state,
+            2,
+            "running",
+            "Daily history sync finished; refreshing technical results with "
+            "the newly cached candles.",
+        )
+    history_future = state.get("history_future")
+    history_sync_pending = isinstance(history_future, Future) and not history_future.done()
     if (
         state.get("stage1_result") is not None
         and not state.get("stage2_attempted")
@@ -312,6 +367,18 @@ def _advance_automatic_stages(
             GatekeeperConfig(**state.get("gatekeeper_config", {})),
             market_regime,
         )
+        _consume_stage2_future(state, instruments)
+
+    if isinstance(state.get("stage2_future"), Future):
+        return False
+    if (
+        history_sync_pending
+        and state.get("stage2_attempted")
+        and state["statuses"][2] != "failure"
+    ):
+        state["stage2_provisional_status"] = state["statuses"][2]
+        state["stage2_provisional_message"] = state["messages"][2]
+        _set_stage(state, 2, "running", "")
 
     if state.get("stage2_attempted"):
         if state["statuses"][2] == "failure":
@@ -321,17 +388,63 @@ def _advance_automatic_stages(
                 "refresh_required",
                 "Stock enrichment is waiting for the technical screen to complete.",
             )
-            return
+            return False
         _consume_stage3_future(state)
         if (
             state.get("stage3_future") is None
             and not state.get("stage3_attempted")
         ):
-            _start_stage3_batch(state, instruments)
+            if enrich_rejected:
+                _start_stage3_batch(
+                    state,
+                    instruments,
+                    include_rejected=True,
+                )
+            else:
+                _start_stage3_batch(state, instruments)
+        _start_stage2_fundamentals_refresh(state, instruments)
+    return False
 
 
-def _stage0_prepare(symbols: list[str], token: str) -> dict[str, Any]:
+def _stage0_prepare(symbols: list[str]) -> dict[str, Any]:
+    cache_key = hashlib.sha256(
+        json.dumps(
+            [symbol.strip().upper() for symbol in symbols],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
     snapshot = read_stage0_cache()
+    cached = read_stage_cache("universe", cache_key)
+    if (
+        cached is not None
+        and 0 <= time.time() - float(cached["fetched_at"]) < STAGE0_TTL_SECONDS
+        and isinstance(cached["payload"].get("instruments"), list)
+        and isinstance(cached["payload"].get("macro"), dict)
+        and isinstance(cached["payload"].get("missing_symbols", []), list)
+        and (
+            not snapshot
+            or float(cached["fetched_at"]) >= float(snapshot.get("updated_at", 0))
+        )
+    ):
+        payload = cached["payload"]
+        instruments = [
+            item for item in payload["instruments"] if isinstance(item, dict)
+        ]
+        if len(instruments) == len(payload["instruments"]):
+            cached_snapshot = {
+                "server_epoch": int(payload.get("server_epoch") or cached["fetched_at"]),
+                "updated_at": float(cached["fetched_at"]),
+                "universe_updated_at": float(cached["fetched_at"]),
+                "macro_updated_at": float(cached["fetched_at"]),
+                "universe": instruments,
+                "macro": payload["macro"],
+            }
+            return {
+                "snapshot": cached_snapshot,
+                "instruments": instruments,
+                "missing_symbols": payload.get("missing_symbols", []),
+            }
+
     cached_universe = snapshot.get("universe") or [] if isinstance(snapshot, dict) else []
     selected_instruments = _selected_instruments(symbols, cached_universe)
     missing_selected_bse = bool(symbols) and all(
@@ -387,26 +500,59 @@ def _stage0_prepare(symbols: list[str], token: str) -> dict[str, Any]:
             and (_symbol_base(symbol), "BSE") in available_listings
         )
     ]
-    keys = [
-        str(instrument.get("instrument_key") or instrument.get("key") or "")
-        .strip()
-        .upper()
-        .replace(":", "|")
-        for instrument in instruments
-    ]
-    history_result = None
-    if keys and token:
-        history_result = sync_daily_history_sync(
-            keys,
-            token,
-            db_path=STAGE0_DB_PATH,
-        )
-    return {
+    result = {
         "snapshot": snapshot,
         "instruments": instruments,
-        "history_result": history_result,
         "missing_symbols": missing_symbols,
     }
+    if stage0_cache_is_fresh(snapshot) and not missing_symbols:
+        write_stage_cache(
+            "universe",
+            cache_key,
+            {
+                "server_epoch": snapshot.get("server_epoch")
+                or snapshot.get("updated_at", time.time()),
+                "macro": snapshot.get("macro") or {},
+                "instruments": instruments,
+                "missing_symbols": missing_symbols,
+            },
+            time.time(),
+        )
+    return result
+
+
+def _stage2_cache_key(
+    instruments: list[dict[str, Any]],
+    quotes: dict[str, Any],
+    histories: dict[str, pd.DataFrame],
+    fundamentals: dict[str, Any],
+    config: GatekeeperConfig,
+    market_regime: dict[str, float | None] | None,
+) -> str:
+    history_payload = {
+        key: frame.to_json(
+            orient="split",
+            date_format="iso",
+            double_precision=15,
+        )
+        for key, frame in sorted(histories.items())
+    }
+    payload = {
+        "version": 1,
+        "instruments": instruments,
+        "quotes": quotes,
+        "histories": history_payload,
+        "fundamentals": fundamentals,
+        "config": asdict(config),
+        "market_regime": market_regime,
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _key_signature(symbols: list[str]) -> str:
@@ -418,13 +564,29 @@ def _new_pipeline_state(signature: str) -> dict[str, Any]:
         "signature": signature,
         "statuses": ["idle"] * 5,
         "messages": [""] * 5,
+        "stage_updated_at": [None] * 5,
+        "stage_timestamp_source": "TURSO",
         "stage0_future": None,
         "stage0_result": None,
+        "history_future": None,
+        "history_result": None,
+        "history_error": None,
+        "stage1_future": None,
         "bse_catalog_future": None,
         "bse_catalog_refresh_failed": False,
         "stage1_result": None,
         "stage1_attempted": False,
+        "stage2_future": None,
+        "stage2_progress_events": None,
+        "stage2_progress": {"phase": "", "completed": 0, "total": 0},
+        "stage2_fundamentals_future": None,
+        "stage2_fundamentals_checked_at": 0.0,
+        "stage2_fundamentals_error": None,
+        "stage2_fundamentals_loaded": False,
         "stage2_attempted": False,
+        "stage2_history_refresh_pending": False,
+        "stage2_provisional_status": None,
+        "stage2_provisional_message": None,
         "stage2_decisions": {},
         "stage2_rows": [],
         "stage2_all_rows": [],
@@ -445,11 +607,63 @@ def _new_pipeline_state(signature: str) -> dict[str, Any]:
     }
 
 
+def _background_completion_needs_rerun(
+    state: dict[str, Any],
+    futures: tuple[Any, ...],
+) -> bool:
+    active_ids = {id(future) for future in futures if isinstance(future, Future)}
+    notified = state.setdefault("_background_notified_futures", set())
+    notified.intersection_update(active_ids)
+    completed_ids = {
+        id(future)
+        for future in futures
+        if isinstance(future, Future) and future.done()
+    }
+    new_completions = completed_ids - notified
+    notified.update(new_completions)
+    return bool(new_completions)
+
+
+@st.fragment(run_every="2s")
+def _poll_pipeline_updates(prefix: str, signature: str) -> None:
+    pipeline_state = st.session_state.get("_equity_pipeline_state", {})
+    state = pipeline_state.get(prefix) if isinstance(pipeline_state, dict) else None
+    if not isinstance(state, dict) or state.get("signature") != signature:
+        return
+    futures = (
+        state.get("stage0_future"),
+        state.get("stage1_future"),
+        state.get("stage2_future"),
+        state.get("stage2_fundamentals_future"),
+        state.get("history_future"),
+        state.get("stage3_future"),
+        state.get("stage4_future"),
+    )
+    if _background_completion_needs_rerun(state, futures):
+        st.rerun(scope="app")
+
+
 def _set_stage(
     state: dict[str, Any], index: int, status: str, message: str = ""
 ) -> None:
     state["statuses"][index] = status
     state["messages"][index] = message
+
+
+def _record_stage_db_timestamp(
+    state: dict[str, Any], index: int, timestamp: Any
+) -> None:
+    if not turso_is_configured() or isinstance(timestamp, bool):
+        return
+    try:
+        value = float(timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return
+    if not math.isfinite(value) or value <= 0 or value > time.time():
+        return
+    updated_at = state.setdefault("stage_updated_at", [None] * 5)
+    if isinstance(updated_at, list) and len(updated_at) == len(_STAGE_NAMES):
+        updated_at[index] = value
 
 
 def _consume_stage0_future(state: dict[str, Any]) -> None:
@@ -462,6 +676,13 @@ def _consume_stage0_future(state: dict[str, Any]) -> None:
         _set_stage(state, 0, "failure", _friendly_error(0, error))
     else:
         state["stage0_result"] = result
+        snapshot = result.get("snapshot")
+        if isinstance(snapshot, dict):
+            _record_stage_db_timestamp(
+                state,
+                0,
+                snapshot.get("universe_updated_at", snapshot.get("updated_at")),
+            )
         missing_symbols = result.get("missing_symbols") or []
         if missing_symbols:
             missing_bse = sum(
@@ -476,31 +697,115 @@ def _consume_stage0_future(state: dict[str, Any]) -> None:
             _set_stage(state, 0, "refresh_required", detail)
         else:
             _set_stage(state, 0, "success", "Stage 0 universe is ready.")
-        history = result.get("history_result")
-        if history is not None:
-            history_message = (
-                f"Daily history synced for {history['synced']} listing(s); "
-                f"{history['skipped']} fresh listing(s) skipped."
-            )
-            status = state["statuses"][0]
-            message = state["messages"][0]
-            _set_stage(
-                state,
-                0,
-                status,
-                f"{message} {history_message}".strip(),
-            )
-        elif result.get("instruments"):
+        if result.get("instruments"):
             status = state["statuses"][0]
             message = state["messages"][0]
             if status == "success":
-                message = "Universe ready. Connect Upstox to sync local daily candles."
+                message = "Universe ready. Connect Upstox to sync daily candles into Turso."
             else:
                 message = (
-                    f"{message} Connect Upstox to sync local daily candles."
+                    f"{message} Connect Upstox to sync daily candles into Turso."
                 )
             _set_stage(state, 0, status, message)
+        _start_history_sync(state, result.get("instruments") or [])
     state["stage0_future"] = None
+
+
+def _start_history_sync(
+    state: dict[str, Any], instruments: list[dict[str, Any]]
+) -> None:
+    if state.get("history_future") is not None:
+        return
+    token = _token()
+    keys = [
+        str(instrument.get("instrument_key") or instrument.get("key") or "")
+        .strip()
+        .upper()
+        .replace(":", "|")
+        for instrument in instruments
+        if isinstance(instrument, dict)
+    ]
+    keys = [key for key in keys if key]
+    if not keys or not token:
+        return
+    state["history_future"] = _HISTORY_EXECUTOR.submit(
+        sync_daily_history_sync,
+        keys,
+        token,
+        db_path=STAGE0_DB_PATH,
+    )
+    message = state["messages"][0]
+    if message:
+        message = f"{message} Daily history is syncing in the background."
+    else:
+        message = "Universe ready. Daily history is syncing in the background."
+    _set_stage(
+        state,
+        0,
+        state["statuses"][0],
+        message,
+    )
+
+
+def _consume_history_future(state: dict[str, Any]) -> None:
+    future = state.get("history_future")
+    if not isinstance(future, Future) or not future.done():
+        return
+    try:
+        result = future.result()
+    except Exception as error:
+        _LOGGER.exception("Background daily history sync failed.")
+        state["history_error"] = str(error)
+        synced_count = int(getattr(error, "completed", 0) or 0)
+        _set_stage(
+            state,
+            0,
+            "refresh_required",
+            "Universe is ready, but some daily history could not be synced. "
+            f"Technical screening will use available cached history. "
+            f"{error}",
+        )
+    else:
+        state["history_result"] = result
+        synced_count = int(result.get("synced", 0) or 0)
+        status = state["statuses"][0]
+        message = state["messages"][0]
+        if message:
+            message = f"{message} "
+        _set_stage(
+            state,
+            0,
+            status,
+            f"{message}Daily history synced for "
+            f"{result.get('synced', 0)} listing(s); "
+            f"{result.get('skipped', 0)} fresh listing(s) skipped.",
+        )
+    state["history_future"] = None
+    if state.get("stage2_attempted") and synced_count:
+        if isinstance(state.get("stage2_future"), Future):
+            state["stage2_history_refresh_pending"] = True
+        else:
+            state["stage2_attempted"] = False
+            state["stage3_attempted"] = False
+            state["stage2_provisional_status"] = None
+            state["stage2_provisional_message"] = None
+            _set_stage(
+                state,
+                2,
+                "running",
+                "Daily history sync finished; refreshing technical results with "
+                "the newly cached candles.",
+            )
+    elif state.get("stage2_attempted"):
+        provisional_status = state.pop("stage2_provisional_status", None)
+        provisional_message = state.pop("stage2_provisional_message", None)
+        if isinstance(provisional_status, str):
+            _set_stage(
+                state,
+                2,
+                provisional_status,
+                provisional_message if isinstance(provisional_message, str) else "",
+            )
 
 
 def _format_feature_value(value: Any) -> str:
@@ -685,7 +990,10 @@ def _stage2_table_rows(
             "As_of": quote.get("timestamp"),
         }
         checks = _technical_indicator_checks(features, gatekeeper_config)
-        recommendation = _STAGE2_SIGNAL.get(decision.signal_tier, "NOT RATED")
+        recommendation = _STAGE2_SIGNAL.get(
+            decision.signal_tier,
+            "REJECTED" if not decision.passed else "NOT RATED",
+        )
         rows.append(
             {
                 "Ticker": symbol,
@@ -725,7 +1033,7 @@ def _visible_stage2_rows(
 ) -> list[dict[str, Any]]:
     source_key = (
         "stage2_all_rows"
-        if selected_universe == "Pick individual stocks"
+        if selected_universe in {"Pick individual stocks", "Portfolio holdings"}
         else "stage2_rows"
     )
     rows = state.get(source_key)
@@ -733,13 +1041,82 @@ def _visible_stage2_rows(
         rows = state.get("stage2_rows")
     if not isinstance(rows, list):
         return []
-    if selected_universe == "Pick individual stocks":
-        return [row for row in rows if isinstance(row, dict)]
-    return [
-        row
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _portfolio_fallback_rows(
+    symbols: list[str],
+    instruments: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    def listing_key(ticker: Any) -> str:
+        normalized = str(ticker or "").strip().upper()
+        return (
+            f"{_symbol_base(normalized)}.BO"
+            if normalized.endswith(".BO")
+            else _symbol_base(normalized)
+        )
+
+    represented_keys = {
+        str(row.get("Instrument_key") or "").strip().upper().replace(":", "|")
         for row in rows
-        if isinstance(row, dict) and row.get("Investment_tag") != "REJECT"
-    ]
+        if row.get("Instrument_key")
+    }
+    represented_listings = {
+        listing_key(row.get("Ticker"))
+        for row in rows
+        if row.get("Ticker")
+    }
+    fallback_rows = []
+    for ticker in symbols:
+        selected = _selected_instruments([ticker], instruments)
+        instrument = selected[0] if selected else {}
+        key = str(
+            instrument.get("instrument_key") or instrument.get("key") or ""
+        ).strip().upper().replace(":", "|")
+        if key and key in represented_keys:
+            continue
+        if not key and listing_key(ticker) in represented_listings:
+            continue
+        symbol = str(
+            instrument.get("symbol")
+            or instrument.get("trading_symbol")
+            or ticker
+        ).strip().upper()
+        if instrument.get("segment") == "BSE_EQ" and not symbol.endswith(".BO"):
+            symbol += ".BO"
+        has_listing = bool(key)
+        fallback_rows.append(
+            {
+                "Ticker": symbol,
+                "Instrument_key": key,
+                "Recommendation": "REJECTED" if not has_listing else "NOT RATED",
+                "Investment_tag": "REJECT",
+                "Pass_short": False,
+                "Pass_long": False,
+                "Investment_partial_data_warning": True,
+                "Market_regime_warning": False,
+                "Signal_score": 0,
+                "Positive_signals": 0,
+                "Total_signals": 0,
+                "Indicator_checks": [],
+                "Indicator_signals": "",
+                "Reason": (
+                    (
+                        "Rejected: no matching exchange listing is available for "
+                        "technical screening or stock enrichment; "
+                        "this portfolio holding is retained in the table."
+                    )
+                    if not has_listing
+                    else (
+                        "Technical screening returned no decision for this listing; "
+                        "it is retained in the table."
+                    )
+                ),
+                "Passes_filters": False,
+            }
+        )
+    return fallback_rows
 
 
 def _detail_scalar(value: Any) -> str | None:
@@ -758,7 +1135,7 @@ def _detail_scalar(value: Any) -> str | None:
 def _flatten_detail_values(
     data: dict[str, Any],
     *,
-    limit: int = 30,
+    limit: int = 100,
 ) -> list[tuple[str, str]]:
     rows: list[tuple[str, str]] = []
 
@@ -775,13 +1152,43 @@ def _flatten_detail_values(
         else:
             rendered = _detail_scalar(value)
             if rendered is not None:
-                rows.append((prefix.replace("_", " ").strip().title(), rendered))
+                label = re.sub(
+                    r"(?<=[a-z0-9])(?=[A-Z])",
+                    " ",
+                    prefix.replace("_", " "),
+                )
+                rows.append((label.strip().title(), rendered))
 
     for key, value in data.items():
         visit(value, str(key), 0)
         if len(rows) >= limit:
             break
     return rows
+
+
+def _flatten_fundamental_fields(
+    data: dict[str, Any],
+) -> dict[str, int | float | str | bool]:
+    fields: dict[str, int | float | str | bool] = {}
+
+    def visit(value: Any, path: tuple[str, ...], depth: int) -> None:
+        if len(fields) >= 100 or value is None:
+            return
+        if isinstance(value, dict) and depth < 3:
+            for name, nested in value.items():
+                visit(nested, (*path, str(name)), depth + 1)
+                if len(fields) >= 100:
+                    return
+        elif isinstance(value, (str, bool, int, float)):
+            if isinstance(value, str) and len(value.strip()) > 120:
+                return
+            if isinstance(value, float) and not math.isfinite(value):
+                return
+            label = "Fundamentals · " + " · ".join(path)
+            fields[label] = value
+
+    visit(data, (), 0)
+    return fields
 
 
 def _pipeline_details_for_rows(
@@ -816,11 +1223,11 @@ def _pipeline_details_for_rows(
         quote = quote if isinstance(quote, dict) else {}
         feature_data = (decision.features or {}) if decision else {}
         symbol = str(row.get("Ticker") or "")
-        fundamentals = (
-            fundamentals_by_symbol.get(_symbol_base(symbol), {})
-            if isinstance(fundamentals_by_symbol, dict)
-            else {}
-        )
+        fundamentals = {}
+        if isinstance(fundamentals_by_symbol, dict):
+            fundamentals = fundamentals_by_symbol.get(symbol.strip().upper())
+            if not isinstance(fundamentals, dict):
+                fundamentals = fundamentals_by_symbol.get(_symbol_base(symbol), {})
         fundamentals = fundamentals if isinstance(fundamentals, dict) else {}
         enrichment = enrichments.get(key, {}) if isinstance(enrichments, dict) else {}
         enrichment = enrichment if isinstance(enrichment, dict) else {}
@@ -966,7 +1373,11 @@ def _pipeline_details_for_rows(
                 "Rejection reasons",
                 "; ".join(decision.reject_reasons)
                 if decision and decision.reject_reasons
-                else "None",
+                else (
+                    row.get("Reason")
+                    if not decision and row.get("Reason")
+                    else "None"
+                ),
                 "neg" if decision and decision.reject_reasons else "pos",
                 None,
             )
@@ -1021,7 +1432,7 @@ def _pipeline_details_for_rows(
         ]
         add_group("Investment classification", investment_values)
 
-        fundamental_values = _flatten_detail_values(fundamentals)
+        fundamental_values = _flatten_detail_values(fundamentals, limit=100)
         if fundamental_values:
             add_group(
                 "Fundamentals",
@@ -1035,7 +1446,6 @@ def _pipeline_details_for_rows(
                 "Fundamentals",
                 [("Status", "No cached fundamentals available", "missing", None)],
             )
-
         option_values: list[tuple[str, Any, str, str | None]] = [
             ("Options status", derivatives.get("status", "Not loaded"), "neu", None),
             ("F&O eligible", derivatives.get("is_fno_eligible"), "neu", None),
@@ -1140,6 +1550,7 @@ def _pipeline_details_for_rows(
                 }
             },
             "replace_groups": True,
+            "raw_fields": _flatten_fundamental_fields(fundamentals),
         }
         result_rows.append(row)
     return result_rows
@@ -1148,9 +1559,9 @@ def _pipeline_details_for_rows(
 def _handle_stage0(state: dict[str, Any], symbols: list[str]) -> None:
     if state.get("stage0_future") is not None:
         return
-    _set_stage(state, 0, "running", "Preparing the local universe and daily candles.")
+    _set_stage(state, 0, "running", "Preparing the selected universe.")
     state["stage0_future"] = _PIPELINE_EXECUTOR.submit(
-        _stage0_prepare, symbols, _token()
+        _stage0_prepare, symbols
     )
 
 
@@ -1168,9 +1579,6 @@ def _handle_stage1(
         _set_stage(state, 1, "refresh_required", "Load a Stage 0 equity universe first.")
         return
     token = _token()
-    if not token:
-        _set_stage(state, 1, "failure", "Connect Upstox or configure UPSTOX_ANALYTICS_TOKEN.")
-        return
     _set_stage(state, 1, "running", "Loading live quotes from Upstox.")
     try:
         with st.status(
@@ -1182,16 +1590,35 @@ def _handle_stage1(
                 instrument_keys=keys,
                 access_token=token,
                 session_state=session_state,
+                stale_while_revalidate=True,
             )
+            source_labels = {
+                "LIVE_API": "Live quotes fetched from Upstox.",
+                "TURSO_CACHE": "Fresh quotes loaded from Turso cache.",
+                "SESSION_CACHE": "Fresh quotes loaded from session cache.",
+                "CACHE": "Fresh quotes loaded from process cache.",
+                "STALE_CACHE": "Showing cached quotes while refresh runs in background.",
+                "EMPTY": "No quote request was needed; no listings were selected.",
+            }
             progress.update(
-                label="Live quote request completed.",
+                label=source_labels.get(
+                    result.get("source") if isinstance(result, dict) else None,
+                    "Quote snapshot loaded.",
+                ),
                 state="complete",
                 expanded=False,
+            )
+        if result.get("refresh_required") is True and token:
+            state["stage1_future"] = _STAGE1_EXECUTOR.submit(
+                get_stage1_pulse_cached,
+                instrument_keys=keys,
+                access_token=token,
             )
     except (OSError, RuntimeError, sqlite3.Error, TimeoutError, ValueError) as error:
         _set_stage(state, 1, "failure", _friendly_error(1, error))
         return
     state["stage1_result"] = result
+    _record_stage_db_timestamp(state, 1, result.get("fetched_at"))
     quotes = result.get("quotes") if isinstance(result, dict) else {}
     count = len(quotes) if isinstance(quotes, dict) else 0
     if count == len(keys):
@@ -1200,7 +1627,12 @@ def _handle_stage1(
                 state,
                 1,
                 "refresh_required",
-                f"Showing {count} stale cached quote(s); refresh when the market is open.",
+                f"Showing {count} cached quote(s) while live quotes refresh "
+                + (
+                    "in the background."
+                    if token
+                    else "Connect Upstox to refresh them."
+                ),
             )
         else:
             _set_stage(state, 1, "success", f"Live quote available for {count} listing(s).")
@@ -1237,6 +1669,363 @@ def _handle_stage1(
         )
 
 
+def _consume_stage1_future(state: dict[str, Any]) -> None:
+    future = state.get("stage1_future")
+    if not isinstance(future, Future) or not future.done():
+        return
+    state["stage1_future"] = None
+    try:
+        result = future.result()
+    except Exception as error:
+        _LOGGER.exception("Background live quote refresh failed.")
+        state["stage1_refresh_error"] = str(error)
+        _set_stage(
+            state,
+            1,
+            "refresh_required",
+            "Showing cached quotes; background live quote refresh failed. "
+            f"{error}",
+        )
+        return
+    state["stage1_result"] = result
+    _record_stage_db_timestamp(
+        state,
+        1,
+        result.get("fetched_at") if isinstance(result, dict) else None,
+    )
+    quotes = result.get("quotes") if isinstance(result, dict) else {}
+    count = len(quotes) if isinstance(quotes, dict) else 0
+    _set_stage(
+        state,
+        1,
+        "success" if count else "refresh_required",
+        f"Live quotes refreshed for {count} listing(s) in the background.",
+    )
+    if state.get("stage2_attempted"):
+        if isinstance(state.get("stage2_future"), Future):
+            state["stage2_history_refresh_pending"] = True
+        else:
+            state["stage2_attempted"] = False
+            state["stage3_attempted"] = False
+        _set_stage(
+            state,
+            2,
+            "running",
+            "Live quotes refreshed; updating technical results from the cache.",
+        )
+
+
+def _stage2_batch_worker(
+    instruments: list[dict[str, Any]],
+    quotes: dict[str, Any],
+    config: GatekeeperConfig,
+    market_regime: dict[str, float | None] | None,
+    progress_events: Queue,
+    selected_symbols: list[str] | None = None,
+) -> dict[str, Any]:
+    keys = [
+        str(instrument.get("instrument_key") or instrument.get("key") or "")
+        .strip()
+        .upper()
+        .replace(":", "|")
+        for instrument in instruments
+    ]
+    progress_events.put(
+        {"phase": "cache", "completed": 0, "total": len(keys)}
+    )
+    histories = load_cached_history_frames(
+        STAGE0_DB_PATH,
+        keys,
+        limit_bars=260,
+    )
+    fundamental_symbols = list(
+        dict.fromkeys(
+            [
+                *(
+                    str(
+                        instrument.get("symbol")
+                        or instrument.get("trading_symbol")
+                        or ""
+                    ).strip().upper()
+                    for instrument in instruments
+                ),
+                *(str(symbol).strip().upper() for symbol in selected_symbols or []),
+            ]
+        )
+    )
+    fundamental_symbols = [symbol for symbol in fundamental_symbols if symbol]
+    fundamentals = get_fundamental_snapshots(fundamental_symbols)
+    progress_events.put(
+        {
+            "phase": "cache",
+            "completed": len(keys),
+            "total": len(keys),
+            "histories": len(histories),
+            "fundamentals": len(fundamentals),
+            "fundamental_total": len(fundamental_symbols),
+        }
+    )
+    cache_key = _stage2_cache_key(
+        instruments,
+        quotes,
+        histories,
+        fundamentals,
+        config,
+        market_regime,
+    )
+    cached = read_stage_cache("technical_screen", cache_key)
+    decisions = None
+    stage2_db_timestamp = None
+    if cached is not None:
+        cached_decisions = cached["payload"].get("decisions")
+        if isinstance(cached_decisions, list):
+            try:
+                decisions = [
+                    GatekeeperDecision(**item)
+                    for item in cached_decisions
+                    if isinstance(item, dict)
+                ]
+            except (TypeError, ValueError):
+                decisions = None
+            if decisions is not None and len(decisions) != len(cached_decisions):
+                decisions = None
+            if decisions is not None:
+                stage2_db_timestamp = cached.get("fetched_at")
+    cache_hit = decisions is not None
+    if decisions is None:
+
+        def report_screen_progress(done: int, total: int) -> None:
+            if done % STAGE2_PROGRESS_INTERVAL == 0 or done == total:
+                progress_events.put(
+                    {"phase": "screen", "completed": done, "total": total}
+                )
+
+        result = run_stage2_batch(
+            instruments,
+            quotes,
+            histories,
+            fundamentals_by_symbol=fundamentals,
+            max_instruments=len(keys),
+            min_avg_turnover_inr=0,
+            config=config,
+            session_state=None,
+            market_regime=market_regime,
+            on_progress=report_screen_progress,
+        )
+        decisions = result.decisions
+        write_stage_cache(
+            "technical_screen",
+            cache_key,
+            {"decisions": [asdict(decision) for decision in decisions]},
+            time.time(),
+        )
+        saved_cache = read_stage_cache("technical_screen", cache_key)
+        if saved_cache is not None:
+            stage2_db_timestamp = saved_cache.get("fetched_at")
+    else:
+        progress_events.put(
+            {"phase": "screen", "completed": len(keys), "total": len(keys)}
+        )
+    return {
+        "decisions": decisions,
+        "fundamentals": fundamentals,
+        "db_timestamp": stage2_db_timestamp,
+        "cache_hit": cache_hit,
+        "history_count": len(histories),
+        "stock_count": len(keys),
+        "fundamental_count": len(fundamentals),
+        "fundamental_total": len(fundamental_symbols),
+    }
+
+
+def _consume_stage2_progress(state: dict[str, Any]) -> None:
+    events = state.get("stage2_progress_events")
+    if not isinstance(events, Queue):
+        return
+    while True:
+        try:
+            state["stage2_progress"] = events.get_nowait()
+        except Empty:
+            return
+
+
+def _refresh_stage2_fundamentals(
+    symbols: list[str],
+    instruments: list[dict[str, Any]],
+    quotes: dict[str, Any],
+    prior_fundamentals: dict[str, Any],
+    decisions: dict[str, GatekeeperDecision],
+    config: GatekeeperConfig,
+    market_regime: dict[str, float | None] | None,
+) -> dict[str, Any]:
+    refreshed = get_fundamental_snapshots(symbols)
+    fundamentals = dict(prior_fundamentals)
+    fundamentals.update(refreshed)
+    if fundamentals == prior_fundamentals:
+        return {"changed": False}
+    instruments_by_key = {
+        str(instrument.get("instrument_key") or instrument.get("key") or "")
+        .strip()
+        .upper()
+        .replace(":", "|"): instrument
+        for instrument in instruments
+    }
+    updated_decisions = {}
+    for key, decision in decisions.items():
+        instrument = instruments_by_key.get(key, {})
+        symbol = str(
+            instrument.get("symbol")
+            or instrument.get("trading_symbol")
+            or decision.symbol
+        ).strip().upper()
+        snapshot = fundamentals.get(symbol)
+        if not isinstance(snapshot, dict):
+            snapshot = fundamentals.get(_symbol_base(symbol), {})
+        updated_decisions[key] = evaluate_jev_gatekeeper(
+            key,
+            decision.symbol,
+            quotes.get(key),
+            decision.features,
+            snapshot if isinstance(snapshot, dict) else {},
+            config,
+            market_regime,
+        )
+    updated_decisions = dict(
+        sorted(
+            updated_decisions.items(),
+            key=lambda item: (-item[1].score, item[0]),
+        )
+    )
+    return {
+        "changed": True,
+        "fundamentals": fundamentals,
+        "decisions": updated_decisions,
+    }
+
+
+def _consume_stage2_fundamentals_future(
+    state: dict[str, Any],
+    instruments: list[dict[str, Any]],
+) -> None:
+    future = state.get("stage2_fundamentals_future")
+    if not isinstance(future, Future) or not future.done():
+        return
+    state["stage2_fundamentals_future"] = None
+    try:
+        refreshed = future.result()
+    except Exception as error:
+        _LOGGER.exception("Background fundamentals cache refresh failed.")
+        state["stage2_fundamentals_error"] = str(error)
+        return
+    if not isinstance(refreshed, dict):
+        state["stage2_fundamentals_error"] = (
+            "The fundamentals cache returned an invalid refresh result."
+        )
+        _LOGGER.error("%s", state["stage2_fundamentals_error"])
+        return
+    state["stage2_fundamentals_error"] = None
+    if not refreshed.get("changed"):
+        return
+    fundamentals = refreshed.get("fundamentals")
+    decisions = refreshed.get("decisions")
+    if not isinstance(fundamentals, dict) or not isinstance(decisions, dict):
+        state["stage2_fundamentals_error"] = (
+            "The fundamentals cache returned incomplete refresh data."
+        )
+        _LOGGER.error("%s", state["stage2_fundamentals_error"])
+        return
+    state["stage2_fundamentals"] = fundamentals
+    state["stage2_decisions"] = decisions
+    st.session_state["_stage2_gatekeeper_decisions"] = decisions
+    quotes = (
+        state.get("stage1_result", {}).get("quotes", {})
+        if isinstance(state.get("stage1_result"), dict)
+        else {}
+    )
+    quotes = quotes if isinstance(quotes, dict) else {}
+    config = GatekeeperConfig(**state.get("gatekeeper_config", {}))
+    decision_values = list(decisions.values())
+    passed_decisions = [
+        decision for decision in decision_values if decision.passed and decision.features
+    ]
+    state["stage2_rows"] = _stage2_table_rows(
+        passed_decisions, instruments, quotes, config
+    )
+    state["stage2_all_rows"] = _stage2_table_rows(
+        decision_values,
+        instruments,
+        quotes,
+        config,
+        include_rejected=True,
+    )
+    state["stage3_attempted"] = False
+
+
+def _start_stage2_fundamentals_refresh(
+    state: dict[str, Any],
+    instruments: list[dict[str, Any]],
+) -> None:
+    if (
+        not state.get("stage2_fundamentals_loaded")
+        or isinstance(state.get("stage2_fundamentals_future"), Future)
+    ):
+        return
+    symbols = list(
+        dict.fromkeys(
+            [
+                *(
+                    str(
+                        instrument.get("symbol")
+                        or instrument.get("trading_symbol")
+                        or ""
+                    ).strip().upper()
+                    for instrument in instruments
+                ),
+                *(
+                    str(symbol).strip().upper()
+                    for symbol in state.get("selected_symbols", [])
+                ),
+            ]
+        )
+    )
+    symbols = [symbol for symbol in symbols if symbol]
+    if not symbols:
+        return
+    priority_symbols = tuple(symbols)
+    if state.get("stage2_fundamentals_priority_symbols") != priority_symbols:
+        prioritize_fundamentals(list(priority_symbols))
+        state["stage2_fundamentals_priority_symbols"] = priority_symbols
+    fundamentals = state.get("stage2_fundamentals")
+    coverage = len(fundamentals) if isinstance(fundamentals, dict) else 0
+    interval = 30 if coverage < len(symbols) else 300
+    now = time.monotonic()
+    if now - float(state.get("stage2_fundamentals_checked_at") or 0) < interval:
+        return
+    state["stage2_fundamentals_checked_at"] = now
+    prior_fundamentals = (
+        fundamentals if isinstance(fundamentals, dict) else {}
+    )
+    decisions = state.get("stage2_decisions")
+    decisions = decisions if isinstance(decisions, dict) else {}
+    stage1_result = state.get("stage1_result")
+    quotes = (
+        stage1_result.get("quotes")
+        if isinstance(stage1_result, dict)
+        and isinstance(stage1_result.get("quotes"), dict)
+        else {}
+    )
+    state["stage2_fundamentals_future"] = _STAGE2_EXECUTOR.submit(
+        _refresh_stage2_fundamentals,
+        symbols,
+        instruments,
+        dict(quotes),
+        dict(prior_fundamentals),
+        dict(decisions),
+        GatekeeperConfig(**state.get("gatekeeper_config", {})),
+        state.get("market_regime"),
+    )
+
+
 def _handle_stage2(
     state: dict[str, Any],
     instruments: list[dict[str, Any]],
@@ -1261,58 +2050,75 @@ def _handle_stage2(
         state["stage2_all_rows"] = []
         _set_stage(state, 2, "refresh_required", "Load Stage 0 before screening.")
         return
+    progress_events = Queue()
+    state["stage2_progress_events"] = progress_events
+    state["stage2_progress"] = {
+        "phase": "cache",
+        "completed": 0,
+        "total": len(keys),
+    }
+    effective_config = config or GatekeeperConfig()
+    _set_stage(
+        state,
+        2,
+        "running",
+        f"Screening all {len(keys)} selected stocks in the background.",
+    )
+    state["stage2_future"] = _STAGE2_EXECUTOR.submit(
+        _stage2_batch_worker,
+        instruments,
+        dict(quotes),
+        effective_config,
+        market_regime,
+        progress_events,
+        list(state.get("selected_symbols") or []),
+    )
+
+
+def _consume_stage2_future(
+    state: dict[str, Any],
+    instruments: list[dict[str, Any]],
+) -> None:
+    _consume_stage2_progress(state)
+    future = state.get("stage2_future")
+    if not isinstance(future, Future) or not future.done():
+        return
+    state["stage2_future"] = None
     try:
-        _set_stage(
-            state,
-            2,
-            "running",
-            f"Calculating local technical features for {len(keys)} stocks.",
-        )
-        with st.status(
-            f"Screening {len(keys)} stocks using local history…",
-            expanded=True,
-        ) as progress:
-            progress.write("Loading cached OHLCV and fundamentals from SQLite.")
-            histories = load_cached_history_frames(
-                STAGE0_DB_PATH,
-                keys,
-                limit_bars=260,
-            )
-            fundamentals = get_fundamental_snapshots(
-                [
-                    str(
-                        instrument.get("symbol")
-                        or instrument.get("trading_symbol")
-                        or ""
-                    ).strip().upper()
-                    for instrument in instruments
-                ]
-            )
-            state["stage2_fundamentals"] = fundamentals
-            progress.write("Calculating indicators and applying Jev gatekeeper rules.")
-            result = run_stage2_batch(
-                instruments,
-                quotes,
-                histories,
-                fundamentals_by_symbol=fundamentals,
-                max_instruments=len(keys),
-                min_avg_turnover_inr=0,
-                config=config or GatekeeperConfig(),
-                session_state=st.session_state,
-                market_regime=market_regime,
-            )
-            progress.update(
-                label="Technical screening completed.",
-                state="complete",
-                expanded=False,
-            )
-    except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+        result = future.result()
+    except Exception as error:
+        _LOGGER.exception("Background technical screening failed.")
         _set_stage(state, 2, "failure", _friendly_error(2, error))
         return
-    decisions = result.decisions
+    if not isinstance(result, dict):
+        error = ValueError("Technical screening returned an invalid result.")
+        _LOGGER.error("%s", error)
+        _set_stage(state, 2, "failure", _friendly_error(2, error))
+        return
+    decisions = result.get("decisions")
+    if not isinstance(decisions, list) or not all(
+        isinstance(decision, GatekeeperDecision) for decision in decisions
+    ):
+        error = ValueError("Technical screening returned an invalid result.")
+        _LOGGER.error("%s", error)
+        _set_stage(state, 2, "failure", _friendly_error(2, error))
+        return
+    quotes = (
+        state.get("stage1_result", {}).get("quotes", {})
+        if isinstance(state.get("stage1_result"), dict)
+        else {}
+    )
+    quotes = quotes if isinstance(quotes, dict) else {}
+    state["stage2_fundamentals"] = result.get("fundamentals", {})
+    state["stage2_fundamentals_loaded"] = True
+    state["stage2_fundamentals_checked_at"] = time.monotonic()
+    state["stage2_fundamentals_error"] = None
     state["stage2_decisions"] = {
         decision.instrument_key: decision for decision in decisions
     }
+    st.session_state["_stage2_gatekeeper_decisions"] = state["stage2_decisions"]
+    _record_stage_db_timestamp(state, 2, result.get("db_timestamp"))
+    config = GatekeeperConfig(**state.get("gatekeeper_config", {}))
     passed_decisions = [
         decision for decision in decisions if decision.passed and decision.features
     ]
@@ -1332,18 +2138,20 @@ def _handle_stage2(
     feature_count = sum(bool(decision.features) for decision in decisions)
     passed_count = len(passed_decisions)
     quote_count = sum(decision.instrument_key in quotes for decision in decisions)
+    stage1 = state.get("stage1_result")
     stale_quotes = isinstance(stage1, dict) and stage1.get("source") == "STALE_CACHE"
     if (
         feature_count == len(decisions)
         and quote_count == len(decisions)
         and not stale_quotes
     ):
+        rejected_count = len(decisions) - passed_count
         _set_stage(
             state,
             2,
             "success",
-            f"Technical screen complete: {passed_count} of {len(decisions)} "
-            "stocks passed Jev rules.",
+            f"Technical screen complete: {passed_count} passed, "
+            f"{rejected_count} rejected (out of {len(decisions)} stocks).",
         )
     else:
         _set_stage(
@@ -1437,6 +2245,8 @@ def _stage3_batch_worker(
     quotes: dict[str, Any],
     token: str,
     progress_events: Queue[dict[str, Any]],
+    enriched_keys: set[str] | None = None,
+    include_rejected: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     by_key = {
         str(instrument.get("instrument_key") or instrument.get("key") or "")
@@ -1451,9 +2261,13 @@ def _stage3_batch_worker(
         (
             decision
             for decision in passed_decisions
-            if decision.passed and decision.features
+            if include_rejected or decision.passed and decision.features
         ),
-        key=lambda decision: (-decision.score, decision.instrument_key),
+        key=lambda decision: (
+            decision.instrument_key in (enriched_keys or set()),
+            -decision.score,
+            decision.instrument_key,
+        ),
     )
     progress_events.put(
         {"completed": 0, "enriched": 0, "total": len(ordered), "current": ""}
@@ -1522,6 +2336,8 @@ def _stage3_batch_worker(
                     "completed": completed,
                     "enriched_delta": 1,
                     "current": symbol,
+                    "result_key": key,
+                    "result": enrichment,
                     "in_flight": min(
                         _STAGE3_MAX_CONCURRENCY,
                         len(futures) - completed,
@@ -1534,15 +2350,32 @@ def _stage3_batch_worker(
 def _start_stage3_batch(
     state: dict[str, Any],
     instruments: list[dict[str, Any]],
+    *,
+    include_rejected: bool = False,
 ) -> None:
     state["stage3_attempted"] = True
+    state["stage3_include_rejected"] = include_rejected
     passed = [
         decision
         for decision in state.get("stage2_decisions", {}).values()
-        if decision.passed and decision.features
+        if include_rejected or decision.passed and decision.features
     ]
     if not passed:
-        _set_stage(state, 3, "success", "No stocks passed Stage 2; no enrichment needed.")
+        if include_rejected and state.get("selected_symbols"):
+            _set_stage(
+                state,
+                3,
+                "refresh_required",
+                "No selected portfolio holding has a matching exchange listing "
+                "for enrichment.",
+            )
+        else:
+            _set_stage(
+                state,
+                3,
+                "success",
+                "No stocks passed Stage 2; no enrichment needed.",
+            )
         return
     token = _token()
     if not token:
@@ -1551,7 +2384,7 @@ def _start_stage3_batch(
             3,
             "failure",
             "Connect Upstox or configure UPSTOX_ANALYTICS_TOKEN to load stock "
-            "enrichment for Stage 2 passes.",
+            "enrichment for the selected stocks.",
         )
         return
     stage1 = state.get("stage1_result")
@@ -1565,11 +2398,18 @@ def _start_stage3_batch(
         "current": "Starting",
     }
     state["stage3_errors"] = {}
+    existing_results = state.get("stage3_results")
+    enriched_keys = (
+        set(existing_results)
+        if isinstance(existing_results, dict)
+        else set()
+    )
     _set_stage(
         state,
         3,
         "running",
-        f"Enriching 0 of {len(passed)} Stage 2-passed stocks.",
+        f"Loading cached enrichment and updating missing data for "
+        f"{len(passed)} selected stocks in the background.",
     )
     state["stage3_future"] = _PIPELINE_EXECUTOR.submit(
         _stage3_batch_worker,
@@ -1578,6 +2418,8 @@ def _start_stage3_batch(
         quotes if isinstance(quotes, dict) else {},
         token,
         progress_events,
+        enriched_keys,
+        include_rejected,
     )
 
 
@@ -1667,6 +2509,15 @@ def _consume_stage3_future(state: dict[str, Any]) -> None:
                 event = events.get_nowait()
             except Empty:
                 break
+            result_key = event.pop("result_key", None)
+            if result_key is not None:
+                result = event.pop("result")
+                state.setdefault("stage3_results", {})[result_key] = result
+                _record_stage_db_timestamp(
+                    state,
+                    3,
+                    result.get("fetched_at") if isinstance(result, dict) else None,
+                )
             enriched_delta = int(event.pop("enriched_delta", 0))
             progress["enriched"] = int(progress.get("enriched", 0)) + enriched_delta
             progress.update(event)
@@ -1693,7 +2544,13 @@ def _consume_stage3_future(state: dict[str, Any]) -> None:
     except (OSError, RuntimeError, sqlite3.Error, TimeoutError, ValueError) as error:
         _set_stage(state, 3, "failure", _friendly_error(3, error))
     else:
-        state["stage3_results"] = results
+        state.setdefault("stage3_results", {}).update(results)
+        for result in results.values():
+            _record_stage_db_timestamp(
+                state,
+                3,
+                result.get("fetched_at") if isinstance(result, dict) else None,
+            )
         state["stage3_errors"] = errors
         available_feeds, coverage_message, actionable_feed_gaps = (
             _stage3_coverage_message(results)
@@ -1704,7 +2561,7 @@ def _consume_stage3_future(state: dict[str, Any]) -> None:
                 state,
                 3,
                 "failure",
-                f"Enrichment failed for all {len(errors)} Stage 2-passed stocks. "
+                f"Enrichment failed for all {len(errors)} selected stocks. "
                 f"{next(iter(errors.values()))}",
             )
         elif errors:
@@ -1715,6 +2572,20 @@ def _consume_stage3_future(state: dict[str, Any]) -> None:
                 f"Enrichment loaded for {len(results)} of "
                 f"{progress.get('total', len(results) + len(errors))} stocks; "
                 f"{len(errors)} could not be loaded. {next(iter(errors.values()))}",
+            )
+        elif state.get("stage3_include_rejected") and (
+            missing_count := max(
+                0,
+                len(state.get("selected_symbols", [])) - len(results) - len(errors),
+            )
+        ):
+            _set_stage(
+                state,
+                3,
+                "refresh_required",
+                f"Enrichment loaded for {len(results)} of "
+                f"{len(state.get('selected_symbols', []))} portfolio holdings; "
+                f"{missing_count} have no matching exchange listing to enrich.",
             )
         elif has_feed_gaps:
             _set_stage(
@@ -1728,7 +2599,7 @@ def _consume_stage3_future(state: dict[str, Any]) -> None:
                 state,
                 3,
                 "success",
-                f"Enrichment loaded for all {len(results)} Stage 2-passed stocks.",
+                f"Enrichment loaded for all {len(results)} selected stocks.",
             )
     state["stage3_future"] = None
 
@@ -1791,7 +2662,13 @@ def _consume_stage4_future(state: dict[str, Any]) -> None:
                 break
             result_key = event.pop("result_key", None)
             if result_key is not None:
-                state["stage4_results"][result_key] = event.pop("result")
+                result = event.pop("result")
+                state["stage4_results"][result_key] = result
+                _record_stage_db_timestamp(
+                    state,
+                    4,
+                    result.get("created_at") if isinstance(result, dict) else None,
+                )
             error_key = event.pop("error_key", None)
             if error_key is not None:
                 state.setdefault("stage4_errors", {})[error_key] = event.pop("error")
@@ -1826,6 +2703,12 @@ def _consume_stage4_future(state: dict[str, Any]) -> None:
         _set_stage(state, 4, "failure", _friendly_error(4, error))
     else:
         state["stage4_results"].update(results)
+        for result in results.values():
+            _record_stage_db_timestamp(
+                state,
+                4,
+                result.get("created_at") if isinstance(result, dict) else None,
+            )
         total = int(progress.get("total", len(results) + len(errors)))
         if errors and not results:
             _set_stage(
@@ -2055,16 +2938,14 @@ def _stage_counts(
     stage1 = state.get("stage1_result")
     quotes = stage1.get("quotes", {}) if isinstance(stage1, dict) else {}
     stage2 = state.get("stage2_decisions", {})
-    passed_count = sum(
+    screened_count = sum(
         key in stage2
-        and stage2[key].passed
-        and bool(stage2[key].features)
         for key in keys
     ) if isinstance(stage2, dict) else 0
     return [
         len(instruments),
         len(quotes) if isinstance(quotes, dict) else 0,
-        passed_count,
+        screened_count,
         max(
             sum(key in state["stage3_results"] for key in keys),
             int((state.get("stage3_progress") or {}).get("enriched", 0)),
@@ -2076,6 +2957,12 @@ def _stage_counts(
 def _stage_display_status(state: dict[str, Any], index: int) -> str:
     """Keep completed earlier stages visibly complete while a later stage runs."""
     status = state["statuses"][index]
+    if (
+        index == 2
+        and state.get("stage2_provisional_status") is not None
+        and status != "failure"
+    ):
+        return "success"
     if index == 1 and status not in {"failure", "refresh_required"}:
         stage1 = state.get("stage1_result")
         quotes = stage1.get("quotes") if isinstance(stage1, dict) else None
@@ -2089,6 +2976,21 @@ def _stage_display_status(state: dict[str, Any], index: int) -> str:
     return status
 
 
+def _stage_updated_label(state: dict[str, Any], index: int) -> str:
+    updated_at = state.get("stage_updated_at")
+    timestamp = (
+        updated_at[index]
+        if isinstance(updated_at, list) and len(updated_at) > index
+        else None
+    )
+    if not isinstance(timestamp, (int, float)):
+        return "No database timestamp"
+    local_time = datetime.fromtimestamp(
+        float(timestamp), timezone.utc
+    ).astimezone(_IST)
+    return f"DB · {local_time.strftime('%d %b %Y · %I:%M %p')} IST"
+
+
 def _stage2_editor_disabled(state: dict[str, Any]) -> bool:
     return state["statuses"][3] == "running" or state["statuses"][4] == "running"
 
@@ -2097,6 +2999,8 @@ def _stage_totals(
     selected_count: int,
     instruments: list[dict[str, Any]],
     state: dict[str, Any],
+    *,
+    enrich_rejected: bool = False,
 ) -> list[int]:
     decisions = state.get("stage2_decisions", {})
     passed_count = (
@@ -2110,13 +3014,32 @@ def _stage_totals(
     return [
         selected_count,
         len(instruments),
-        len(instruments),
-        passed_count,
-        passed_count,
+        selected_count if enrich_rejected else len(instruments),
+        selected_count if enrich_rejected else passed_count,
+        selected_count if enrich_rejected else passed_count,
     ]
 
 
-@st.fragment(run_every="5s")
+def _technical_count_label(
+    state: dict[str, Any],
+    screened_count: int,
+    total: int,
+) -> str:
+    if total > 0 and screened_count >= total:
+        decisions = state.get("stage2_decisions", {})
+        passed_count = (
+            sum(
+                decision.passed and bool(decision.features)
+                for decision in decisions.values()
+            )
+            if isinstance(decisions, dict)
+            else 0
+        )
+        return f"P{passed_count} · R{total - passed_count}"
+    return f"{screened_count}/{total}"
+
+
+@st.fragment
 def render_equity_pipeline(
     *,
     scope: str,
@@ -2213,11 +3136,17 @@ def render_equity_pipeline(
         for key in ("equity_holdings", "portfolio"):
             holdings = st.session_state.get(key)
             if isinstance(holdings, pd.DataFrame) and "Ticker" in holdings.columns:
-                symbols.extend(
-                    _symbol_base(ticker)
-                    for ticker in holdings["Ticker"].dropna().astype(str)
-                )
-        symbols = sorted(set(symbols) & available_symbols)
+                for ticker in holdings["Ticker"].dropna().astype(str):
+                    normalized = ticker.strip().upper()
+                    if normalized.endswith(".NS"):
+                        normalized = normalized.removesuffix(".NS")
+                    elif not normalized.endswith(".BO"):
+                        normalized = _symbol_base(normalized)
+                    if normalized:
+                        symbols.append(normalized)
+        symbols = sorted(set(symbols))
+        for symbol in symbols:
+            labels.setdefault(symbol, symbol)
     else:
         watchlist_key = f"market_{prefix}_scan_symbols"
         if watchlist_key not in st.session_state:
@@ -2266,6 +3195,17 @@ def render_equity_pipeline(
                 "Stage 0 data is stale or only partially available; refresh it.",
             )
         pipeline_state[prefix] = state
+    if state.get("stage_timestamp_source") != "TURSO":
+        state["stage_updated_at"] = [None] * len(_STAGE_NAMES)
+        state["stage_timestamp_source"] = "TURSO"
+    if isinstance(stage0_snapshot, dict):
+        _record_stage_db_timestamp(
+            state,
+            0,
+            stage0_snapshot.get(
+                "universe_updated_at", stage0_snapshot.get("updated_at")
+            ),
+        )
     if bse_data_missing and state.get("bse_catalog_refresh_failed"):
         if st.button(
             "Retry BSE listing refresh",
@@ -2374,8 +3314,37 @@ def render_equity_pipeline(
         state["gatekeeper_settings_version"] = 4
         state["gatekeeper_widgets_initialized"] = False
 
+    enrich_all_portfolio = selected_universe == "Portfolio holdings"
     counts = _stage_counts(state, instruments)
-    totals = _stage_totals(len(symbols), instruments, state)
+    portfolio_fallbacks = (
+        _portfolio_fallback_rows(
+            symbols,
+            instruments,
+            state.get("stage2_all_rows", []),
+        )
+        if enrich_all_portfolio
+        else []
+    )
+    if (
+        enrich_all_portfolio
+        and state.get("stage2_attempted")
+        and not isinstance(state.get("stage2_future"), Future)
+        and state["statuses"][2] not in {"idle", "running", "failure"}
+    ):
+        counts[2] += sum(
+            row.get("Recommendation") == "REJECTED"
+            for row in portfolio_fallbacks
+        )
+    totals = _stage_totals(
+        len(symbols),
+        instruments,
+        state,
+        enrich_rejected=enrich_all_portfolio,
+    )
+    has_stage2_passes = any(
+        decision.passed and bool(decision.features)
+        for decision in state.get("stage2_decisions", {}).values()
+    )
 
     def apply_gatekeeper_change(field: str, widget_key: str) -> None:
         if state["statuses"][3] == "running" or widget_key not in st.session_state:
@@ -2440,6 +3409,12 @@ def render_equity_pipeline(
           position:relative;z-index:1;
           display:flex!important;align-items:center!important;justify-content:center!important;
           gap:.34rem!important;margin:0!important;width:100%!important;
+        }
+        .pipeline-stage-updated {
+          overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+          margin:.05rem .3rem .18rem;text-align:left;
+          color:#91a2b8;font-size:.61rem;line-height:1.2;
+          letter-spacing:.01em;font-variant-numeric:tabular-nums;
         }
         [class*="st-key-equity-pipeline-"] button[kind="secondary"] [data-testid="stMarkdownContainer"] {
           flex:0 0 auto!important;text-align:center!important;
@@ -2599,6 +3574,7 @@ def render_equity_pipeline(
           [class*="st-key-equity-pipeline-"] button[kind="secondary"] code {
             font-size:.58rem!important;padding:.06rem .26rem!important;
           }
+          .pipeline-stage-updated {font-size:.57rem;margin:.1rem .1rem .2rem;}
           [class*="st-key-equity-pipeline-2-"] button[kind="secondary"] {
             padding-right:1.6rem!important;
           }
@@ -2638,7 +3614,23 @@ def render_equity_pipeline(
         container_key = f"equity-pipeline-{index}-{status}"
         with column:
             with st.container(key=container_key):
-                count_label = f"{counts[index]}/{totals[index]}"
+                st.markdown(
+                    '<div class="pipeline-stage-updated" title="Last updated in '
+                    'India Standard Time">'
+                    f"{escape(_stage_updated_label(state, index))}</div>",
+                    unsafe_allow_html=True,
+                )
+                if (
+                    index == 2
+                    and counts[index] >= totals[index]
+                ):
+                    count_label = _technical_count_label(
+                        state,
+                        counts[index],
+                        totals[index],
+                    )
+                else:
+                    count_label = f"{counts[index]}/{totals[index]}"
                 clicks.append(
                     st.button(
                         f"{stage_name}   `{count_label}`",
@@ -2649,7 +3641,7 @@ def render_equity_pipeline(
                         disabled=(
                             index < 4
                             or status == "running"
-                            or (index == 4 and counts[2] == 0)
+                            or (index == 4                             and not has_stage2_passes)
                         ),
                         width="stretch",
                     )
@@ -2895,16 +3887,37 @@ def render_equity_pipeline(
             symbols,
             instruments,
             market_regime,
+            enrich_rejected=enrich_all_portfolio,
         )
+    if any(
+        isinstance(state.get(key), Future)
+        for key in (
+            "stage0_future",
+            "stage1_future",
+            "stage2_future",
+            "stage2_fundamentals_future",
+            "history_future",
+            "stage3_future",
+            "stage4_future",
+        )
+    ):
+        _poll_pipeline_updates(prefix, signature)
 
     for index, message in enumerate(state["messages"]):
         if message:
             if state["statuses"][index] == "failure":
                 st.error(f"{_STAGE_NAMES[index]}: {message}")
             elif state["statuses"][index] == "refresh_required":
-                st.info(f"{_STAGE_NAMES[index]}: {message}")
-            elif state["statuses"][index] == "running":
-                st.info(f"{_STAGE_NAMES[index]}: {message}")
+                if not (
+                    index == 2
+                    and state.get("stage2_provisional_status") is not None
+                ):
+                    st.info(f"{_STAGE_NAMES[index]}: {message}")
+    if state.get("stage2_fundamentals_error"):
+        st.info(
+            "Background fundamentals refresh failed; showing any cached values. "
+            f"{state['stage2_fundamentals_error']}"
+        )
 
     if symbols:
         nifty_price = market_regime["nifty_price"]
@@ -2918,8 +3931,11 @@ def render_equity_pipeline(
                 "classifications are held back until benchmark data is available."
             )
 
+    visible_rows = _visible_stage2_rows(state, selected_universe)
+    if selected_universe == "Portfolio holdings":
+        visible_rows += portfolio_fallbacks
     rows = _pipeline_details_for_rows(
-        _visible_stage2_rows(state, selected_universe),
+        visible_rows,
         state,
         instruments,
         stage0_snapshot.get("macro")

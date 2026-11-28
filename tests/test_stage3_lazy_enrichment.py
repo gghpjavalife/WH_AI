@@ -1,6 +1,8 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import json
+import sqlite3
 from unittest.mock import AsyncMock
 import tempfile
 import threading
@@ -17,6 +19,19 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 class Stage3LazyEnrichmentTests(unittest.TestCase):
+    def setUp(self):
+        stage3._memory_enrichment.clear()
+        stage3._lease_locks.clear()
+        self.turso_read = patch.object(stage3, "read_stage_cache", return_value=None)
+        self.turso_write = patch.object(stage3, "write_stage_cache")
+        self.turso_config = patch.object(stage3, "turso_is_configured", return_value=False)
+        self.turso_read.start()
+        self.turso_write.start()
+        self.turso_config.start()
+        self.addCleanup(self.turso_read.stop)
+        self.addCleanup(self.turso_write.stop)
+        self.addCleanup(self.turso_config.stop)
+
     def test_yahoo_symbol_uses_listing_exchange(self):
         self.assertEqual(stage3._to_yahoo_symbol("reliance", "NSE"), "RELIANCE.NS")
         self.assertEqual(stage3._to_yahoo_symbol("TCS.BO", "NSE"), "TCS.BO")
@@ -76,6 +91,88 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
         self.assertEqual(result["status"], "OK")
         self.assertIsNone(result["pcr_oi"])
         self.assertIsNone(result["pcr_volume"])
+
+    def test_turso_enrichment_snapshot_prevents_provider_refresh(self):
+        payload = {
+            "instrument_key": "NSE_EQ|INE000A01001",
+            "symbol": "ABC",
+            "fetched_at": time.time(),
+            "derivatives": {"status": "NOT_FNO"},
+            "news_and_consensus": {"status": "OK"},
+        }
+        with (
+            patch.object(
+                stage3,
+                "read_stage_cache",
+                return_value={"payload": payload, "fetched_at": payload["fetched_at"]},
+            ),
+            patch.object(
+                stage3,
+                "fetch_single_stock_enrichment",
+                side_effect=AssertionError("unexpected provider refresh"),
+            ),
+        ):
+            result = stage3.get_stage3_enrichment_cached(
+                instrument_key="NSE_EQ|INE000A01001",
+                symbol="ABC",
+                access_token="token",
+            )
+
+        self.assertEqual(result["cache_source"], "TURSO_CACHE")
+        self.assertEqual(result["symbol"], "ABC")
+
+    def test_legacy_local_enrichment_snapshot_prevents_provider_refresh(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database = Path(temporary_directory) / "legacy.sqlite3"
+            connection = sqlite3.connect(database)
+            cache_key = stage3._cache_key(
+                "NSE_EQ|INE000A01001", "ABC", "NSE", "token"
+            )
+            fetched_at = time.time()
+            payload = {
+                "instrument_key": "NSE_EQ|INE000A01001",
+                "symbol": "ABC",
+                "fetched_at": fetched_at,
+                "derivatives": {"status": "NOT_FNO"},
+                "news_and_consensus": {"status": "OK"},
+            }
+            try:
+                connection.execute(
+                    "CREATE TABLE stage3_stock_cache ("
+                    "cache_key TEXT PRIMARY KEY, instrument_key TEXT NOT NULL, "
+                    "symbol TEXT NOT NULL, payload_json TEXT NOT NULL, "
+                    "fetched_at REAL NOT NULL)"
+                )
+                connection.execute(
+                    "INSERT INTO stage3_stock_cache VALUES(?, ?, ?, ?, ?)",
+                    (
+                        cache_key,
+                        "NSE_EQ|INE000A01001",
+                        "ABC",
+                        json.dumps(payload),
+                        fetched_at,
+                    ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            with (
+                patch.object(stage3, "LEGACY_STAGE0_DB_PATH", database),
+                patch.object(
+                    stage3,
+                    "fetch_single_stock_enrichment",
+                    side_effect=AssertionError("unexpected provider refresh"),
+                ),
+            ):
+                result = stage3.get_stage3_enrichment_cached(
+                    instrument_key="NSE_EQ|INE000A01001",
+                    symbol="ABC",
+                    access_token="token",
+                )
+
+        self.assertEqual(result["cache_source"], "CACHE")
+        self.assertEqual(result["news_and_consensus"]["status"], "OK")
 
     def test_option_context_uses_nearest_nonexpired_contract(self):
         today = datetime.now(IST).date()
@@ -385,7 +482,7 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
         self.assertEqual(result["derivatives"]["status"], "OK")
         self.assertEqual(result["news_and_consensus"]["status"], "UNAVAILABLE")
 
-    def test_sqlite_cache_avoids_refetch_and_separates_credentials(self):
+    def test_memory_cache_avoids_refetch_and_separates_credentials(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             db_path = Path(temporary_directory) / "stage3.sqlite3"
             call_count = 0
@@ -493,7 +590,7 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
         self.assertEqual(retried["cache_source"], "LIVE_API")
         self.assertEqual(len(calls), 2)
 
-    def test_sqlite_lease_coalesces_concurrent_enrichment_calls(self):
+    def test_process_lease_coalesces_concurrent_enrichment_calls(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             db_path = Path(temporary_directory) / "stage3.sqlite3"
             call_count = 0

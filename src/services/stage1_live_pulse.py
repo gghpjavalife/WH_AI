@@ -1,4 +1,4 @@
-"""Batched Upstox live quotes with a poll-safe SQLite snapshot cache."""
+"""Batched Upstox live quotes with a shared Turso snapshot cache."""
 
 from __future__ import annotations
 
@@ -7,11 +7,10 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
-import json
 import math
 from pathlib import Path
 import random
-import sqlite3
+import threading
 import time
 from typing import Any
 from uuid import uuid4
@@ -20,6 +19,13 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from core.config import settings
+from services.cloud import turso_is_configured
+from services.stage_cache import (
+    acquire_pipeline_lease,
+    read_stage_cache,
+    release_pipeline_lease,
+    write_stage_cache,
+)
 from services.stage0_bootstrap import STAGE0_DB_PATH
 
 UPSTOX_QUOTES_URL = (
@@ -31,6 +37,10 @@ DEFAULT_TTL_SECONDS = 180
 MARKET_CLOSED_TTL_SECONDS = 3600
 LEASE_SECONDS = 300
 LEASE_WAIT_SECONDS = 60
+_memory_snapshots: dict[str, dict[str, Any]] = {}
+_memory_snapshots_lock = threading.RLock()
+_lease_locks: dict[str, threading.Lock] = {}
+_lease_locks_lock = threading.Lock()
 
 
 def _canonical_instrument_key(key: str) -> str:
@@ -279,32 +289,8 @@ async def fetch_live_market_pulse(
     return merged
 
 
-def _database(db_path: str | Path) -> sqlite3.Connection:
-    path = Path(db_path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=30)
-    connection.execute("PRAGMA busy_timeout=30000")
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS stage1_pulse_cache (
-            cache_key TEXT PRIMARY KEY,
-            payload_json TEXT NOT NULL,
-            fetched_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS stage1_pulse_leases (
-            cache_key TEXT PRIMARY KEY,
-            owner TEXT NOT NULL,
-            expires_at REAL NOT NULL
-        );
-        """
-    )
-    return connection
-
-
 def init_stage1_cache(db_path: str | Path = STAGE0_DB_PATH) -> None:
-    """Create the Stage 1 cache tables without fetching live data."""
-    connection = _database(db_path)
-    connection.close()
+    """Initialize the Turso cache lazily without fetching live data."""
 
 
 def _cache_key(instrument_keys: Sequence[str]) -> tuple[str, list[str]]:
@@ -322,23 +308,13 @@ def _cache_key(instrument_keys: Sequence[str]) -> tuple[str, list[str]]:
 def _read_snapshot(
     db_path: str | Path, cache_key: str
 ) -> dict[str, Any] | None:
-    connection = _database(db_path)
-    try:
-        row = connection.execute(
-            "SELECT payload_json, fetched_at FROM stage1_pulse_cache WHERE cache_key = ?",
-            (cache_key,),
-        ).fetchone()
-        if row is None:
-            return None
-        try:
-            quotes = json.loads(row[0])
-        except (TypeError, json.JSONDecodeError):
-            return None
-        if not isinstance(quotes, dict):
-            return None
-        return {"fetched_at": float(row[1]), "quotes": quotes}
-    finally:
-        connection.close()
+    cached = read_stage_cache("live_pulse", cache_key)
+    if cached is not None:
+        quotes = cached["payload"].get("quotes")
+        if isinstance(quotes, dict):
+            return {"fetched_at": float(cached["fetched_at"]), "quotes": quotes}
+    with _memory_snapshots_lock:
+        return _memory_snapshots.get(cache_key)
 
 
 def _snapshot_is_fresh(snapshot: Mapping[str, Any] | None, ttl: int) -> bool:
@@ -356,40 +332,29 @@ def _snapshot_is_not_future(snapshot: Mapping[str, Any] | None) -> bool:
 
 
 def _acquire_lease(db_path: str | Path, cache_key: str) -> str | None:
-    now = time.time()
     owner = uuid4().hex
-    connection = _database(db_path)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM stage1_pulse_leases WHERE cache_key = ? AND expires_at <= ?",
-            (cache_key, now),
+    with _lease_locks_lock:
+        lock = _lease_locks.setdefault(cache_key, threading.Lock())
+    if not lock.acquire(blocking=False):
+        return None
+    if turso_is_configured():
+        now = time.time()
+        acquired = acquire_pipeline_lease(
+            f"live_pulse:{cache_key}", owner, now, now + LEASE_SECONDS
         )
-        try:
-            connection.execute(
-                "INSERT INTO stage1_pulse_leases(cache_key, owner, expires_at) "
-                "VALUES(?, ?, ?)",
-                (cache_key, owner, now + LEASE_SECONDS),
-            )
-        except sqlite3.IntegrityError:
-            connection.rollback()
+        if acquired is False:
+            lock.release()
             return None
-        connection.commit()
-        return owner
-    finally:
-        connection.close()
+    return owner
 
 
 def _release_lease(db_path: str | Path, cache_key: str, owner: str) -> None:
-    connection = _database(db_path)
-    try:
-        connection.execute(
-            "DELETE FROM stage1_pulse_leases WHERE cache_key = ? AND owner = ?",
-            (cache_key, owner),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    if turso_is_configured():
+        release_pipeline_lease(f"live_pulse:{cache_key}", owner)
+    with _lease_locks_lock:
+        lock = _lease_locks.get(cache_key)
+    if lock is not None and lock.locked():
+        lock.release()
 
 
 def _write_snapshot(
@@ -398,16 +363,10 @@ def _write_snapshot(
     quotes: Mapping[str, Any],
     fetched_at: float,
 ) -> None:
-    connection = _database(db_path)
-    try:
-        connection.execute(
-            "INSERT OR REPLACE INTO stage1_pulse_cache(cache_key, payload_json, fetched_at) "
-            "VALUES(?, ?, ?)",
-            (cache_key, json.dumps(quotes, separators=(",", ":"), allow_nan=False), fetched_at),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    snapshot = {"fetched_at": fetched_at, "quotes": dict(quotes)}
+    with _memory_snapshots_lock:
+        _memory_snapshots[cache_key] = snapshot
+    write_stage_cache("live_pulse", cache_key, {"quotes": dict(quotes)}, fetched_at)
 
 
 def _session_state(
@@ -433,8 +392,9 @@ def get_stage1_pulse_cached(
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     *,
     session_state: MutableMapping[str, Any] | None = None,
+    stale_while_revalidate: bool = False,
 ) -> dict[str, Any]:
-    """Return a fresh browser-session/SQLite snapshot or fetch a new live pulse."""
+    """Return a fresh database/session snapshot or fetch a new live pulse."""
     if ttl_seconds < 0:
         raise ValueError("Cache TTL must be nonnegative.")
     cache_key, keys = _cache_key(instrument_keys)
@@ -465,6 +425,24 @@ def get_stage1_pulse_cached(
                 "quotes": session_snapshot["quotes"],
             }
 
+    turso_snapshot = read_stage_cache("live_pulse", cache_key)
+    if turso_snapshot is not None:
+        fetched_at = float(turso_snapshot["fetched_at"])
+        quotes = turso_snapshot["payload"].get("quotes")
+        if (
+            0 <= time.time() - fetched_at < effective_ttl
+            and isinstance(quotes, dict)
+        ):
+            snapshot = {"fetched_at": fetched_at, "quotes": quotes}
+            if state is not None:
+                state[session_key] = snapshot
+            return {
+                "source": "TURSO_CACHE",
+                "fetched_at": fetched_at,
+                "market_open": market_open,
+                "quotes": quotes,
+            }
+
     cached = _read_snapshot(db_path, cache_key)
     if _snapshot_is_fresh(cached, effective_ttl):
         if state is not None and cached is not None:
@@ -474,6 +452,19 @@ def get_stage1_pulse_cached(
             "fetched_at": cached["fetched_at"],
             "market_open": market_open,
             "quotes": cached["quotes"],
+        }
+
+    if (
+        stale_while_revalidate
+        and _snapshot_is_not_future(cached)
+        and isinstance(cached.get("quotes"), dict)
+    ):
+        return {
+            "source": "STALE_CACHE",
+            "fetched_at": cached["fetched_at"],
+            "market_open": market_open,
+            "quotes": cached["quotes"],
+            "refresh_required": True,
         }
 
     owner = _acquire_lease(db_path, cache_key)

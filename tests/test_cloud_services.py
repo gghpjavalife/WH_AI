@@ -72,6 +72,45 @@ class CloudServiceTests(unittest.TestCase):
             "Bearer session-test-token",
         )
 
+    def test_turso_encodes_integer_bind_values_as_decimal_strings(self):
+        response = Mock()
+        response.json.return_value = {
+            "results": [
+                {
+                    "type": "ok",
+                    "response": {
+                        "type": "execute",
+                        "result": {"cols": [], "rows": []},
+                    },
+                },
+                {"type": "ok", "response": {"type": "close"}},
+            ]
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "TURSO_PRIMARY_DB_URL": "libsql://portfolio-example.turso.io",
+                    "TURSO_AUTH_TOKEN": "session-test-token",
+                },
+                clear=True,
+            ),
+            patch("services.cloud.requests.post", return_value=response) as post,
+        ):
+            cloud_services.execute_turso_query(
+                "INSERT INTO fundamentals(attempts, updated_at) VALUES(?, ?)",
+                (0, 1795860000.0),
+            )
+
+        args = post.call_args.kwargs["json"]["requests"][0]["stmt"]["args"]
+        self.assertEqual(
+            args,
+            [
+                {"type": "integer", "value": "0"},
+                {"type": "float", "value": 1795860000.0},
+            ],
+        )
+
     def test_turso_rejects_non_https_database_urls_before_network_request(self):
         with (
             patch.dict(

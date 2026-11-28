@@ -1,5 +1,6 @@
 import threading
 import unittest
+from concurrent.futures import Future
 from unittest.mock import patch
 
 import pandas as pd
@@ -73,9 +74,37 @@ render_stock_holdings_table(pd.DataFrame([{
             finally:
                 release.set()
 
-    def test_cancelled_jobs_are_not_reused(self):
-        from concurrent.futures import Future
+    def test_signal_research_is_queued_before_market_context(self):
+        app = AppTest.from_string(_APP)
+        app.session_state["token"] = "connected"
+        app.session_state["broker_state"] = "connected"
+        app.session_state["broker_name"] = "Other"
+        submissions = []
 
+        def submit(function, *args, **kwargs):
+            submissions.append(function)
+            future = Future()
+            future.set_result(
+                {"signal": "Hold", "reason": "Test", "errors": {}}
+                if function is holdings._analyze_selected_stock
+                else {"error": "Test"}
+            )
+            return future
+
+        master = pd.DataFrame([{
+            "Symbol": "ABC", "Company": "ABC Limited", "Exchange": "NSE",
+        }])
+        with patch.object(holdings, "_HOLDINGS_EXECUTOR") as executor, \
+                patch.object(executor, "submit", side_effect=submit), \
+                patch("features.equities.scanner._load_indian_equity_master", return_value=master), \
+                patch("features.equities.scan_table.show_scan_table"):
+            app.run(timeout=5)
+
+        self.assertFalse(app.exception)
+        self.assertIs(submissions[0], holdings._analyze_selected_stock)
+        self.assertIs(submissions[1], holdings.load_holding_context)
+
+    def test_cancelled_jobs_are_not_reused(self):
         future = Future()
         state = {"holding_research_jobs": {("research", "ABC"): future}}
         with patch.object(holdings.st, "session_state", state):

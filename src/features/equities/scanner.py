@@ -426,6 +426,8 @@ _SIGNAL_RANK = {
     "HOLD": 2,
     "SELL": 3,
     "STRONG SELL": 4,
+    "REJECTED": 5,
+    "NOT RATED": 6,
 }
 _TOOLTIP_FORMATS = (
     ("As_of", "As of", "{}"),
@@ -654,7 +656,19 @@ def build_scan_table_payload(
     rows: list[dict[str, object]], labels: dict[str, str]
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     """Rows and settings for the interactive, browser-side results table."""
-    raw_keys = [key for key, _, _ in _TOOLTIP_FORMATS]
+    base_raw_keys = [key for key, _, _ in _TOOLTIP_FORMATS]
+    pipeline_raw_keys = sorted(
+        {
+            key
+            for row in rows
+            if isinstance(row.get("Pipeline_details"), dict)
+            and isinstance(row["Pipeline_details"].get("raw_fields"), dict)
+            for key, value in row["Pipeline_details"]["raw_fields"].items()
+            if isinstance(key, str)
+            and isinstance(value, (str, bool, int, float))
+        }
+    )
+    raw_keys = [*base_raw_keys, *pipeline_raw_keys]
     payload = []
     for row in rows:
         symbol = str(row["Ticker"])
@@ -702,6 +716,10 @@ def build_scan_table_payload(
         pipeline_details = (
             pipeline_details if isinstance(pipeline_details, dict) else {}
         )
+        pipeline_raw_fields = pipeline_details.get("raw_fields")
+        pipeline_raw_fields = (
+            pipeline_raw_fields if isinstance(pipeline_raw_fields, dict) else {}
+        )
         additional_indicators = pipeline_details.get("indicators")
         if isinstance(additional_indicators, dict):
             indicators.update(additional_indicators)
@@ -734,20 +752,54 @@ def build_scan_table_payload(
                 "groupRatings": pipeline_details.get("group_ratings", {}),
                 "replaceGroups": pipeline_details.get("replace_groups", False),
                 "raw": [
-                    "" if row.get(key) is None else row.get(key) for key in raw_keys
+                    (
+                        ("" if row.get(key) is None else row.get(key))
+                        if key in base_raw_keys
+                        else pipeline_raw_fields.get(key, "")
+                    )
+                    for key in raw_keys
                 ],
             }
         )
     present = {row["signal"] for row in payload}
+    pipeline_raw_types = []
+    for key in pipeline_raw_keys:
+        value = next(
+            (
+                row["Pipeline_details"]["raw_fields"][key]
+                for row in rows
+                if isinstance(row.get("Pipeline_details"), dict)
+                and isinstance(row["Pipeline_details"].get("raw_fields"), dict)
+                and key in row["Pipeline_details"]["raw_fields"]
+            ),
+            "",
+        )
+        pipeline_raw_types.append(
+            "number" if isinstance(value, (int, float)) and not isinstance(value, bool) else "text"
+        )
     config = {
         "signals": [s for s in _SIGNAL_RANK if s in present],
         "groups": [[title, [list(item) for item in items]] for title, items in _INDICATOR_GROUPS],
-        "rawCols": [label for _, label, _ in _TOOLTIP_FORMATS],
-        "rawTypes": ["text" if key == "As_of" else "number" for key, _, _ in _TOOLTIP_FORMATS],
-        "rawIndicatorKeys": {label: key for key, label, _ in _TOOLTIP_FORMATS},
+        "rawCols": [
+            *[label for _, label, _ in _TOOLTIP_FORMATS],
+            *pipeline_raw_keys,
+        ],
+        "rawTypes": [
+            *[
+                "text" if key == "As_of" else "number"
+                for key, _, _ in _TOOLTIP_FORMATS
+            ],
+            *pipeline_raw_types,
+        ],
+        "rawIndicatorKeys": {
+            label: key for key, label, _ in _TOOLTIP_FORMATS
+        } | {key: key for key in pipeline_raw_keys},
         "rawInfo": {label: _INDICATOR_INFO[key][0] for key, label, _ in _TOOLTIP_FORMATS
                     if key in _INDICATOR_INFO} | {
                         "As of": "Date and time of the market-data snapshot."
+                    } | {
+                        key: "Cached fundamental data; no directional assessment is implied."
+                        for key in pipeline_raw_keys
                     },
         "info": {key: list(value) for key, value in _INDICATOR_INFO.items()},
         "checkInfo": _CHECK_INFO_KEY,

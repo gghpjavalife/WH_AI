@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -184,6 +185,26 @@ class Stage2FeatureGatekeeperTests(unittest.TestCase):
         self.assertEqual(features["last_price"], 123.0)
         self.assertLess(features["rvol_20"], 0.01)
         self.assertIsNone(replaced_candle_check)
+
+    def test_normalized_cached_history_is_not_mutated_by_live_quote(self):
+        history = _history(60)
+        history.index = pd.date_range("2025-01-01", periods=60, freq="B")
+        history.columns = ["open", "high", "low", "close", "volume"]
+        history.attrs["_normalized_ohlcv"] = True
+        original_close = history.iloc[-1]["close"]
+        quote = {
+            "last_price": 123.0,
+            "open": 120,
+            "high": 125,
+            "low": 119,
+            "volume": 333,
+            "timestamp": history.index[-1].strftime("%Y-%m-%dT12:00:00+05:30"),
+        }
+
+        features = compute_22_technical_features(history, quote)
+
+        self.assertEqual(features["last_price"], 123.0)
+        self.assertEqual(history.iloc[-1]["close"], original_close)
 
     def test_insufficient_or_malformed_history_is_safe(self):
         self.assertIsNone(compute_22_technical_features(_history(49)))
@@ -418,6 +439,7 @@ class Stage2FeatureGatekeeperTests(unittest.TestCase):
         }
 
         session_state = {}
+        progress = []
         result = run_stage2_batch(
             universe,
             {"NSE_EQ|ABC": quote},
@@ -425,6 +447,7 @@ class Stage2FeatureGatekeeperTests(unittest.TestCase):
             max_instruments=10,
             min_avg_turnover_inr=0,
             session_state=session_state,
+            on_progress=lambda done, total: progress.append((done, total)),
         )
 
         self.assertEqual(result.liquid_instrument_keys, ["NSE_EQ|ABC"])
@@ -435,6 +458,34 @@ class Stage2FeatureGatekeeperTests(unittest.TestCase):
             result.decisions[0],
         )
         self.assertNotIn("MISSING_LIVE_QUOTE", result.decisions[0].reject_reasons)
+        self.assertEqual(progress, [(1, 1)])
+
+    def test_batch_runner_reports_progress_without_limiting_batch_size(self):
+        universe = [
+            {
+                "symbol": f"S{index}",
+                "instrument_key": f"NSE_EQ|S{index}",
+                "segment": "NSE_EQ",
+                "isin": f"IN{index}",
+            }
+            for index in range(251)
+        ]
+        progress = []
+        with patch(
+            "services.stage2_feature_gatekeeper.compute_22_technical_features",
+            return_value=None,
+        ):
+            result = run_stage2_batch(
+                universe,
+                {},
+                {},
+                max_instruments=len(universe),
+                min_avg_turnover_inr=0,
+                on_progress=lambda done, total: progress.append((done, total)),
+            )
+
+        self.assertEqual(len(result.decisions), len(universe))
+        self.assertEqual(progress, [(250, 251), (251, 251)])
 
 
 if __name__ == "__main__":

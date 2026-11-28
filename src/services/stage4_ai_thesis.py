@@ -5,10 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
-import json
 import math
 from pathlib import Path
-import sqlite3
+import threading
 import time
 from typing import Any, Literal
 from uuid import uuid4
@@ -16,6 +15,13 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from services.stage0_bootstrap import STAGE0_DB_PATH
+from services.stage_cache import (
+    acquire_pipeline_lease,
+    read_ai_thesis,
+    release_pipeline_lease,
+    upsert_ai_thesis,
+)
+from services.cloud import turso_is_configured
 
 try:
     from google import genai
@@ -32,6 +38,10 @@ DEFAULT_MODEL = "gemini-3.8-flash"
 DEFAULT_TTL_SECONDS = 15 * 60
 LEASE_SECONDS = 180
 LEASE_WAIT_SECONDS = 90
+_memory_theses: dict[str, tuple[dict[str, Any], float]] = {}
+_memory_theses_lock = threading.RLock()
+_lease_locks: dict[str, threading.Lock] = {}
+_lease_locks_lock = threading.Lock()
 
 
 class GovernedStockContext(BaseModel):
@@ -567,33 +577,8 @@ def _gemini_response_schema(types_module: Any) -> Any:
     )
 
 
-def _database(db_path: str | Path) -> sqlite3.Connection:
-    path = Path(db_path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=30)
-    connection.execute("PRAGMA busy_timeout=30000")
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS stage4_ai_thesis_cache (
-            cache_key TEXT PRIMARY KEY,
-            instrument_key TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            created_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS stage4_ai_thesis_leases (
-            cache_key TEXT PRIMARY KEY,
-            owner TEXT NOT NULL,
-            expires_at REAL NOT NULL
-        );
-        """
-    )
-    return connection
-
-
 def init_stage4_cache(db_path: str | Path = STAGE0_DB_PATH) -> None:
-    """Initialize the SQLite thesis cache and single-flight lease tables."""
-    connection = _database(db_path)
-    connection.close()
+    """Initialize the shared analysis cache lazily."""
 
 
 def _thesis_cache_key(
@@ -612,65 +597,45 @@ def _thesis_cache_key(
 def _read_thesis_cache(
     db_path: str | Path, cache_key: str, ttl_seconds: int
 ) -> tuple[dict[str, Any], float] | None:
-    connection = _database(db_path)
-    try:
-        row = connection.execute(
-            "SELECT payload_json, created_at FROM stage4_ai_thesis_cache "
-            "WHERE cache_key = ?",
-            (cache_key,),
-        ).fetchone()
-        if row is None:
+    cached = read_ai_thesis(cache_key)
+    if cached is None:
+        with _memory_theses_lock:
+            local = _memory_theses.get(cache_key)
+        if local is None:
             return None
-        created_at = float(row[1])
-        age = time.time() - created_at
-        if not math.isfinite(created_at) or not 0 <= age < ttl_seconds:
-            return None
-        try:
-            thesis = json.loads(row[0])
-        except (TypeError, json.JSONDecodeError):
-            return None
-        if not isinstance(thesis, dict):
-            return None
-        return thesis, created_at
-    finally:
-        connection.close()
+        thesis, created_at = local
+    else:
+        thesis, created_at = cached["payload"], float(cached["created_at"])
+    age = time.time() - created_at
+    if not math.isfinite(created_at) or not 0 <= age < ttl_seconds:
+        return None
+    return thesis, created_at
 
 
 def _acquire_lease(db_path: str | Path, cache_key: str) -> str | None:
     now = time.time()
     owner = uuid4().hex
-    connection = _database(db_path)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM stage4_ai_thesis_leases WHERE cache_key = ? AND expires_at <= ?",
-            (cache_key, now),
+    with _lease_locks_lock:
+        lock = _lease_locks.setdefault(cache_key, threading.Lock())
+    if not lock.acquire(blocking=False):
+        return None
+    if turso_is_configured():
+        acquired = acquire_pipeline_lease(
+            f"ai_thesis:{cache_key}", owner, now, now + LEASE_SECONDS
         )
-        try:
-            connection.execute(
-                "INSERT INTO stage4_ai_thesis_leases(cache_key, owner, expires_at) "
-                "VALUES(?, ?, ?)",
-                (cache_key, owner, now + LEASE_SECONDS),
-            )
-        except sqlite3.IntegrityError:
-            connection.rollback()
+        if acquired is False:
+            lock.release()
             return None
-        connection.commit()
-        return owner
-    finally:
-        connection.close()
+    return owner
 
 
 def _release_lease(db_path: str | Path, cache_key: str, owner: str) -> None:
-    connection = _database(db_path)
-    try:
-        connection.execute(
-            "DELETE FROM stage4_ai_thesis_leases WHERE cache_key = ? AND owner = ?",
-            (cache_key, owner),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    if turso_is_configured():
+        release_pipeline_lease(f"ai_thesis:{cache_key}", owner)
+    with _lease_locks_lock:
+        lock = _lease_locks.get(cache_key)
+    if lock is not None and lock.locked():
+        lock.release()
 
 
 def _write_thesis_cache(
@@ -680,22 +645,10 @@ def _write_thesis_cache(
     thesis: Mapping[str, Any],
     created_at: float,
 ) -> None:
-    connection = _database(db_path)
-    try:
-        connection.execute(
-            "INSERT OR REPLACE INTO stage4_ai_thesis_cache"
-            "(cache_key, instrument_key, payload_json, created_at) "
-            "VALUES(?, ?, ?, ?)",
-            (
-                cache_key,
-                instrument_key,
-                json.dumps(_json_safe(thesis), separators=(",", ":"), allow_nan=False),
-                created_at,
-            ),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    safe_thesis = _json_safe(thesis)
+    with _memory_theses_lock:
+        _memory_theses[cache_key] = (safe_thesis, created_at)
+    upsert_ai_thesis(cache_key, instrument_key, safe_thesis, created_at)
 
 
 def generate_governed_ai_thesis_cached(

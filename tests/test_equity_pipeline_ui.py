@@ -87,7 +87,7 @@ def test_pipeline_controls_and_results_table_render_before_data_is_loaded():
     assert config["showCart"] is False
 
 
-def test_individual_picks_keep_all_rows_while_bulk_universes_hide_rejects():
+def test_pipeline_table_keeps_all_technical_passes_for_bulk_and_individual_universes():
     rows = [
         {"Ticker": "AAA", "Investment_tag": "REJECT"},
         {"Ticker": "BBB", "Investment_tag": "SHORT-TERM"},
@@ -100,9 +100,217 @@ def test_individual_picks_keep_all_rows_while_bulk_universes_hide_rejects():
     bulk_rows = pipeline._visible_stage2_rows(
         state, "All listed stocks (NSE + BSE)"
     )
+    portfolio_rows = pipeline._visible_stage2_rows(state, "Portfolio holdings")
 
     assert [row["Ticker"] for row in individual_rows] == ["AAA", "BBB"]
-    assert [row["Ticker"] for row in bulk_rows] == ["BBB"]
+    assert [row["Ticker"] for row in bulk_rows] == ["AAA", "BBB"]
+    assert [row["Ticker"] for row in portfolio_rows] == ["AAA", "BBB"]
+
+
+def test_portfolio_fallback_rows_retain_holdings_without_screen_decisions():
+    rows = pipeline._portfolio_fallback_rows(
+        ["ABC", "MISSING"],
+        _UNIVERSE,
+        [],
+    )
+
+    assert [row["Ticker"] for row in rows] == ["ABC", "MISSING"]
+    assert rows[0]["Instrument_key"] == "NSE_EQ|ABC"
+    assert rows[1]["Instrument_key"] == ""
+    assert [row["Recommendation"] for row in rows] == ["NOT RATED", "REJECTED"]
+    assert "no matching exchange listing" in rows[1]["Reason"]
+    assert "returned no decision" in rows[0]["Reason"]
+    assert all("retained in the table" in row["Reason"] for row in rows)
+
+
+def test_portfolio_universe_keeps_bse_and_unlisted_holdings():
+    app = AppTest.from_string(_APP)
+    app.session_state["equity_holdings"] = pd.DataFrame(
+        {"Ticker": ["ABC.BO", "UNLISTED"]}
+    )
+    with (
+        patch.object(
+            pipeline,
+            "read_stage0_cache",
+            return_value={"universe": _UNIVERSE, "macro": {}, "updated_at": 1},
+        ),
+        patch("features.equities.scan_table.show_scan_table") as show_table,
+        patch.object(pipeline, "_advance_automatic_stages"),
+    ):
+        app.run(timeout=10)
+        app.selectbox[0].select("Portfolio holdings").run(timeout=10)
+
+    assert not app.exception
+    assert app.session_state["market_equities_scan_universe"] == "Portfolio holdings"
+    payload, _config = show_table.call_args.args
+    assert {row["ticker"] for row in payload} == {"ABC.BO", "UNLISTED"}
+
+
+def test_stage2_screen_is_submitted_to_background_worker():
+    state = pipeline._new_pipeline_state("universe")
+    state["stage1_result"] = {
+        "quotes": {"NSE_EQ|ABC": {"last_price": 123.0}}
+    }
+    future = Future()
+
+    with patch.object(pipeline._STAGE2_EXECUTOR, "submit", return_value=future) as submit:
+        pipeline._handle_stage2(state, _UNIVERSE)
+
+    assert state["stage2_future"] is future
+    assert state["statuses"][2] == "running"
+    assert "background" in state["messages"][2]
+    assert submit.call_args.args[0] is pipeline._stage2_batch_worker
+
+
+def test_background_fundamentals_refresh_is_nonblocking_and_merges_new_values():
+    state = pipeline._new_pipeline_state("universe")
+    state["stage2_fundamentals_loaded"] = True
+    state["stage2_fundamentals"] = {"OLD": {"summaryProfile": {"sector": "Energy"}}}
+    state["stage2_fundamentals_checked_at"] = 0
+    future = Future()
+
+    with patch.object(pipeline, "prioritize_fundamentals") as prioritize, patch.object(
+        pipeline._STAGE2_EXECUTOR, "submit", return_value=future
+    ) as submit:
+        pipeline._start_stage2_fundamentals_refresh(state, _UNIVERSE)
+
+    prioritize.assert_called_once_with(["ABC"])
+    assert state["stage2_fundamentals_priority_symbols"] == ("ABC",)
+    assert state["stage2_fundamentals_future"] is future
+    assert submit.call_args.args[0] is pipeline._refresh_stage2_fundamentals
+    assert submit.call_args.args[1] == ["ABC"]
+    future.set_result(
+        {
+            "changed": True,
+            "fundamentals": {
+                "OLD": {"summaryProfile": {"sector": "Energy"}},
+                "ABC": {"financialData": {"totalRevenue": 42}},
+            },
+            "decisions": {},
+        }
+    )
+    with patch.object(pipeline.st, "session_state", {}):
+        pipeline._consume_stage2_fundamentals_future(state, _UNIVERSE)
+    assert state["stage2_fundamentals"] == {
+        "OLD": {"summaryProfile": {"sector": "Energy"}},
+        "ABC": {"financialData": {"totalRevenue": 42}},
+    }
+
+
+def test_fundamental_refresh_rechecks_existing_screen_decisions():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+
+    previous = GatekeeperDecision(
+        instrument_key="NSE_EQ|ABC",
+        symbol="ABC",
+        passed=True,
+        signal_tier="BUY",
+        score=75,
+        features={"last_price": 123.0},
+    )
+    refreshed_decision = GatekeeperDecision(
+        instrument_key="NSE_EQ|ABC",
+        symbol="ABC",
+        passed=False,
+        signal_tier="REJECTED",
+        score=0,
+        features={"last_price": 123.0},
+    )
+    snapshot = {"financialData": {"totalRevenue": 42}}
+
+    with (
+        patch.object(
+            pipeline,
+            "get_fundamental_snapshots",
+            return_value={"ABC": snapshot},
+        ),
+        patch.object(
+            pipeline,
+            "evaluate_jev_gatekeeper",
+            return_value=refreshed_decision,
+        ) as evaluate,
+    ):
+        result = pipeline._refresh_stage2_fundamentals(
+            ["ABC"],
+            _UNIVERSE,
+            {"NSE_EQ|ABC": {"last_price": 123.0}},
+            {},
+            {"NSE_EQ|ABC": previous},
+            pipeline.GatekeeperConfig(),
+            {"nifty_price": 100.0, "nifty_dma_200": 90.0},
+        )
+
+    assert result["changed"] is True
+    assert result["fundamentals"]["ABC"] == snapshot
+    assert result["decisions"]["NSE_EQ|ABC"] is refreshed_decision
+    assert evaluate.call_args.args[4] == snapshot
+
+
+def test_background_stage2_result_keeps_rejected_rows_and_fundamentals_visible():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+    from features.equities.scanner import build_scan_table_payload
+
+    state = pipeline._new_pipeline_state("universe")
+    state["stage1_result"] = {
+        "quotes": {"BSE_EQ|ABC": {"last_price": 123.0}}
+    }
+    state["gatekeeper_config"] = {}
+    state["stage2_future"] = Future()
+    decision = GatekeeperDecision(
+        instrument_key="BSE_EQ|ABC",
+        symbol="ABC.BO",
+        passed=False,
+        signal_tier="REJECTED",
+        score=0,
+        features={},
+        reject_reasons=["Insufficient history"],
+    )
+    state["stage2_future"].set_result(
+        {
+            "decisions": [decision],
+            "fundamentals": {
+                "ABC.BO": {
+                    "financialData": {"totalRevenue": 987654321},
+                    "summaryProfile": {"sector": "Industrials"},
+                }
+            },
+            "db_timestamp": None,
+        }
+    )
+    bse_instrument = {
+        **_UNIVERSE[0],
+        "symbol": "ABC.BO",
+        "segment": "BSE_EQ",
+        "instrument_key": "BSE_EQ|ABC",
+    }
+
+    with patch.object(pipeline.st, "session_state", {}):
+        pipeline._consume_stage2_future(state, [bse_instrument])
+
+    assert state["stage2_rows"] == []
+    assert [row["Ticker"] for row in state["stage2_all_rows"]] == ["ABC.BO"]
+    assert state["stage2_all_rows"][0]["Recommendation"] == "REJECTED"
+    details = pipeline._pipeline_details_for_rows(
+        state["stage2_all_rows"],
+        state,
+        [bse_instrument],
+    )[0]["Pipeline_details"]
+    fundamental_group = next(
+        group for group in details["groups"] if group[0] == "Fundamentals"
+    )
+    assert any(label.endswith("Total Revenue") for _, label in fundamental_group[1])
+
+    table_rows, config = build_scan_table_payload(
+        pipeline._pipeline_details_for_rows(
+            state["stage2_all_rows"], state, [bse_instrument]
+        ),
+        {},
+    )
+    revenue_column = config["rawCols"].index(
+        "Fundamentals · financialData · totalRevenue"
+    )
+    assert table_rows[0]["raw"][revenue_column] == 987654321
+    assert config["rawTypes"][revenue_column] == "number"
 
 
 def test_bse_exchange_selection_excludes_isins_also_listed_on_nse():
@@ -222,6 +430,8 @@ def test_stage0_refreshes_a_fresh_cache_when_selected_bse_ticker_is_missing():
             "read_stage0_cache",
             side_effect=[initial, refreshed],
         ),
+        patch.object(pipeline, "read_stage_cache", return_value=None),
+        patch.object(pipeline, "write_stage_cache"),
         patch.object(pipeline, "stage0_cache_is_fresh", return_value=True),
         patch.object(
             pipeline,
@@ -229,12 +439,145 @@ def test_stage0_refreshes_a_fresh_cache_when_selected_bse_ticker_is_missing():
             return_value=completed_refresh,
         ) as request,
     ):
-        result = pipeline._stage0_prepare(["ABC.BO"], "")
+        result = pipeline._stage0_prepare(["ABC.BO"])
 
     request.assert_called_once_with(force=True)
     assert [item["instrument_key"] for item in result["instruments"]] == [
         "BSE_EQ|INABC"
     ]
+
+
+def test_stage0_reads_matching_turso_universe_without_blocking_on_history():
+    fetched_at = time.time()
+    cached = {
+        "payload": {
+            "server_epoch": int(fetched_at),
+            "macro": {"^NSEI": {"close": 100, "dma_200": 90}},
+            "instruments": _UNIVERSE,
+            "missing_symbols": [],
+        },
+        "fetched_at": fetched_at,
+    }
+    with (
+        patch.object(pipeline, "read_stage0_cache", return_value=None),
+        patch.object(pipeline, "read_stage_cache", return_value=cached),
+        patch.object(pipeline, "sync_daily_history_sync") as sync,
+        patch.object(pipeline, "request_stage0_refresh") as refresh,
+    ):
+        result = pipeline._stage0_prepare(["ABC"])
+
+    refresh.assert_not_called()
+    sync.assert_not_called()
+    assert result["instruments"] == _UNIVERSE
+    assert result["snapshot"]["macro"]["^NSEI"]["close"] == 100
+
+
+@pytest.mark.parametrize("synced_count", (0, 1))
+def test_stage2_screens_cached_history_then_refreshes_after_background_sync(
+    synced_count,
+):
+    state = pipeline._new_pipeline_state("signature")
+    state["stage0_result"] = {"instruments": _UNIVERSE}
+    history_future = Future()
+    state["history_future"] = history_future
+
+    def complete_stage1(current_state, _instruments, _session_state):
+        current_state["stage1_result"] = {"quotes": {}}
+        current_state["statuses"][1] = "success"
+
+    def complete_stage2(current_state, *_args):
+        current_state["stage2_attempted"] = True
+        current_state["statuses"][2] = "success"
+
+    def start_stage3(current_state, *_args):
+        current_state["stage3_attempted"] = True
+
+    with (
+        patch.object(pipeline, "_handle_stage1", side_effect=complete_stage1) as stage1,
+        patch.object(pipeline, "_handle_stage2", side_effect=complete_stage2) as stage2,
+        patch.object(pipeline, "_start_stage3_batch", side_effect=start_stage3) as stage3,
+    ):
+        assert pipeline._advance_automatic_stages(
+            state, ["ABC"], _UNIVERSE
+        )
+
+        stage1.assert_called_once()
+        stage2.assert_not_called()
+        assert state["stage1_result"] is not None
+
+        assert not pipeline._advance_automatic_stages(
+            state, ["ABC"], _UNIVERSE
+        )
+        stage2.assert_called_once()
+        assert state["statuses"][2] == "running"
+        assert state["messages"][2] == ""
+        assert pipeline._stage_display_status(state, 2) == "success"
+        stage3.assert_called_once()
+
+        history_future.set_result({"synced": synced_count, "skipped": 0})
+        pipeline._advance_automatic_stages(
+            state, ["ABC"], _UNIVERSE
+        )
+
+    assert stage2.call_count == (2 if synced_count else 1)
+    assert stage3.call_count == (2 if synced_count else 1)
+    assert state["history_result"] == {"synced": synced_count, "skipped": 0}
+    assert state["statuses"][2] == "success"
+
+
+def test_stage_timestamp_comes_only_from_turso_data():
+    state = pipeline._new_pipeline_state("signature")
+    pipeline._set_stage(state, 2, "success", "Screen complete.")
+
+    assert state["stage_updated_at"][2] is None
+    assert pipeline._stage_updated_label(state, 2) == "No database timestamp"
+
+    with patch.object(pipeline, "turso_is_configured", return_value=True):
+        pipeline._record_stage_db_timestamp(state, 2, 1_795_873_800.0)
+
+    assert pipeline._stage_updated_label(state, 2).startswith("DB · ")
+    assert pipeline._stage_updated_label(state, 2).endswith(" IST")
+    assert pipeline._stage_updated_label(state, 0) == "No database timestamp"
+
+
+def test_stage_timestamp_is_not_set_when_turso_is_unavailable():
+    state = pipeline._new_pipeline_state("signature")
+
+    with patch.object(pipeline, "turso_is_configured", return_value=False):
+        pipeline._record_stage_db_timestamp(state, 2, 1_795_873_800.0)
+
+    assert pipeline._stage_updated_label(state, 2) == "No database timestamp"
+
+
+def test_stage2_cache_key_changes_when_quotes_change():
+    histories = {"NSE_EQ|ABC": pd.DataFrame({"Close": [1.0, 2.0]})}
+    base = pipeline._stage2_cache_key(
+        _UNIVERSE,
+        {"NSE_EQ|ABC": {"last_price": 2.0}},
+        histories,
+        {},
+        pipeline.GatekeeperConfig(),
+        {"nifty_price": 100.0, "nifty_dma_200": 90.0},
+    )
+    same = pipeline._stage2_cache_key(
+        _UNIVERSE,
+        {"NSE_EQ|ABC": {"last_price": 2.0}},
+        histories,
+        {},
+        pipeline.GatekeeperConfig(),
+        {"nifty_price": 100.0, "nifty_dma_200": 90.0},
+    )
+    changed = pipeline._stage2_cache_key(
+        _UNIVERSE,
+        {"NSE_EQ|ABC": {"last_price": 3.0}},
+        histories,
+        {},
+        pipeline.GatekeeperConfig(),
+        {"nifty_price": 100.0, "nifty_dma_200": 90.0},
+    )
+
+    assert base == same
+    assert base != changed
 
 
 def test_scanner_requires_explicit_stock_selection_before_editing_jev_rules():
@@ -539,6 +882,8 @@ def test_stage_totals_follow_each_stages_actual_input_set():
     totals = pipeline._stage_totals(2763, [{}] * 2500, state)
 
     assert totals == [2763, 2500, 2500, 2, 2]
+    assert pipeline._technical_count_label(state, 3, 3) == "P2 · R1"
+    assert pipeline._technical_count_label(state, 0, 0) == "0/0"
 
 
 def test_completed_live_pulse_stays_green_while_technical_screen_runs():
@@ -626,7 +971,7 @@ def test_automatic_pipeline_runs_stages_in_order_and_starts_stage3_for_passes():
         call_order.append("stage1")
         current["stage1_result"] = {"quotes": {"NSE_EQ|ABC": {}}}
 
-    def run_stage2(current, _instruments, _config):
+    def run_stage2(current, _instruments, _config, _market_regime=None):
         call_order.append("stage2")
         current["stage2_attempted"] = True
 
@@ -638,11 +983,48 @@ def test_automatic_pipeline_runs_stages_in_order_and_starts_stage3_for_passes():
         patch.object(pipeline, "_handle_stage2", side_effect=run_stage2),
         patch.object(pipeline, "_start_stage3_batch", side_effect=run_stage3),
     ):
-        pipeline._advance_automatic_stages(state, ["ABC"], _UNIVERSE)
+        assert pipeline._advance_automatic_stages(state, ["ABC"], _UNIVERSE)
+        assert call_order == ["stage1"]
+        assert not pipeline._advance_automatic_stages(state, ["ABC"], _UNIVERSE)
 
     assert call_order == ["stage1", "stage2", "stage3"]
     assert state["stage1_attempted"] is True
     assert state["stage3_future"] is None
+
+
+def test_automatic_portfolio_pipeline_includes_rejected_decisions_in_enrichment():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+
+    state = pipeline._new_pipeline_state("universe")
+    state["stage0_result"] = {}
+    state["stage1_result"] = {"quotes": {"NSE_EQ|ABC": {}}}
+    state["stage1_attempted"] = True
+    state["stage2_attempted"] = True
+    state["stage2_decisions"] = {
+        "NSE_EQ|ABC": GatekeeperDecision(
+            instrument_key="NSE_EQ|ABC",
+            symbol="ABC",
+            passed=False,
+            signal_tier="REJECTED",
+            score=0,
+            features={},
+            reject_reasons=["INSUFFICIENT_HISTORY"],
+        )
+    }
+
+    with patch.object(pipeline, "_start_stage3_batch") as enrich_stock:
+        pipeline._advance_automatic_stages(
+            state,
+            ["ABC"],
+            _UNIVERSE,
+            enrich_rejected=True,
+        )
+
+    enrich_stock.assert_called_once_with(
+        state,
+        _UNIVERSE,
+        include_rejected=True,
+    )
 
 
 def test_automatic_stage3_enriches_all_gatekeeper_approved_stocks():
@@ -717,6 +1099,36 @@ def test_stage3_batch_enriches_only_stage2_passes():
     fetch.assert_called_once()
 
 
+def test_portfolio_stage3_enriches_rejected_stocks_when_requested():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+
+    rejected = GatekeeperDecision(
+        instrument_key="NSE_EQ|ABC",
+        symbol="ABC",
+        passed=False,
+        signal_tier="REJECTED",
+        score=0,
+        features={},
+    )
+    with patch.object(
+        pipeline,
+        "get_stage3_enrichment_cached",
+        return_value={"news_and_consensus": {"status": "OK"}},
+    ) as fetch:
+        results, errors = pipeline._stage3_batch_worker(
+            [rejected],
+            _UNIVERSE,
+            {},
+            "token",
+            Queue(),
+            include_rejected=True,
+        )
+
+    assert list(results) == ["NSE_EQ|ABC"]
+    assert not errors
+    fetch.assert_called_once()
+
+
 def test_stage3_batch_fetches_multiple_stocks_concurrently_with_a_bound():
     from services.stage2_feature_gatekeeper import GatekeeperDecision
 
@@ -782,6 +1194,46 @@ def test_stage3_progress_is_visible_while_batch_is_running():
     assert state["stage3_progress"]["enriched"] == 2
     assert "2 of 5 stocks" in state["messages"][3]
     assert "XYZ" in state["messages"][3]
+
+
+def test_stage3_results_are_visible_before_background_batch_finishes():
+    state = pipeline._new_pipeline_state("universe")
+    state["stage3_future"] = Future()
+    state["stage3_progress_events"] = Queue()
+    state["stage3_progress_events"].put(
+        {
+            "completed": 1,
+            "enriched_delta": 1,
+            "total": 3,
+            "current": "ABC",
+            "result_key": "NSE_EQ|ABC",
+            "result": {"news_and_consensus": {"status": "OK"}},
+        }
+    )
+
+    pipeline._consume_stage3_future(state)
+
+    assert state["stage3_results"] == {
+        "NSE_EQ|ABC": {"news_and_consensus": {"status": "OK"}}
+    }
+
+
+def test_background_stage1_refresh_restarts_cached_screen_and_enrichment():
+    state = pipeline._new_pipeline_state("universe")
+    state["stage1_future"] = Future()
+    state["stage2_attempted"] = True
+    state["stage3_attempted"] = True
+    state["stage1_future"].set_result(
+        {"source": "LIVE_API", "quotes": {"NSE_EQ|ABC": {"last_price": 123.0}}}
+    )
+
+    pipeline._consume_stage1_future(state)
+
+    assert state["stage1_result"]["quotes"]["NSE_EQ|ABC"]["last_price"] == 123.0
+    assert state["statuses"][1] == "success"
+    assert not state["stage2_attempted"]
+    assert not state["stage3_attempted"]
+    assert "Live quotes refreshed" in state["messages"][2]
 
 
 def test_selected_bse_ticker_resolves_only_to_bse_equity_listing():
