@@ -2995,6 +2995,14 @@ def _stage2_editor_disabled(state: dict[str, Any]) -> bool:
     return state["statuses"][3] == "running" or state["statuses"][4] == "running"
 
 
+def _stage2_editor_help(state: dict[str, Any]) -> str:
+    if state["statuses"][3] == "running":
+        return "JEv rules are locked while Stage 3 enrichment is running."
+    if state["statuses"][4] == "running":
+        return "JEv rules are locked while Stage 4 AI analysis is running."
+    return "Edit enabled Jev rules and thresholds"
+
+
 def _stage_totals(
     selected_count: int,
     instruments: list[dict[str, Any]],
@@ -3649,7 +3657,7 @@ def render_equity_pipeline(
                 if index == 2:
                     with st.popover(
                         "",
-                        help="Edit enabled Jev rules and thresholds",
+                        help=_stage2_editor_help(state),
                         icon=":material/edit:",
                         type="tertiary",
                         width=720,

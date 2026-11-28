@@ -123,6 +123,10 @@ class StockPanelRatingTests(unittest.TestCase):
             "rupees": ["₹12345678.90123", "neu"],
             "provider_currency": ["USD 12345678.90123", "neu"],
             "unknown_currency": ["12345678.90123", "neu"],
+            "total_debt": ["7.656e+10", "neu"],
+            "total_cash": ["2.911e+10", "neu"],
+            "operating_cashflow": ["4.343e+8", "neu"],
+            "small_revenue": ["22040", "neu"],
             "context_technicals_avg_volume_3m": ["1234567", "neu"],
             "context_technicals_current_volume": ["1.234e+8", "neu"],
             "percentage": ["1.234567%", "neu"],
@@ -132,6 +136,10 @@ class StockPanelRatingTests(unittest.TestCase):
             ["Fundamentals", [
                 ["provider_currency", "Free cash flow"],
                 ["unknown_currency", "Market capitalization"],
+                ["total_debt", "Total Debt"],
+                ["total_cash", "Total Cash"],
+                ["operating_cashflow", "Operating Cash Flow"],
+                ["small_revenue", "Total Revenue"],
                 ["percentage", "Profit margin"],
                 ["ratio", "Debt / equity"],
             ]],
@@ -139,7 +147,7 @@ class StockPanelRatingTests(unittest.TestCase):
                 ["context_technicals_avg_volume_3m", "Average volume"],
                 ["context_technicals_current_volume", "Current volume"],
             ]],
-        ])
+        ], currency="INR")
         html = render_scan_table([data], {
             "signals": ["BUY"], "info": {}, "checkInfo": {}, "rawCols": ["Provider value"],
             "groups": [],
@@ -149,9 +157,13 @@ class StockPanelRatingTests(unittest.TestCase):
         assert.ok(h.includes('title="₹12345678.90123">₹1.23Cr</span>'));
         assert.ok(h.includes('title="1234567">12.35L</span>'));
         assert.ok(h.includes('>USD 12345678.90123</span>'));
-        assert.ok(h.includes('>12345678.90123</span>'));
+        assert.ok(h.includes('>₹1.23Cr</span>'));
+        assert.ok(h.includes('>₹7,656.00Cr</span>'));
+        assert.ok(h.includes('>₹2,911.00Cr</span>'));
+        assert.ok(h.includes('>₹43.43Cr</span>'));
+        assert.ok(h.includes('>₹22,040.00</span>'));
         assert.ok(h.includes('>1.234567%</span>'));
-        assert.ok(h.includes('>1.234567</span>'));
+        assert.ok(h.includes('>1.23x</span>'));
         assert.ok(h.includes('>1.234e+8</span>'));
         assert.strictEqual(JSON.stringify(DATA[0]),before);
         assert.ok(tableText(VIEW.rows,',').includes('12345678.90123'));

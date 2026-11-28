@@ -646,9 +646,11 @@ def test_jev_editor_remains_clickable_without_selected_stocks():
     assert pipeline._stage2_editor_disabled(state) is False
     state["statuses"][3] = "running"
     assert pipeline._stage2_editor_disabled(state) is True
+    assert "Stage 3" in pipeline._stage2_editor_help(state)
     state["statuses"][3] = "idle"
     state["statuses"][4] = "running"
     assert pipeline._stage2_editor_disabled(state) is True
+    assert "Stage 4" in pipeline._stage2_editor_help(state)
 
 
 def test_changing_one_jev_rule_updates_only_that_rule_and_rescreens():

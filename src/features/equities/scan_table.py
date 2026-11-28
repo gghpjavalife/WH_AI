@@ -295,7 +295,7 @@ function buildFields(){
  const unit=(CFG.rawUnits||{})[label];
  const suffix=unit==='fraction'?' (fraction: 0.1 = 10%)':unit==='percentage points'?' (%)':'';
  const full=friendlyLabel(label),parts=full.split(/\s*·\s*/),metric=parts.pop();
- return {label:full+suffix,rawLabel:label,metric,category:parts.join(' · '),suffix,index,type,values};
+ return {label:full+suffix,rawLabel:label,metric,category:parts.join(' · '),suffix,unit,index,type,values};
 }).filter(f=>(f.type==='number'||f.type==='text')&&!(CFG.hiddenRawCols||[]).includes(f.rawLabel));
  const counts=new Map();
  for(const field of rawFields){const key=field.metric.toLowerCase();counts.set(key,(counts.get(key)||0)+1);}
@@ -321,6 +321,24 @@ const extraMatch=(index,filter,r)=>{
  return (filter.choice===''||v===field.values[Number(filter.choice)])&&
   (!search||v.toLowerCase().includes(search));
 };
+function formatRawValue(r,f,v){
+ let rendered=v==null||v===''?'—':formatDateTime(v,f.rawLabel);
+ if(v!==null&&v!==''&&f.type==='number'){
+  const n=Number(v);
+  if(Number.isFinite(n)){
+   if(/debt\s*\/?\s*equity|debt.?to.?equity/i.test(f.label)){
+    const ratio=n>20?n/100:n;
+    rendered=`${ratio.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}x`;
+   }else if(r.currency&&monetaryLabel(f.rawLabel,f.label)){
+    rendered=compactCurrencyValue(n,r.currency)||clearNumber(n,2);
+   }else if(!/(?:timestamp|fetched.?at|updated.?at|created.?at|last.?updated|as.?of|date|time)/i.test(f.rawLabel)&&
+            (!/^(?:\d+(?:\.\d+)?)$/.test(String(v).trim())||Math.abs(n)>=100000)){
+    rendered=clearNumber(n,2);
+   }
+  }
+ }
+ return rendered;
+}
 
 function filtered(){
  const f=st.f,q=f.q.trim().toLowerCase();
@@ -406,11 +424,59 @@ function compactIndianValue(value,prefix){
   unitInteger.slice(0,-3).replace(/\B(?=(\d{2})+(?!\d))/g,',')+','+unitInteger.slice(-3):unitInteger;
  return `${sign==='-'&&rounded!==0n?'-':''}${prefix}${grouped}.${digits.slice(-2)}${unit.label}`;
 }
-function compactPanelValue(key,value,currency){
- const amount=String(value).trim().match(/^(₹\s*|INR\s+)(.+)$/i);
- if(amount)return compactIndianValue(amount[2],'₹');
- if(currency==='INR'&&/^[-+]?\d+(?:\.\d+)?$/.test(String(value).trim()))
-  return compactIndianValue(value,'₹')??`₹${value}`;
+const currencySymbol=currency=>{
+ if(currency==='INR')return '₹';
+ if(currency==='USD')return '$';
+ if(currency==='EUR')return '€';
+ if(currency==='GBP')return '£';
+ if(currency==='JPY')return '¥';
+ return currency?`${currency} `:'';
+};
+function clearNumber(value,maximumFractionDigits=2,minimumFractionDigits=2){
+ const n=Number(value);
+ if(!Number.isFinite(n))return String(value);
+ return n.toLocaleString('en-IN',{minimumFractionDigits:n===0?0:minimumFractionDigits,maximumFractionDigits});
+}
+function compactCurrencyValue(value,currency){
+ const n=Number(value);
+ if(!Number.isFinite(n)||n===0)return null;
+ if(currency==='INR'){
+  if(Math.abs(n)>=10000000)return `₹${clearNumber(n/10000000,2)}Cr`;
+  if(Math.abs(n)>=100000)return `₹${clearNumber(n/100000,2)}L`;
+ }
+ if(['USD','EUR','GBP'].includes(currency)){
+  const prefix=currencySymbol(currency);
+  if(Math.abs(n)>=1000000000)return `${prefix}${clearNumber(n/1000000000,2)}B`;
+  if(Math.abs(n)>=1000000)return `${prefix}${clearNumber(n/1000000,2)}M`;
+  if(Math.abs(n)>=1000)return `${prefix}${clearNumber(n/1000,2)}K`;
+ }
+ return `${currencySymbol(currency)}${clearNumber(n,2)}`;
+}
+ const monetaryLabel=(key,label='')=>{
+  const text=`${key} ${label}`;
+  return /(?:market.?cap|market capitalization|enterprise.?value|total.?revenue|revenue|sales|turnover|total.?debt|debt|ebitda|cash|cash.?flow|operating.?cash|investing.?cash|financing.?cash|free.?cash|balance|balances|total.?assets|current.?assets|total.?liabilities|current.?liabilities|net.?income|profit|income|cost|expense|capital|valuation|price.?target|current.?price|shares outstanding|book.?value)/i.test(text);
+ };
+ function compactPanelValue(key,value,currency,label){
+  const amount=String(value).trim().match(/^(₹\s*|INR\s+)(.+)$/i);
+  if(amount)return compactIndianValue(amount[2],'₹');
+  if(/debt\s*\/?\s*equity|debt.?to.?equity/i.test(`${key} ${label||''}`)){
+   const n=Number(value);
+   if(Number.isFinite(n)){
+    const ratio=n>20?n/100:n;
+    return `${ratio.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}x`;
+   }
+ }
+  const numeric=String(value).trim();
+  if(currency==='INR'&&/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(numeric)&&monetaryLabel(key,label)){
+   const n=Number(value);
+   if(Number.isFinite(n))return compactCurrencyValue(n,'INR')||`₹${clearNumber(n,2)}`;
+  }
+ if(['USD','EUR','GBP','JPY'].includes(currency)&&/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(value).trim())){
+  const n=Number(value);
+  if(Number.isFinite(n)&&monetaryLabel(key,label)){
+   return compactCurrencyValue(n,currency);
+  }
+ }
  return panelCountFields.has(key)?compactIndianValue(value,''):null;
 }
 function detail(r){
@@ -437,7 +503,8 @@ function detail(r){
   const green=Number(score.positive)||0, rated=Number(score.rated)||0;
   const kv=present.map(([k,l])=>{
    const value=String(r.ind[k][0]);
-   const compact=compactPanelValue(k,value,(r.panelCurrencies||{})[k]),abbreviated=compact!==null&&compact!==value;
+   const panelCurrency=(r.panelCurrencies||{})[k]||r.currency;
+   const compact=compactPanelValue(k,value,panelCurrency,l),abbreviated=compact!==null&&compact!==value;
    const rendered=abbreviated?compact:value;
    const tooltip=abbreviated?` title="${esc(value)}"`:'';
    const displayValue=formatDateTime(rendered,k);
@@ -472,7 +539,7 @@ function detail(r){
  if(r.checks.length&&!r.replaceGroups){
   const unavailable=r.checks.filter(check=>check[2]==='u').length;
   const unavailableText=unavailable?`, ${unavailable} unavailable`:'';
-  add('Research signal checks',`<details class="check-details"><summary>Technical indicators: ${Number(r.pos)||0} positive of ${Number(r.total)||0}${unavailableText}</summary><p>Values and interpretations for each calculated indicator. Unavailable values are not treated as zero.</p>${checks}</details>`);
+  add('Research signal checks',`<details class="check-details"><summary>How the research signal was scored (${Number(r.pos)||0} positive of ${Number(r.total)||0} assessed${unavailableText})</summary><p>Values and interpretations for each original research checks and inputs. Unavailable values are not treated as zero.</p>${checks}</details>`);
  }
  const groups=[...categories.entries()].sort(([a],[b])=>{
   const ai=panelOrder.indexOf(a),bi=panelOrder.indexOf(b);
@@ -504,7 +571,7 @@ function render(){
   if(key==='pass')return `<td class="${r.pass?'pos':'neg'}">${r.pass?'&#10003;':'&#10007;'}</td>`;
   const value=r[key], format=type||({price:'currency',chg:'percent',m1:'percent',rsi:'number',vol:'multiplier'}[key]||'text');
   if(value==null||value===''||(typeof value==='number'&&!Number.isFinite(value)))return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">—</td>`;
-  if(format==='currency'||format==='currency-change')return `<td class="num ${format==='currency-change'?(Number(value)>0?'pos':Number(value)<0?'neg':'neu'):''}">&#8377;${Number(value).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}</td>`;
+  if(format==='currency'||format==='currency-change')return `<td class="num ${format==='currency-change'?(Number(value)>0?'pos':Number(value)<0?'neg':'neu'):''}">${esc(compactCurrencyValue(value,r.currency)||'—')}</td>`;
   if(format==='percent')return `<td class="num ${key==='allocationPct'?'neu':Number(value)>0?'pos':Number(value)<0?'neg':'neu'}">${key!=='allocationPct'&&Number(value)>0?'+':''}${Number(value).toFixed(2)}%</td>`;
   if(format==='multiplier')return `<td class="num neu">${Number(value).toFixed(2)}x</td>`;
   if(format==='number')return `<td class="num ${key==='rsi'&&['pos','neg'].includes((r.ind||{}).RSI_14?.[1])?r.ind.RSI_14[1]:'neu'}">${Number(value).toLocaleString('en-IN',{maximumFractionDigits:2})}</td>`;
@@ -515,7 +582,8 @@ function render(){
   const main=`<tr class="row ${open?'open':''}" data-t="${esc(r.ticker)}">
    <td><span class="caret">&#9656;</span></td><td class="select-column"><input class="row-select" type="checkbox" data-row-select="${rowIndexes.get(r)}" aria-label="Select ${esc(r.label)}"${st.selected.has(rowIndexes.get(r))?' checked':''}></td>${COLS.map(([key,, ,type])=>cell(key,type,r)).join('')}${fields.map(f=>{
     const v=(r.raw||[])[f.index],key=(CFG.rawIndicatorKeys||{})[f.rawLabel],t=(r.ind||{})[key]?.[1];
-    return `<td class="raw-value ${f.type==='number'?'num':''} ${v==null||v===''?'missing':t==='pos'||t==='neg'?t:'neu'}">${v==null||v===''?'—':esc(formatDateTime(v,f.rawLabel))}</td>`;
+    const rendered=formatRawValue(r,f,v);
+    return `<td class="raw-value ${f.type==='number'?'num':''} ${v==null||v===''?'missing':t==='pos'||t==='neg'?t:'neu'}">${esc(rendered)}</td>`;
    }).join('')}</tr>`;
   return main+(open?`<tr class="detail"><td colspan="${COLS.length+fields.length+2}">${detail(r)}</td></tr>`:'');
  }).join(''):`<tr><td colspan="${COLS.length+fields.length+2}" class="empty">No stocks match these filters.</td></tr>`;
@@ -537,7 +605,17 @@ function tableText(rows,sep){
   ['Stock','Ticker','Signal','Signal score','Positive checks','Total checks',...CFG.rawCols,'Reason','Passes filters'];
  const lines=[head.map(cell).join(sep)];
  rows.forEach(r=>lines.push((CFG.exportColumns?
-  [...CFG.exportColumns.map(([key])=>r[key]??''),...r.raw]:
+  [...CFG.exportColumns.map(([key,type])=>{
+    const v=r[key];
+    if(v==null||v==='')return '';
+    if(type==='currency'||type==='currency-change')return compactCurrencyValue(v,r.currency)||'';
+    if(type==='percent')return `${Number(v)>0&&key!=='allocationPct'?'+':''}${Number(v).toFixed(2)}%`;
+    if(type==='number')return clearNumber(v,2);
+    return v;
+   }),...(r.raw||[]).map((v,index)=>{
+    const f=rawFields.find(field=>field.index===index);
+    return f?formatRawValue(r,f,v):v;
+   })]:
   [r.label,r.ticker,r.signal,r.score,r.pos,r.total,...r.raw,r.reason,r.pass?'Yes':'No']).map(cell).join(sep)));
  return lines.join('\n');
 }

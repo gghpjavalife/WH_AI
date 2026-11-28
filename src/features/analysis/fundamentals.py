@@ -24,7 +24,7 @@ _FUNDAMENTAL_FIELDS = (
     ("profitMargins", "Profit margin", "financialData", "profitMargins", "percent"),
     ("revenueGrowth", "Revenue growth", "financialData", "revenueGrowth", "percent"),
     ("earningsGrowth", "Earnings growth", "financialData", "earningsGrowth", "percent"),
-    ("debtToEquity", "Debt / equity", "financialData", "debtToEquity", ""),
+    ("debtToEquity", "Debt / equity", "financialData", "debtToEquity", "ratio"),
     ("dividendYield", "Dividend yield", "summaryDetail", "dividendYield", "percent"),
     ("freeCashflow", "Free cash flow", "financialData", "freeCashflow", "currency"),
 )
@@ -82,6 +82,8 @@ def fetch_company_fundamentals(symbol: str) -> dict[str, object]:
             continue
         if unit == "percent":
             formatted = f"{value * 100:.2f}%"
+        elif unit == "ratio":
+            formatted = f"{value / 100:.2f}x"
         elif unit == "currency":
             price_module = result.get("price")
             currency = (
