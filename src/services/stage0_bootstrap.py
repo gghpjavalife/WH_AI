@@ -1,4 +1,4 @@
-"""Local-first Stage 0 bootstrap data and resumable fundamentals hydration."""
+"""Turso-backed Stage 0 bootstrap data and resumable fundamentals hydration."""
 
 from __future__ import annotations
 
@@ -20,6 +20,18 @@ import requests
 
 from core.constants import ProjectPath
 from features.equities.market_data import MarketDataError, fetch_bse_equity_master
+from services.cloud import turso_is_configured
+from services.stage_cache import (
+    acquire_pipeline_lease,
+    read_fundamental_record,
+    read_fundamental_records,
+    read_stage_cache,
+    scan_stage_cache,
+    release_pipeline_lease,
+    renew_pipeline_lease,
+    upsert_fundamental_record,
+    write_stage_cache,
+)
 from services.stock_context_sources import json_value
 
 logger = logging.getLogger(__name__)
@@ -34,7 +46,9 @@ FUNDAMENTALS_BATCH_SIZE = 15
 FUNDAMENTALS_BATCH_DELAY = (2.5, 4.5)
 RATE_LIMIT_PAUSE_SECONDS = 60
 BOOTSTRAP_LEASE_SECONDS = 600
-STAGE0_DB_PATH = Path(
+# Kept as a compatibility argument for callers; stage caches no longer use local files.
+STAGE0_DB_PATH = Path(":memory:")
+LEGACY_STAGE0_DB_PATH = Path(
     os.environ.get(
         "STAGE0_CACHE_PATH",
         str(ProjectPath.ROOT.value / ".stage0-cache.sqlite3"),
@@ -47,81 +61,92 @@ _bootstrap_lock = threading.Lock()
 _bootstrap_future: Future | None = None
 _fundamentals_lock = threading.Lock()
 _fundamentals_future: Future | None = None
+_memory_records: dict[str, dict[str, Any]] = {}
+_memory_records_lock = threading.RLock()
+_bootstrap_memory_lease: tuple[str, float] | None = None
+_fundamentals_priority: dict[str, int] = {}
+_fundamentals_priority_lock = threading.Lock()
 
 
-def _connect() -> sqlite3.Connection:
-    STAGE0_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(STAGE0_DB_PATH, timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute("PRAGMA busy_timeout=30000")
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS session_kv (
-            key TEXT PRIMARY KEY,
-            value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS stage0_cache (
-            cache_key TEXT PRIMARY KEY,
-            payload TEXT NOT NULL,
-            updated_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS fundamentals_queue (
-            symbol TEXT PRIMARY KEY,
-            instrument_key TEXT,
-            status TEXT NOT NULL DEFAULT 'PENDING',
-            attempts INTEGER NOT NULL DEFAULT 0,
-            retry_after REAL,
-            last_updated REAL,
-            data_json TEXT,
-            error TEXT,
-            lease_until REAL
-        );
-        CREATE INDEX IF NOT EXISTS fundamentals_pending_idx
-            ON fundamentals_queue(status, retry_after, symbol);
-        """
-    )
-    columns = {
-        row["name"] for row in connection.execute("PRAGMA table_info(fundamentals_queue)")
-    }
-    if "lease_until" not in columns:
-        connection.execute("ALTER TABLE fundamentals_queue ADD COLUMN lease_until REAL")
-    connection.commit()
-    return connection
+def _read_record(key: str) -> dict[str, Any] | None:
+    if key.startswith("fundamentals:"):
+        symbol = key.removeprefix("fundamentals:")
+        if turso_is_configured():
+            return read_fundamental_record(symbol)
+        with _memory_records_lock:
+            return _memory_records.get(key)
+    if turso_is_configured():
+        cached = read_stage_cache("universe", key)
+        return cached["payload"] if cached is not None else None
+    with _memory_records_lock:
+        return _memory_records.get(key)
 
 
-def _read_cache(connection: sqlite3.Connection, key: str) -> tuple[Any, float] | None:
-    row = connection.execute(
-        "SELECT payload, updated_at FROM stage0_cache WHERE cache_key = ?",
-        (key,),
-    ).fetchone()
-    if row is None:
-        return None
-    return json.loads(row["payload"]), float(row["updated_at"])
+def _write_record(key: str, payload: dict[str, Any], fetched_at: float | None = None) -> None:
+    timestamp = time.time() if fetched_at is None else fetched_at
+    if key.startswith("fundamentals:"):
+        if turso_is_configured():
+            upsert_fundamental_record({**payload, "updated_at": timestamp})
+            return
+        with _memory_records_lock:
+            _memory_records[key] = payload
+        return
+    if turso_is_configured():
+        write_stage_cache("universe", key, payload, timestamp)
+        return
+    with _memory_records_lock:
+        _memory_records[key] = payload
+
+
+def _read_records(prefix: str) -> list[dict[str, Any]]:
+    if prefix == "fundamentals:":
+        if turso_is_configured():
+            return [
+                {"cache_key": f"fundamentals:{record['symbol']}", "payload": record}
+                for record in read_fundamental_records()
+            ]
+        with _memory_records_lock:
+            return [
+                {"cache_key": key, "payload": value, "fetched_at": 0.0}
+                for key, value in _memory_records.items()
+                if key.startswith(prefix)
+            ]
+    if turso_is_configured():
+        return scan_stage_cache("universe", prefix)
+    with _memory_records_lock:
+        return [
+            {"cache_key": key, "payload": value, "fetched_at": 0.0}
+            for key, value in _memory_records.items()
+            if key.startswith(prefix)
+        ]
 
 
 def read_stage0_cache() -> dict[str, Any] | None:
-    """Return the shared server snapshot when both required bootstrap datasets exist."""
-    connection = _connect()
+    """Return the shared Turso (or process-memory) Stage 0 snapshot."""
+    record = _read_record("bootstrap:market_data")
+    if not isinstance(record, dict):
+        return None
     try:
-        universe = _read_cache(connection, "universe_master")
-        macro = _read_cache(connection, "macro_anchors")
-        if universe is None or macro is None:
-            return None
-        epoch_row = connection.execute(
-            "SELECT value FROM session_kv WHERE key = 'stage0_epoch'"
-        ).fetchone()
-        epoch = int(epoch_row["value"]) if epoch_row else int(min(universe[1], macro[1]))
-        return {
-            "server_epoch": epoch,
-            "updated_at": min(universe[1], macro[1]),
-            "universe_updated_at": universe[1],
-            "macro_updated_at": macro[1],
-            "universe": universe[0],
-            "macro": macro[0],
-        }
-    finally:
-        connection.close()
+        updated_at = float(record["updated_at"])
+        universe_updated_at = float(record["universe_updated_at"])
+        macro_updated_at = float(record["macro_updated_at"])
+        server_epoch = int(record.get("server_epoch") or min(
+            universe_updated_at, macro_updated_at
+        ))
+    except (KeyError, TypeError, ValueError):
+        return None
+    universe = record.get("universe")
+    macro = record.get("macro")
+    if not isinstance(universe, list) or not isinstance(macro, dict):
+        return None
+    return {
+        "server_epoch": server_epoch,
+        "updated_at": updated_at,
+        "universe_updated_at": universe_updated_at,
+        "macro_updated_at": macro_updated_at,
+        "universe": universe,
+        "macro": macro,
+    }
 
 
 def stage0_cache_is_fresh(snapshot: dict[str, Any] | None, *, now: float | None = None) -> bool:
@@ -132,68 +157,44 @@ def stage0_cache_is_fresh(snapshot: dict[str, Any] | None, *, now: float | None 
 
 
 def _acquire_bootstrap_lease() -> str | None:
+    global _bootstrap_memory_lease
     owner = uuid4().hex
     now = time.time()
-    connection = _connect()
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute(
-            "SELECT value FROM session_kv WHERE key = 'stage0_bootstrap_lease'"
-        ).fetchone()
-        if row:
-            lease = json.loads(row["value"])
-            if float(lease.get("expires_at", 0)) > now:
-                connection.rollback()
-                return None
-        connection.execute(
-            "INSERT OR REPLACE INTO session_kv(key, value) VALUES(?, ?)",
-            (
-                "stage0_bootstrap_lease",
-                json.dumps({"owner": owner, "expires_at": now + BOOTSTRAP_LEASE_SECONDS}),
-            ),
+    if turso_is_configured():
+        acquired = acquire_pipeline_lease(
+            "lease:stage0_bootstrap",
+            owner,
+            now,
+            now + BOOTSTRAP_LEASE_SECONDS,
         )
-        connection.commit()
+        if acquired is not None:
+            return owner if acquired else None
+    with _memory_records_lock:
+        if _bootstrap_memory_lease and _bootstrap_memory_lease[1] > now:
+            return None
+        _bootstrap_memory_lease = (owner, now + BOOTSTRAP_LEASE_SECONDS)
         return owner
-    finally:
-        connection.close()
 
 
 def _renew_bootstrap_lease(owner: str) -> None:
-    connection = _connect()
-    try:
-        row = connection.execute(
-            "SELECT value FROM session_kv WHERE key = 'stage0_bootstrap_lease'"
-        ).fetchone()
-        if row and json.loads(row["value"]).get("owner") == owner:
-            connection.execute(
-                "UPDATE session_kv SET value = ? WHERE key = 'stage0_bootstrap_lease'",
-                (
-                    json.dumps(
-                        {
-                            "owner": owner,
-                            "expires_at": time.time() + BOOTSTRAP_LEASE_SECONDS,
-                        }
-                    ),
-                ),
-            )
-        connection.commit()
-    finally:
-        connection.close()
+    global _bootstrap_memory_lease
+    now = time.time()
+    if turso_is_configured():
+        renew_pipeline_lease(
+            "lease:stage0_bootstrap", owner, now + BOOTSTRAP_LEASE_SECONDS
+        )
+    with _memory_records_lock:
+        if _bootstrap_memory_lease and _bootstrap_memory_lease[0] == owner:
+            _bootstrap_memory_lease = (owner, now + BOOTSTRAP_LEASE_SECONDS)
 
 
 def _release_bootstrap_lease(owner: str) -> None:
-    connection = _connect()
-    try:
-        row = connection.execute(
-            "SELECT value FROM session_kv WHERE key = 'stage0_bootstrap_lease'"
-        ).fetchone()
-        if row and json.loads(row["value"]).get("owner") == owner:
-            connection.execute(
-                "DELETE FROM session_kv WHERE key = 'stage0_bootstrap_lease'"
-            )
-            connection.commit()
-    finally:
-        connection.close()
+    global _bootstrap_memory_lease
+    if turso_is_configured():
+        release_pipeline_lease("lease:stage0_bootstrap", owner)
+    with _memory_records_lock:
+        if _bootstrap_memory_lease and _bootstrap_memory_lease[0] == owner:
+            _bootstrap_memory_lease = None
 
 
 def _http_status(error: BaseException) -> int | None:
@@ -395,27 +396,23 @@ def _save_bootstrap(
     now = time.time()
     macro_updated_at = macro_updated_at if macro_updated_at is not None else now
     server_epoch = int(min(now, macro_updated_at))
-    connection = _connect()
-    try:
-        with connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO stage0_cache(cache_key, payload, updated_at) VALUES(?, ?, ?)",
-                ("universe_master", json.dumps(universe, separators=(",", ":")), now),
-            )
-            connection.execute(
-                "INSERT OR REPLACE INTO stage0_cache(cache_key, payload, updated_at) VALUES(?, ?, ?)",
-                (
-                    "macro_anchors",
-                    json.dumps(macro, separators=(",", ":")),
-                    macro_updated_at,
-                ),
-            )
-            connection.execute(
-                "INSERT OR REPLACE INTO session_kv(key, value) VALUES('stage0_epoch', ?)",
-                (str(server_epoch),),
-            )
-    finally:
-        connection.close()
+    existing = read_stage0_cache()
+    macro_timestamp = (
+        macro_updated_at
+        if macro_updated_at is not None
+        else now
+    )
+    snapshot = {
+        "server_epoch": server_epoch,
+        "updated_at": min(now, macro_timestamp),
+        "universe_updated_at": now,
+        "macro_updated_at": macro_timestamp,
+        "universe": universe,
+        "macro": macro,
+    }
+    if macro_updated_at is not None and existing:
+        snapshot["macro"] = existing["macro"]
+    _write_record("bootstrap:market_data", snapshot, now)
     enqueue_fundamentals(universe)
     start_fundamentals_worker()
 
@@ -543,129 +540,167 @@ def _extract_fundamental_payload(value: Any) -> dict[str, Any]:
 
 
 def enqueue_fundamentals(universe: list[dict[str, Any]]) -> int:
-    """Persist symbols to the resumable queue without materializing another symbol list."""
+    """Queue symbol fundamentals in the shared market-data cache."""
     now = time.time()
-    connection = _connect()
-    try:
-        with connection:
-            before = connection.total_changes
-            connection.executemany(
-                """
-                INSERT INTO fundamentals_queue(symbol, instrument_key)
-                VALUES(?, ?)
-                ON CONFLICT(symbol) DO UPDATE SET
-                    instrument_key = excluded.instrument_key,
-                    status = 'PENDING',
-                    retry_after = NULL,
-                    error = NULL
-                WHERE fundamentals_queue.status = 'COMPLETED'
-                  AND (fundamentals_queue.last_updated IS NULL
-                       OR fundamentals_queue.last_updated <= ?)
-                """,
-                (
-                    (row["symbol"], row.get("instrument_key"), now - FUNDAMENTALS_TTL_SECONDS)
-                    for row in universe
-                    if isinstance(row, dict) and isinstance(row.get("symbol"), str)
-                ),
-            )
-            return connection.total_changes - before
-    finally:
-        connection.close()
+    queued = 0
+    for row in universe:
+        if not isinstance(row, dict) or not isinstance(row.get("symbol"), str):
+            continue
+        symbol = row["symbol"].strip().upper()
+        if not symbol:
+            continue
+        key = f"fundamentals:{symbol}"
+        current = _read_record(key) or {}
+        updated_at = current.get("last_updated")
+        lease_until = current.get("lease_until")
+        retry_after = current.get("retry_after")
+        if (
+            current.get("status") == "COMPLETED"
+            and updated_at is not None
+            and float(updated_at) > now - FUNDAMENTALS_TTL_SECONDS
+        ):
+            continue
+        if (
+            current.get("status") == "IN_PROGRESS"
+            and lease_until is not None
+            and float(lease_until) > now
+        ):
+            continue
+        if (
+            current.get("status") == "PENDING"
+            and retry_after is not None
+            and float(retry_after) > now
+        ):
+            continue
+        _write_record(
+            key,
+            {
+                **current,
+                "symbol": symbol,
+                "instrument_key": row.get("instrument_key")
+                or current.get("instrument_key"),
+                "status": "PENDING",
+                "retry_after": None,
+                "error": None,
+                "lease_until": None,
+            },
+            now,
+        )
+        queued += 1
+    return queued
 
 
 def _next_fundamentals_batch() -> list[tuple[str, str | None]]:
     now = time.time()
-    connection = _connect()
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        rows = connection.execute(
-            """
-            SELECT symbol, instrument_key FROM fundamentals_queue
-            WHERE (status = 'PENDING' AND (retry_after IS NULL OR retry_after <= ?))
-               OR (status = 'IN_PROGRESS' AND lease_until <= ?)
-            ORDER BY symbol LIMIT ?
-            """,
-            (now, now, FUNDAMENTALS_BATCH_SIZE),
-        ).fetchall()
-        if rows:
-            connection.executemany(
-                """
-                UPDATE fundamentals_queue SET status = 'IN_PROGRESS', lease_until = ?
-                WHERE symbol = ?
-                """,
-                ((now + 300, row["symbol"]) for row in rows),
+    records = sorted(_read_records("fundamentals:"), key=lambda row: row["cache_key"])
+    with _fundamentals_priority_lock:
+        priority = dict(_fundamentals_priority)
+    records.sort(
+        key=lambda entry: (
+            priority.get(str(entry["payload"].get("symbol") or ""), len(priority)),
+            entry["cache_key"],
+        )
+    )
+    batch = []
+    for entry in records:
+        record = entry["payload"]
+        symbol = str(record.get("symbol") or "")
+        lease_until = record.get("lease_until")
+        eligible = (
+            record.get("status") == "PENDING"
+            and (record.get("retry_after") is None or float(record["retry_after"]) <= now)
+        ) or (
+            record.get("status") == "IN_PROGRESS"
+            and (lease_until is None or float(lease_until) <= now)
+        )
+        if not eligible or not symbol:
+            continue
+        lease_owner = None
+        if turso_is_configured():
+            lease_key = f"lease:fundamentals:{symbol}"
+            candidate_owner = uuid4().hex
+            acquired = acquire_pipeline_lease(
+                lease_key, candidate_owner, now, now + 300
             )
-        connection.commit()
-        return [(row["symbol"], row["instrument_key"]) for row in rows]
-    finally:
-        connection.close()
+            if acquired is not True:
+                continue
+            lease_owner = candidate_owner
+        record.update(
+            {
+                "status": "IN_PROGRESS",
+                "lease_until": now + 300,
+                "lease_owner": lease_owner,
+            }
+        )
+        _write_record(entry["cache_key"], record, now)
+        batch.append((symbol, record.get("instrument_key")))
+        if len(batch) >= FUNDAMENTALS_BATCH_SIZE:
+            break
+    return batch
 
 
 def _fundamentals_next_wake_at() -> float | None:
-    connection = _connect()
-    try:
-        row = connection.execute(
-            """
-            SELECT MIN(next_at) AS next_at FROM (
-                SELECT lease_until AS next_at FROM fundamentals_queue
-                WHERE status = 'IN_PROGRESS' AND lease_until IS NOT NULL
-                UNION ALL
-                SELECT retry_after AS next_at FROM fundamentals_queue
-                WHERE status = 'PENDING' AND retry_after IS NOT NULL
-            )
-            """
-        ).fetchone()
-        return float(row["next_at"]) if row and row["next_at"] is not None else None
-    finally:
-        connection.close()
+    wake_times = []
+    for entry in _read_records("fundamentals:"):
+        record = entry["payload"]
+        field = "lease_until" if record.get("status") == "IN_PROGRESS" else "retry_after"
+        value = record.get(field)
+        if value is not None:
+            wake_times.append(float(value))
+    return min(wake_times) if wake_times else None
 
 
 def _mark_fundamentals_retry(batch: list[tuple[str, str | None]], error: str, delay: float) -> None:
-    connection = _connect()
-    try:
-        with connection:
-            connection.executemany(
-                """
-                UPDATE fundamentals_queue SET status = 'PENDING',
-                    attempts = attempts + 1, retry_after = ?, error = ?, lease_until = NULL
-                WHERE symbol = ?
-                """,
-                ((time.time() + delay, error[:500], symbol) for symbol, _ in batch),
-            )
-    finally:
-        connection.close()
+    now = time.time()
+    for symbol, _ in batch:
+        key = f"fundamentals:{symbol}"
+        record = _read_record(key) or {"symbol": symbol}
+        lease_owner = record.get("lease_owner")
+        record.update(
+            {
+                "status": "PENDING",
+                "attempts": int(record.get("attempts") or 0) + 1,
+                "retry_after": now + delay,
+                "error": error[:500],
+                "lease_until": None,
+                "lease_owner": None,
+            }
+        )
+        _write_record(key, record, now)
+        if lease_owner:
+            release_pipeline_lease(f"fundamentals:{symbol}", lease_owner)
 
 
 def _save_fundamentals_batch(
     batch: list[tuple[str, str | None]], results: Any
 ) -> None:
     now = time.time()
-    connection = _connect()
-    try:
-        with connection:
-            for symbol, _ in batch:
-                yahoo_symbol = (
-                    symbol if symbol.endswith((".NS", ".BO")) else f"{symbol}.NS"
-                )
-                value = results.get(yahoo_symbol) if isinstance(results, dict) else None
-                if value is None and isinstance(results, dict):
-                    value = results.get(symbol.removesuffix(".NS"))
-                payload = _extract_fundamental_payload(value)
-                connection.execute(
-                    """
-                    UPDATE fundamentals_queue SET status = 'COMPLETED',
-                        attempts = attempts + 1, retry_after = NULL,
-                        last_updated = ?, data_json = ?, error = NULL
-                    WHERE symbol = ?
-                    """,
-                    (
-                        now,
-                        json.dumps(json_value(payload), separators=(",", ":")),
-                        symbol,
-                    ),
-                )
-    finally:
-        connection.close()
+    for symbol, _ in batch:
+        yahoo_symbol = (
+            symbol if symbol.endswith((".NS", ".BO")) else f"{symbol}.NS"
+        )
+        value = results.get(yahoo_symbol) if isinstance(results, dict) else None
+        if value is None and isinstance(results, dict):
+            value = results.get(symbol.removesuffix(".NS"))
+        payload = _extract_fundamental_payload(value)
+        key = f"fundamentals:{symbol}"
+        record = _read_record(key) or {"symbol": symbol}
+        lease_owner = record.get("lease_owner")
+        record.update(
+            {
+                "status": "COMPLETED",
+                "attempts": int(record.get("attempts") or 0) + 1,
+                "retry_after": None,
+                "last_updated": now,
+                "data": json_value(payload),
+                "error": None,
+                "lease_until": None,
+                "lease_owner": None,
+            }
+        )
+        _write_record(key, record, now)
+        if lease_owner:
+            release_pipeline_lease(f"fundamentals:{symbol}", lease_owner)
 
 
 def _fetch_yahooquery_batch(batch: list[tuple[str, str | None]]) -> Any:
@@ -728,7 +763,7 @@ def _run_fundamentals_queue(
 
 
 def start_fundamentals_worker() -> Future | None:
-    """Resume the SQLite queue in one background worker for this app process."""
+    """Resume the shared Turso fundamentals queue in one process worker."""
     global _fundamentals_future
     with _fundamentals_lock:
         if _fundamentals_future is not None and not _fundamentals_future.done():
@@ -737,24 +772,41 @@ def start_fundamentals_worker() -> Future | None:
         return _fundamentals_future
 
 
+def prioritize_fundamentals(symbols: list[str]) -> int:
+    """Queue and prioritize the selected symbols ahead of the full universe."""
+    normalized = list(
+        dict.fromkeys(
+            symbol.strip().upper().removesuffix(".NS")
+            for symbol in symbols
+            if isinstance(symbol, str) and symbol.strip()
+        )
+    )
+    normalized = [symbol for symbol in normalized if symbol]
+    if not normalized:
+        return 0
+
+    priority = {symbol: index for index, symbol in enumerate(normalized)}
+    with _fundamentals_priority_lock:
+        _fundamentals_priority.clear()
+        _fundamentals_priority.update(priority)
+
+    queued = enqueue_fundamentals([{"symbol": symbol} for symbol in normalized])
+    start_fundamentals_worker()
+    return queued
+
+
 def get_fundamental_snapshot(symbol: str) -> dict[str, Any] | None:
     """Return completed cached data, or None while it is pending/unavailable."""
     normalized = symbol.strip().upper()
-    connection = _connect()
-    try:
-        row = connection.execute(
-            "SELECT status, data_json FROM fundamentals_queue WHERE symbol = ?",
-            (normalized,),
-        ).fetchone()
-        if row is None or row["status"] != "COMPLETED" or not row["data_json"]:
-            return None
-        return json.loads(row["data_json"])
-    finally:
-        connection.close()
+    record = _read_record(f"fundamentals:{normalized}")
+    data = record.get("data") if isinstance(record, dict) else None
+    if not record or record.get("status") != "COMPLETED" or not isinstance(data, dict):
+        return None
+    return data
 
 
 def get_fundamental_snapshots(symbols: list[str]) -> dict[str, dict[str, Any]]:
-    """Read completed fundamentals for several scanner symbols in one SQLite pass."""
+    """Read completed fundamentals for scanner symbols from Turso."""
     normalized = list(
         dict.fromkeys(
             symbol.strip().upper()
@@ -764,42 +816,65 @@ def get_fundamental_snapshots(symbols: list[str]) -> dict[str, dict[str, Any]]:
     )
     if not normalized:
         return {}
-    connection = _connect()
-    try:
-        results = {}
-        for start in range(0, len(normalized), 500):
-            batch = normalized[start : start + 500]
-            placeholders = ",".join("?" for _ in batch)
+    keys = [f"fundamentals:{symbol}" for symbol in normalized]
+    if turso_is_configured():
+        cached = {
+            f"fundamentals:{record['symbol']}": {"payload": record}
+            for record in read_fundamental_records()
+            if record["symbol"] in normalized
+        }
+    else:
+        cached = {
+            key: {"payload": record}
+            for key in keys
+            if (record := _read_record(key)) is not None
+        }
+    results = {
+        symbol: cached[f"fundamentals:{symbol}"]["payload"]["data"]
+        for symbol in normalized
+        if f"fundamentals:{symbol}" in cached
+        and cached[f"fundamentals:{symbol}"]["payload"].get("status") == "COMPLETED"
+        and isinstance(cached[f"fundamentals:{symbol}"]["payload"].get("data"), dict)
+    }
+    missing = [symbol for symbol in normalized if symbol not in results]
+    if missing and LEGACY_STAGE0_DB_PATH.is_file():
+        connection = sqlite3.connect(
+            f"file:{LEGACY_STAGE0_DB_PATH.as_posix()}?mode=ro",
+            uri=True,
+        )
+        try:
+            placeholders = ",".join("?" for _ in missing)
             rows = connection.execute(
-                f"""
-                SELECT symbol, data_json FROM fundamentals_queue
-                WHERE status = 'COMPLETED' AND data_json IS NOT NULL
-                  AND symbol IN ({placeholders})
-                """,
-                batch,
+                "SELECT symbol, data_json FROM fundamentals_queue "
+                f"WHERE status = 'COMPLETED' AND data_json IS NOT NULL "
+                f"AND symbol IN ({placeholders})",
+                missing,
             ).fetchall()
-            results.update(
-                {
-                    str(row["symbol"]): json.loads(row["data_json"])
-                    for row in rows
-                    if row["data_json"]
-                }
+        except sqlite3.Error:
+            logger.exception(
+                "Could not read legacy local fundamentals cache at %s.",
+                LEGACY_STAGE0_DB_PATH,
             )
-        return results
-    finally:
-        connection.close()
+        else:
+            for symbol, data_json in rows:
+                try:
+                    data = json.loads(data_json)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    logger.warning(
+                        "Ignoring invalid legacy fundamentals payload for %s.",
+                        symbol,
+                    )
+                    continue
+                if isinstance(data, dict):
+                    results[str(symbol)] = data
+        finally:
+            connection.close()
+    return results
 
 
 def get_fundamentals_status(symbol: str) -> str:
-    connection = _connect()
-    try:
-        row = connection.execute(
-            "SELECT status FROM fundamentals_queue WHERE symbol = ?",
-            (symbol.strip().upper(),),
-        ).fetchone()
-        return str(row["status"]) if row else "PENDING"
-    finally:
-        connection.close()
+    record = _read_record(f"fundamentals:{symbol.strip().upper()}")
+    return str(record.get("status")) if record else "PENDING"
 
 
 def universe_frame(universe: list[dict[str, Any]] | None = None) -> pd.DataFrame:
@@ -842,13 +917,8 @@ def universe_frame(universe: list[dict[str, Any]] | None = None) -> pd.DataFrame
 
 
 def fundamentals_queue_counts() -> dict[str, int]:
-    connection = _connect()
-    try:
-        return {
-            str(row["status"]): int(row["count"])
-            for row in connection.execute(
-                "SELECT status, COUNT(*) AS count FROM fundamentals_queue GROUP BY status"
-            )
-        }
-    finally:
-        connection.close()
+    counts: dict[str, int] = {}
+    for entry in _read_records("fundamentals:"):
+        status = str(entry["payload"].get("status") or "PENDING")
+        counts[status] = counts.get(status, 0) + 1
+    return counts

@@ -38,11 +38,13 @@ from ui.helpers import (
     same_tab_link_html,
 )
 from brokers.factory import (
+    BrokerAPIError,
     BrokerFactory,
     DhanAdapter,
     UpstoxAdapter,
     ZerodhaAdapter,
 )
+from upstox_client.rest import ApiException
 
 
 _database_settings_patcher = None
@@ -1659,6 +1661,40 @@ render_user_settings("ai-session-only-user")
             segment="SEC",
             _request_timeout=timeout,
         )
+
+    def test_upstox_cash_423_retries_then_reports_locked_message(self):
+        adapter = UpstoxAdapter(api_key="app-key", api_secret="app-secret")
+        sdk = MagicMock()
+        sdk.get_user_fund_margin.side_effect = [
+            ApiException(status=423, reason="Locked"),
+            MagicMock(data=MagicMock(
+                equity=MagicMock(available_margin=12500),
+            )),
+        ]
+        with (
+            patch.object(adapter, "_api_client", return_value=object()),
+            patch("brokers.factory.UserApi", return_value=sdk),
+            patch("brokers.factory.time.sleep") as sleep,
+        ):
+            self.assertEqual(adapter.fetch_balance("access-token"), 12500.0)
+        sleep.assert_called_once_with(1)
+        self.assertEqual(sdk.get_user_fund_margin.call_count, 2)
+
+        permanent_sdk = MagicMock()
+        permanent_sdk.get_user_fund_margin.side_effect = ApiException(
+            status=423,
+            reason="Locked",
+        )
+        with (
+            patch.object(adapter, "_api_client", return_value=object()),
+            patch("brokers.factory.UserApi", return_value=permanent_sdk),
+            patch("brokers.factory.time.sleep"),
+            self.assertRaisesRegex(
+                BrokerAPIError,
+                "temporarily locked.*HTTP 423",
+            ),
+        ):
+            adapter.fetch_balance("access-token")
 
     def test_whatsapp_alert_uses_session_supplied_credentials(self):
         response = MagicMock()

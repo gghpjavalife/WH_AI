@@ -377,6 +377,8 @@ def _context_display(section: str, name: str, value: Any) -> str:
             return f"{value * 100:g}%"
         if (section, name) in _PERCENT_POINTS:
             return f"{value:g}%"
+        if section == "fundamentals" and name == "debt_to_equity":
+            return f"{value:.2f}x"
         if section == "technicals" and isinstance(value, float):
             return str(round(value, 2)) if abs(value) >= 1 or value == 0 else f"{value:.4g}"
     return str(value)
@@ -622,8 +624,15 @@ def append_context_to_row(item: dict[str, Any], config: dict[str, Any], result: 
             if section == "fundamentals" and name in _FUNDAMENTAL_ROWS:
                 legacy_key = next((k for k, label_ in fundamental_rows
                                    if label_ == _FUNDAMENTAL_ROWS[name]), None)
+            monetary_fundamentals = {
+                "market_cap", "float_market_cap", "free_cash_flow",
+                "total_revenue", "operating_cashflow", "investing_cashflow",
+                "financing_cashflow", "total_debt", "ebitda",
+                "gross_profit", "net_income", "total_assets",
+                "total_liabilities", "current_assets", "current_liabilities",
+            }
             if (inr_context and section == "fundamentals"
-                    and name in {"market_cap", "float_market_cap"} and _available(value)):
+                    and name in monetary_fundamentals and _available(value)):
                 display_key = legacy_key if legacy_key in item["ind"] else key
                 item.setdefault("panelCurrencies", {})[display_key] = "INR"
             description = _context_info(section, name)

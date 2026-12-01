@@ -8,6 +8,7 @@ from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
 import sqlite3
@@ -20,7 +21,14 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from core.config import settings
-from services.stage0_bootstrap import STAGE0_DB_PATH
+from services.cloud import turso_is_configured
+from services.stage_cache import (
+    acquire_pipeline_lease,
+    read_stage_cache,
+    release_pipeline_lease,
+    write_stage_cache,
+)
+from services.stage0_bootstrap import LEGACY_STAGE0_DB_PATH, STAGE0_DB_PATH
 from curl_cffi.requests.exceptions import RequestException as YahooRequestError
 from yahooquery import Ticker
 
@@ -37,10 +45,15 @@ UPSTOX_MAX_RETRIES = 2
 UPSTOX_MAX_AUTOMATIC_RETRY_WAIT_SECONDS = 10.0
 LEASE_SECONDS = 180
 LEASE_WAIT_SECONDS = 60
+_memory_enrichment: dict[str, dict[str, Any]] = {}
+_memory_enrichment_lock = threading.RLock()
+_lease_locks: dict[str, threading.Lock] = {}
+_lease_locks_lock = threading.Lock()
 IST = ZoneInfo("Asia/Kolkata")
 _UPSTOX_REQUEST_INTERVAL_SECONDS = 0.5
 _UPSTOX_PACING_LOCK = threading.Lock()
 _UPSTOX_LAST_REQUEST_STARTED = 0.0
+logger = logging.getLogger(__name__)
 
 
 def _pace_upstox_request() -> None:
@@ -525,34 +538,8 @@ async def fetch_single_stock_enrichment(
     }
 
 
-def _database(db_path: str | Path) -> sqlite3.Connection:
-    path = Path(db_path).expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path, timeout=30)
-    connection.execute("PRAGMA busy_timeout=30000")
-    connection.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS stage3_stock_cache (
-            cache_key TEXT PRIMARY KEY,
-            instrument_key TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            fetched_at REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS stage3_stock_leases (
-            cache_key TEXT PRIMARY KEY,
-            owner TEXT NOT NULL,
-            expires_at REAL NOT NULL
-        );
-        """
-    )
-    return connection
-
-
 def init_stage3_cache(db_path: str | Path = STAGE0_DB_PATH) -> None:
-    """Create the Stage 3 cache and lease tables."""
-    connection = _database(db_path)
-    connection.close()
+    """Initialize the Turso cache lazily without fetching stock data."""
 
 
 def _cache_key(
@@ -575,25 +562,52 @@ def _cache_key(
 
 
 def _read_cache(db_path: str | Path, cache_key: str) -> dict[str, Any] | None:
-    connection = _database(db_path)
+    cached = read_stage_cache("stock_enrichment", cache_key)
+    if cached is not None:
+        payload = cached["payload"]
+        fetched_at = float(cached["fetched_at"])
+        if time.time() - fetched_at >= 0:
+            return {**payload, "fetched_at": fetched_at}
+    with _memory_enrichment_lock:
+        cached = _memory_enrichment.get(cache_key)
+    if cached is not None:
+        return cached if time.time() - float(cached.get("fetched_at", 0)) >= 0 else None
+    if not LEGACY_STAGE0_DB_PATH.is_file():
+        return None
+    connection = sqlite3.connect(
+        f"file:{LEGACY_STAGE0_DB_PATH.as_posix()}?mode=ro",
+        uri=True,
+    )
     try:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'stage3_stock_cache'"
+        ).fetchone()
+        if exists is None:
+            return None
         row = connection.execute(
-            "SELECT payload_json, fetched_at FROM stage3_stock_cache WHERE cache_key = ?",
+            "SELECT payload_json, fetched_at FROM stage3_stock_cache "
+            "WHERE cache_key = ?",
             (cache_key,),
         ).fetchone()
-        if row is None:
-            return None
-        fetched_at = float(row[1])
-        age = time.time() - fetched_at
-        if age < 0:
-            return None
-        try:
-            payload = json.loads(row[0])
-        except (TypeError, json.JSONDecodeError):
-            return None
-        return payload if isinstance(payload, dict) else None
+    except sqlite3.Error:
+        logger.exception(
+            "Could not read legacy local Stage 3 enrichment cache at %s.",
+            LEGACY_STAGE0_DB_PATH,
+        )
+        return None
     finally:
         connection.close()
+    if row is None:
+        return None
+    fetched_at = float(row[1])
+    if time.time() - fetched_at < 0:
+        return None
+    try:
+        payload = json.loads(row[0])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return {**payload, "fetched_at": fetched_at} if isinstance(payload, dict) else None
 
 
 def _write_cache(
@@ -604,25 +618,12 @@ def _write_cache(
     payload: Mapping[str, Any],
     fetched_at: float,
 ) -> None:
-    connection = _database(db_path)
-    try:
-        connection.execute(
-            "INSERT OR REPLACE INTO stage3_stock_cache"
-            "(cache_key, instrument_key, symbol, payload_json, fetched_at) "
-            "VALUES(?, ?, ?, ?, ?)",
-            (
-                cache_key,
-                instrument_key,
-                symbol,
-                json.dumps(
-                    _json_safe(payload), separators=(",", ":"), allow_nan=False
-                ),
-                fetched_at,
-            ),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    safe_payload = _json_safe(payload)
+    snapshot = {**safe_payload, "instrument_key": instrument_key, "symbol": symbol,
+                "fetched_at": fetched_at}
+    with _memory_enrichment_lock:
+        _memory_enrichment[cache_key] = snapshot
+    write_stage_cache("stock_enrichment", cache_key, safe_payload, fetched_at)
 
 
 def _cache_ttl_for_payload(payload: Mapping[str, Any], ttl_seconds: int) -> int:
@@ -638,40 +639,29 @@ def _cache_ttl_for_payload(payload: Mapping[str, Any], ttl_seconds: int) -> int:
 
 
 def _acquire_lease(db_path: str | Path, cache_key: str) -> str | None:
-    now = time.time()
     owner = uuid4().hex
-    connection = _database(db_path)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute(
-            "DELETE FROM stage3_stock_leases WHERE cache_key = ? AND expires_at <= ?",
-            (cache_key, now),
+    with _lease_locks_lock:
+        lock = _lease_locks.setdefault(cache_key, threading.Lock())
+    if not lock.acquire(blocking=False):
+        return None
+    if turso_is_configured():
+        now = time.time()
+        acquired = acquire_pipeline_lease(
+            f"stock_enrichment:{cache_key}", owner, now, now + LEASE_SECONDS
         )
-        try:
-            connection.execute(
-                "INSERT INTO stage3_stock_leases(cache_key, owner, expires_at) "
-                "VALUES(?, ?, ?)",
-                (cache_key, owner, now + LEASE_SECONDS),
-            )
-        except sqlite3.IntegrityError:
-            connection.rollback()
+        if acquired is False:
+            lock.release()
             return None
-        connection.commit()
-        return owner
-    finally:
-        connection.close()
+    return owner
 
 
 def _release_lease(db_path: str | Path, cache_key: str, owner: str) -> None:
-    connection = _database(db_path)
-    try:
-        connection.execute(
-            "DELETE FROM stage3_stock_leases WHERE cache_key = ? AND owner = ?",
-            (cache_key, owner),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    if turso_is_configured():
+        release_pipeline_lease(f"stock_enrichment:{cache_key}", owner)
+    with _lease_locks_lock:
+        lock = _lease_locks.get(cache_key)
+    if lock is not None and lock.locked():
+        lock.release()
 
 
 def get_stage3_enrichment_cached(
@@ -683,7 +673,7 @@ def get_stage3_enrichment_cached(
     spot_price: float | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
 ) -> dict[str, Any]:
-    """Return one 15-minute SQLite-cached stock enrichment or fetch it lazily."""
+    """Return cached stock enrichment or fetch it lazily."""
     if ttl_seconds < 0:
         raise ValueError("Cache TTL must be nonnegative.")
     if not isinstance(instrument_key, str):
@@ -694,6 +684,16 @@ def get_stage3_enrichment_cached(
         raise ValueError("A stock symbol is required.")
     token = access_token.strip() if isinstance(access_token, str) else ""
     cache_key = _cache_key(instrument_key, symbol, exchange, token)
+    turso_cached = read_stage_cache("stock_enrichment", cache_key)
+    if turso_cached is not None:
+        payload = turso_cached["payload"]
+        fetched_at = float(turso_cached["fetched_at"])
+        if (
+            0 <= time.time() - fetched_at
+            < _cache_ttl_for_payload(payload, ttl_seconds)
+        ):
+            return {**payload, "cache_source": "TURSO_CACHE"}
+
     cached = _read_cache(db_path, cache_key)
     if (
         cached is not None

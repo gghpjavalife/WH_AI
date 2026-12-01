@@ -46,7 +46,7 @@ th{background:var(--bg);padding:.55rem .8rem;text-align:left;
 th[data-k="investment_tag"],td.investment-horizon{min-width:9.25rem;}
 .filt td{padding:.4rem .8rem;background:rgba(201,162,39,.08);border-bottom:2px solid var(--gold);}
 .filt input,.filt select{width:100%;min-width:0;padding:.25rem .4rem;border-radius:6px;border:1px solid var(--line);background:var(--soft);color:var(--fg);font:inherit;font-size:.82rem;}
-.filt select option{color:#111;}
+.filt select option,.extra-filters select option{background:#fff;color:#111;}
 .filt .rng{display:flex;gap:.25rem;}
 .filt .rng input{width:50%;}
 .filt details{min-width:5rem;}
@@ -84,7 +84,6 @@ th.select-column,td.select-column{text-align:center;padding-left:.5rem;padding-r
 .field-list label.selected{background:rgba(201,162,39,.10);}
 .extra-filter{margin-top:.4rem;}
 .extra-filters select,.extra-filters input{padding:.25rem .4rem;border-radius:6px;border:1px solid var(--line);background:var(--soft);color:var(--fg);font:inherit;}
-.extra-filters select option{color:#111;}
 .extra-filter input{width:7rem;}
 th.nosort{cursor:default;}
 th .arrow{display:inline-block;width:1em;}
@@ -105,7 +104,7 @@ tr.row.open td{background:rgba(201,162,39,.18);}
 tr.open .caret{transform:rotate(90deg);}
 .signal-value{font-weight:600;}
 .signal-value.SB,.signal-value.B{color:var(--pos);}
-.signal-value.S,.signal-value.SS{color:var(--neg);}
+.signal-value.S,.signal-value.SS,.signal-value.RJ{color:var(--neg);}
 .signal-value.H{color:var(--fg);}
 .signal-value.NR{color:var(--muted);}
 .pos{color:var(--pos);font-weight:600;}.neg{color:var(--neg);font-weight:600;}
@@ -210,8 +209,8 @@ tr.detail td{padding:0;background:var(--soft);}
 let DATA=inputData.payload, CFG=inputData.config;
 const $=id=>parentElement.querySelector('#'+id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const RANK={'STRONG BUY':4,'BUY':3,'HOLD':2,'SELL':1,'STRONG SELL':0,'NOT RATED':-1};
-const PILL={'STRONG BUY':'SB','BUY':'B','HOLD':'H','SELL':'S','STRONG SELL':'SS','NOT RATED':'NR'};
+const RANK={'STRONG BUY':4,'BUY':3,'HOLD':2,'SELL':1,'STRONG SELL':0,'NOT RATED':-1,'REJECTED':-2};
+const PILL={'STRONG BUY':'SB','BUY':'B','HOLD':'H','SELL':'S','STRONG SELL':'SS','NOT RATED':'NR','REJECTED':'RJ'};
 const st={f:{q:'',pmin:'',pmax:'',chg:'',rmin:'',rmax:'',sig:'',investment:'',m1:'',vol:'',str:'',pass:''},ranges:Object.create(null),extra:Object.create(null),key:CFG.defaultSort?.key||'signal',dir:CFG.defaultSort?.dir??-1,page:1,size:10,open:new Set(),panelOpen:new Set(),selected:new Set()};
 const sortVal={
  stock:r=>r.label.toLowerCase(),investment_tag:r=>r.investment_tag,ai_confidence:r=>r.ai_confidence,price:r=>r.price,chg:r=>r.chg,m1:r=>r.m1,vol:r=>r.vol,rsi:r=>r.rsi,
@@ -239,6 +238,41 @@ const text=v=>{
  if(typeof v==='boolean')return String(v);
  return typeof v==='string'&&v.trim()?v:null;
 };
+const tableDateFormat=new Intl.DateTimeFormat('en-IN',{
+ day:'2-digit',month:'short',year:'numeric',timeZone:'UTC'
+});
+const tableDateTimeFormat=new Intl.DateTimeFormat('en-IN',{
+ day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',
+ hour12:true,timeZone:'Asia/Kolkata'
+});
+const formatDateTime=(value,field='')=>{
+ const isTimestampField=/(timestamp|fetched.?at|updated.?at|created.?at|last.?updated|as.?of|date|time)/i.test(field);
+ if(isTimestampField&&(typeof value==='number'||typeof value==='string')){
+  const numeric=typeof value==='number'?value:
+   (/^\d{10}(?:\.\d+)?$|^\d{13}$/.test(value.trim())?Number(value):NaN);
+  if(Number.isFinite(numeric)){
+   const milliseconds=Math.abs(numeric)>=1e12?numeric:numeric*1000;
+   const timestamp=new Date(milliseconds);
+   if(Number.isFinite(timestamp.getTime()))
+    return `${tableDateTimeFormat.format(timestamp).replace(/\b(am|pm)\b/i,part=>part.toUpperCase())} IST`;
+  }
+ }
+ if(typeof value!=='string')return value;
+ const match=value.trim().match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](.+))?$/);
+ if(!match)return value;
+ const [,year,month,day,time]=match;
+ const dateOnly=new Date(Date.UTC(Number(year),Number(month)-1,Number(day),12));
+ if(dateOnly.getUTCFullYear()!==Number(year)||
+    dateOnly.getUTCMonth()!==Number(month)-1||
+    dateOnly.getUTCDate()!==Number(day))return value;
+ if(!time)return tableDateFormat.format(dateOnly);
+ let timestampText=time.trim();
+ if(!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestampText))
+  timestampText+='+05:30';
+ const timestamp=new Date(`${year}-${month}-${day}T${timestampText}`);
+ return Number.isNaN(timestamp.getTime())?value:
+  `${tableDateTimeFormat.format(timestamp).replace(/\b(am|pm)\b/i,part=>part.toUpperCase())} IST`;
+};
 const friendlyLabel=label=>String(label).replace(/([a-z0-9])([A-Z])/g,'$1 $2')
  .replace(/[_-]+/g,' ').replace(/\s+/g,' ').trim()
  .replace(/(^|[·]\s*)([a-z])/g,(_,prefix,letter)=>prefix+letter.toUpperCase());
@@ -261,7 +295,7 @@ function buildFields(){
  const unit=(CFG.rawUnits||{})[label];
  const suffix=unit==='fraction'?' (fraction: 0.1 = 10%)':unit==='percentage points'?' (%)':'';
  const full=friendlyLabel(label),parts=full.split(/\s*·\s*/),metric=parts.pop();
- return {label:full+suffix,rawLabel:label,metric,category:parts.join(' · '),suffix,index,type,values};
+ return {label:full+suffix,rawLabel:label,metric,category:parts.join(' · '),suffix,unit,index,type,values};
 }).filter(f=>(f.type==='number'||f.type==='text')&&!(CFG.hiddenRawCols||[]).includes(f.rawLabel));
  const counts=new Map();
  for(const field of rawFields){const key=field.metric.toLowerCase();counts.set(key,(counts.get(key)||0)+1);}
@@ -287,6 +321,24 @@ const extraMatch=(index,filter,r)=>{
  return (filter.choice===''||v===field.values[Number(filter.choice)])&&
   (!search||v.toLowerCase().includes(search));
 };
+function formatRawValue(r,f,v){
+ let rendered=v==null||v===''?'—':formatDateTime(v,f.rawLabel);
+ if(v!==null&&v!==''&&f.type==='number'){
+  const n=Number(v);
+  if(Number.isFinite(n)){
+   if(/debt\s*\/?\s*equity|debt.?to.?equity/i.test(f.label)){
+    const ratio=n>20?n/100:n;
+    rendered=`${ratio.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}x`;
+   }else if(r.currency&&monetaryLabel(f.rawLabel,f.label)){
+    rendered=compactCurrencyValue(n,r.currency)||clearNumber(n,2);
+   }else if(!/(?:timestamp|fetched.?at|updated.?at|created.?at|last.?updated|as.?of|date|time)/i.test(f.rawLabel)&&
+            (!/^(?:\d+(?:\.\d+)?)$/.test(String(v).trim())||Math.abs(n)>=100000)){
+    rendered=clearNumber(n,2);
+   }
+  }
+ }
+ return rendered;
+}
 
 function filtered(){
  const f=st.f,q=f.q.trim().toLowerCase();
@@ -372,11 +424,59 @@ function compactIndianValue(value,prefix){
   unitInteger.slice(0,-3).replace(/\B(?=(\d{2})+(?!\d))/g,',')+','+unitInteger.slice(-3):unitInteger;
  return `${sign==='-'&&rounded!==0n?'-':''}${prefix}${grouped}.${digits.slice(-2)}${unit.label}`;
 }
-function compactPanelValue(key,value,currency){
- const amount=String(value).trim().match(/^(₹\s*|INR\s+)(.+)$/i);
- if(amount)return compactIndianValue(amount[2],'₹');
- if(currency==='INR'&&/^[-+]?\d+(?:\.\d+)?$/.test(String(value).trim()))
-  return compactIndianValue(value,'₹')??`₹${value}`;
+const currencySymbol=currency=>{
+ if(currency==='INR')return '₹';
+ if(currency==='USD')return '$';
+ if(currency==='EUR')return '€';
+ if(currency==='GBP')return '£';
+ if(currency==='JPY')return '¥';
+ return currency?`${currency} `:'';
+};
+function clearNumber(value,maximumFractionDigits=2,minimumFractionDigits=2){
+ const n=Number(value);
+ if(!Number.isFinite(n))return String(value);
+ return n.toLocaleString('en-IN',{minimumFractionDigits:n===0?0:minimumFractionDigits,maximumFractionDigits});
+}
+function compactCurrencyValue(value,currency){
+ const n=Number(value);
+ if(!Number.isFinite(n)||n===0)return null;
+ if(currency==='INR'){
+  if(Math.abs(n)>=10000000)return `₹${clearNumber(n/10000000,2)}Cr`;
+  if(Math.abs(n)>=100000)return `₹${clearNumber(n/100000,2)}L`;
+ }
+ if(['USD','EUR','GBP'].includes(currency)){
+  const prefix=currencySymbol(currency);
+  if(Math.abs(n)>=1000000000)return `${prefix}${clearNumber(n/1000000000,2)}B`;
+  if(Math.abs(n)>=1000000)return `${prefix}${clearNumber(n/1000000,2)}M`;
+  if(Math.abs(n)>=1000)return `${prefix}${clearNumber(n/1000,2)}K`;
+ }
+ return `${currencySymbol(currency)}${clearNumber(n,2)}`;
+}
+ const monetaryLabel=(key,label='')=>{
+  const text=`${key} ${label}`;
+  return /(?:market.?cap|market capitalization|enterprise.?value|total.?revenue|revenue|sales|turnover|total.?debt|debt|ebitda|cash|cash.?flow|operating.?cash|investing.?cash|financing.?cash|free.?cash|balance|balances|total.?assets|current.?assets|total.?liabilities|current.?liabilities|net.?income|profit|income|cost|expense|capital|valuation|price.?target|current.?price|shares outstanding|book.?value)/i.test(text);
+ };
+ function compactPanelValue(key,value,currency,label){
+  const amount=String(value).trim().match(/^(₹\s*|INR\s+)(.+)$/i);
+  if(amount)return compactIndianValue(amount[2],'₹');
+  if(/debt\s*\/?\s*equity|debt.?to.?equity/i.test(`${key} ${label||''}`)){
+   const n=Number(value);
+   if(Number.isFinite(n)){
+    const ratio=n>20?n/100:n;
+    return `${ratio.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}x`;
+   }
+ }
+  const numeric=String(value).trim();
+  if(currency==='INR'&&/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(numeric)&&monetaryLabel(key,label)){
+   const n=Number(value);
+   if(Number.isFinite(n))return compactCurrencyValue(n,'INR')||`₹${clearNumber(n,2)}`;
+  }
+ if(['USD','EUR','GBP','JPY'].includes(currency)&&/^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(String(value).trim())){
+  const n=Number(value);
+  if(Number.isFinite(n)&&monetaryLabel(key,label)){
+   return compactCurrencyValue(n,currency);
+  }
+ }
  return panelCountFields.has(key)?compactIndianValue(value,''):null;
 }
 function detail(r){
@@ -403,11 +503,13 @@ function detail(r){
   const green=Number(score.positive)||0, rated=Number(score.rated)||0;
   const kv=present.map(([k,l])=>{
    const value=String(r.ind[k][0]);
-   const compact=compactPanelValue(k,value,(r.panelCurrencies||{})[k]),abbreviated=compact!==null&&compact!==value;
+   const panelCurrency=(r.panelCurrencies||{})[k]||r.currency;
+   const compact=compactPanelValue(k,value,panelCurrency,l),abbreviated=compact!==null&&compact!==value;
    const rendered=abbreviated?compact:value;
    const tooltip=abbreviated?` title="${esc(value)}"`:'';
-   const displayed=rendered.length>160?`<details class="${tone(k)}"${tooltip}><summary>View full details</summary>${esc(rendered)}</details>`:
-    `<span class="${tone(k)}"${tooltip}>${esc(rendered)}</span>`;
+   const displayValue=formatDateTime(rendered,k);
+   const displayed=displayValue.length>160?`<details class="${tone(k)}"${tooltip}><summary>View full details</summary>${esc(displayValue)}</details>`:
+    `<span class="${tone(k)}"${tooltip}>${esc(displayValue)}</span>`;
    return `<div class="kv${value.length>160?' full-width':''}"><span>${esc(l)}${info(k,r,l)}</span>${displayed}</div>`;
   }).join('');
   if(kv)add(title,`<div class="metrics-grid">${kv}</div>`,green,rated);
@@ -437,7 +539,7 @@ function detail(r){
  if(r.checks.length&&!r.replaceGroups){
   const unavailable=r.checks.filter(check=>check[2]==='u').length;
   const unavailableText=unavailable?`, ${unavailable} unavailable`:'';
-  add('Research signal checks',`<details class="check-details"><summary>Technical indicators: ${Number(r.pos)||0} positive of ${Number(r.total)||0}${unavailableText}</summary><p>Values and interpretations for each calculated indicator. Unavailable values are not treated as zero.</p>${checks}</details>`);
+  add('Research signal checks',`<details class="check-details"><summary>How the research signal was scored (${Number(r.pos)||0} positive of ${Number(r.total)||0} assessed${unavailableText})</summary><p>Values and interpretations for each original research checks and inputs. Unavailable values are not treated as zero.</p>${checks}</details>`);
  }
  const groups=[...categories.entries()].sort(([a],[b])=>{
   const ai=panelOrder.indexOf(a),bi=panelOrder.indexOf(b);
@@ -469,18 +571,19 @@ function render(){
   if(key==='pass')return `<td class="${r.pass?'pos':'neg'}">${r.pass?'&#10003;':'&#10007;'}</td>`;
   const value=r[key], format=type||({price:'currency',chg:'percent',m1:'percent',rsi:'number',vol:'multiplier'}[key]||'text');
   if(value==null||value===''||(typeof value==='number'&&!Number.isFinite(value)))return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">—</td>`;
-  if(format==='currency'||format==='currency-change')return `<td class="num ${format==='currency-change'?(Number(value)>0?'pos':Number(value)<0?'neg':'neu'):''}">&#8377;${Number(value).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}</td>`;
+  if(format==='currency'||format==='currency-change')return `<td class="num ${format==='currency-change'?(Number(value)>0?'pos':Number(value)<0?'neg':'neu'):''}">${esc(compactCurrencyValue(value,r.currency)||'—')}</td>`;
   if(format==='percent')return `<td class="num ${key==='allocationPct'?'neu':Number(value)>0?'pos':Number(value)<0?'neg':'neu'}">${key!=='allocationPct'&&Number(value)>0?'+':''}${Number(value).toFixed(2)}%</td>`;
   if(format==='multiplier')return `<td class="num neu">${Number(value).toFixed(2)}x</td>`;
   if(format==='number')return `<td class="num ${key==='rsi'&&['pos','neg'].includes((r.ind||{}).RSI_14?.[1])?r.ind.RSI_14[1]:'neu'}">${Number(value).toLocaleString('en-IN',{maximumFractionDigits:2})}</td>`;
-  return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">${esc(value)}</td>`;
+  return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">${esc(formatDateTime(value,key))}</td>`;
  };
  $('body').innerHTML=slice.length?slice.map(r=>{
   const open=st.open.has(r.ticker);
   const main=`<tr class="row ${open?'open':''}" data-t="${esc(r.ticker)}">
    <td><span class="caret">&#9656;</span></td><td class="select-column"><input class="row-select" type="checkbox" data-row-select="${rowIndexes.get(r)}" aria-label="Select ${esc(r.label)}"${st.selected.has(rowIndexes.get(r))?' checked':''}></td>${COLS.map(([key,, ,type])=>cell(key,type,r)).join('')}${fields.map(f=>{
     const v=(r.raw||[])[f.index],key=(CFG.rawIndicatorKeys||{})[f.rawLabel],t=(r.ind||{})[key]?.[1];
-    return `<td class="raw-value ${f.type==='number'?'num':''} ${v==null||v===''?'missing':t==='pos'||t==='neg'?t:'neu'}">${v==null||v===''?'—':esc(v)}</td>`;
+    const rendered=formatRawValue(r,f,v);
+    return `<td class="raw-value ${f.type==='number'?'num':''} ${v==null||v===''?'missing':t==='pos'||t==='neg'?t:'neu'}">${esc(rendered)}</td>`;
    }).join('')}</tr>`;
   return main+(open?`<tr class="detail"><td colspan="${COLS.length+fields.length+2}">${detail(r)}</td></tr>`:'');
  }).join(''):`<tr><td colspan="${COLS.length+fields.length+2}" class="empty">No stocks match these filters.</td></tr>`;
@@ -502,7 +605,17 @@ function tableText(rows,sep){
   ['Stock','Ticker','Signal','Signal score','Positive checks','Total checks',...CFG.rawCols,'Reason','Passes filters'];
  const lines=[head.map(cell).join(sep)];
  rows.forEach(r=>lines.push((CFG.exportColumns?
-  [...CFG.exportColumns.map(([key])=>r[key]??''),...r.raw]:
+  [...CFG.exportColumns.map(([key,type])=>{
+    const v=r[key];
+    if(v==null||v==='')return '';
+    if(type==='currency'||type==='currency-change')return compactCurrencyValue(v,r.currency)||'';
+    if(type==='percent')return `${Number(v)>0&&key!=='allocationPct'?'+':''}${Number(v).toFixed(2)}%`;
+    if(type==='number')return clearNumber(v,2);
+    return v;
+   }),...(r.raw||[]).map((v,index)=>{
+    const f=rawFields.find(field=>field.index===index);
+    return f?formatRawValue(r,f,v):v;
+   })]:
   [r.label,r.ticker,r.signal,r.score,r.pos,r.total,...r.raw,r.reason,r.pass?'Yes':'No']).map(cell).join(sep)));
  return lines.join('\n');
 }

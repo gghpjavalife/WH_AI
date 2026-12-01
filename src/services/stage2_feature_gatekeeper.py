@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+STAGE2_PROGRESS_INTERVAL = 250
 
 
 @dataclass(frozen=True)
@@ -563,11 +565,18 @@ def compute_22_technical_features(
         raise ValueError("Minimum history bars must be positive.")
     if history_df is None or not isinstance(history_df, pd.DataFrame) or history_df.empty:
         return None
-    frame = _history_frame(history_df)
+    if (
+        history_df.attrs.get("_normalized_ohlcv") is True
+        and tuple(history_df.columns)
+        == ("open", "high", "low", "close", "volume")
+    ):
+        frame = history_df
+    else:
+        frame = _history_frame(history_df)
     if frame.empty:
         return None
     if live_quote is not None:
-        frame = _append_or_update_live_candle(frame, live_quote)
+        frame = _append_or_update_live_candle(frame.copy(), live_quote)
     if len(frame) < min_history_bars:
         return None
 
@@ -875,6 +884,7 @@ def run_stage2_batch(
     config: GatekeeperConfig = GatekeeperConfig(),
     session_state: MutableMapping[str, Any] | None = None,
     market_regime: Mapping[str, Any] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Stage2BatchResult:
     """Run Stage 2 using caller-supplied local snapshots only.
 
@@ -941,6 +951,11 @@ def run_stage2_batch(
             market_regime,
         )
         decisions.append(decision)
+        if on_progress is not None and (
+            len(decisions) % STAGE2_PROGRESS_INTERVAL == 0
+            or len(decisions) == len(keys)
+        ):
+            on_progress(len(decisions), len(keys))
     decisions.sort(key=lambda decision: (-decision.score, decision.instrument_key))
     result = Stage2BatchResult(keys, decisions)
     if session_state is not None:

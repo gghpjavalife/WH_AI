@@ -51,9 +51,9 @@ def _hrana_value(value: Any) -> dict[str, Any]:
     if value is None:
         return {"type": "null"}
     if isinstance(value, bool):
-        return {"type": "integer", "value": int(value)}
+        return {"type": "integer", "value": str(int(value))}
     if isinstance(value, int):
-        return {"type": "integer", "value": value}
+        return {"type": "integer", "value": str(value)}
     if isinstance(value, float):
         return {"type": "float", "value": value}
     if isinstance(value, bytes):

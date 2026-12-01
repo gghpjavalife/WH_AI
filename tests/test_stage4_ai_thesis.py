@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from google.genai import types as gemini_types
 
+from services import stage4_ai_thesis as stage4
 from services.stage4_ai_thesis import (
     DEFAULT_MODEL,
     JevFirewallError,
@@ -17,6 +18,18 @@ from services.stage4_ai_thesis import (
     generate_governed_ai_thesis_cached,
     sanitize_trade_signal,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolate_stage4_cache():
+    stage4._memory_theses.clear()
+    stage4._lease_locks.clear()
+    with (
+        patch.object(stage4, "turso_is_configured", return_value=False),
+        patch.object(stage4, "read_ai_thesis", return_value=None),
+        patch.object(stage4, "upsert_ai_thesis"),
+    ):
+        yield
 
 
 NOW = 1_700_000_000.0
@@ -298,23 +311,25 @@ def test_gemini_response_schema_uses_supported_schema_fields():
 def test_cached_entrypoint_reuses_context_model_and_account_scoped_result(tmp_path):
     context = _context()
     signal = _signal().model_dump()
+    db_path = tmp_path / "thesis.sqlite3"
     with patch(
         "services.stage4_ai_thesis.call_gemini_structured_thesis",
         return_value=TradeSignalResponse(**signal),
     ) as call:
         first = generate_governed_ai_thesis_cached(
-            context, "key-one", db_path=tmp_path / "thesis.sqlite3"
+            context, "key-one", db_path=db_path
         )
         second = generate_governed_ai_thesis_cached(
-            context, "key-one", db_path=tmp_path / "thesis.sqlite3"
+            context, "key-one", db_path=db_path
         )
         other_account = generate_governed_ai_thesis_cached(
-            context, "key-two", db_path=tmp_path / "thesis.sqlite3"
+            context, "key-two", db_path=db_path
         )
     assert first["cache_source"] == "LIVE_LLM"
     assert second["cache_source"] == "CACHE"
     assert other_account["cache_source"] == "LIVE_LLM"
     assert call.call_count == 2
+    assert not db_path.exists()
 
 
 def test_concurrent_cached_requests_share_one_generation(tmp_path):
@@ -342,3 +357,4 @@ def test_concurrent_cached_requests_share_one_generation(tmp_path):
             )
     assert calls == 1
     assert {result["cache_source"] for result in results} == {"LIVE_LLM", "CACHE"}
+    assert not db_path.exists()

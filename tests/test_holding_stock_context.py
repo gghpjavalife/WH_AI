@@ -280,7 +280,7 @@ with patch("features.analysis.holdings.configured_value", return_value="token"),
         self.assertEqual(row["ind"]["RSI_14"][0], "62.0")
         self.assertEqual(row["ind"]["RSI_14"][1], "neu")
         self.assertEqual(row["ind"]["fundamental_0"][0], "13.0")
-        self.assertEqual(row["ind"]["fundamental_1"][0], "1.5")
+        self.assertEqual(row["ind"]["fundamental_1"][0], "1.50x")
         self.assertEqual(row["ind"]["fundamental_2"][0], "110.0")
         self.assertEqual(row["rsi"], 62)
         self.assertEqual(row["raw"][config["rawCols"].index("RSI 14")], 62)

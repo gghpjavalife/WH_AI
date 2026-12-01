@@ -623,6 +623,22 @@ def render_stock_holdings_table(
     broker = str(st.session_state.get("broker_name") or "")
     analytics_available = bool(str(configured_value("UPSTOX_ANALYTICS_TOKEN", "") or "").strip()) if connected else False
     company_names = _listed_company_names(_load_indian_equity_master())
+    missing = {
+        _ticker_value(holding.get("Ticker"))
+        for _, holding in display.iterrows()
+        if _ticker_value(holding.get("Ticker"))
+        and not isinstance(
+            cache.get(
+                f"selected_stock_research_{_ticker_value(holding.get('Ticker'))}"
+            ),
+            dict,
+        )
+    }
+    for ticker in missing:
+        job_key = ("research", ticker)
+        if job_key not in jobs:
+            jobs[job_key] = _HOLDINGS_EXECUTOR.submit(_analyze_selected_stock, ticker)
+
     identities = {
         identity for _, holding in display.iterrows()
         if connected and (identity := holding_identity(holding, layout, broker)) is not None
@@ -641,23 +657,15 @@ def render_stock_holdings_table(
             jobs[job_key] = _HOLDINGS_EXECUTOR.submit(
                 load_holding_context, identity, analytics_available=analytics_available
             )
-    missing = {
-        _ticker_value(holding.get("Ticker"))
-        for _, holding in display.iterrows()
-        if _ticker_value(holding.get("Ticker"))
-        and not isinstance(
-            cache.get(
-                f"selected_stock_research_{_ticker_value(holding.get('Ticker'))}"
-            ),
-            dict,
-        )
-    }
-    for ticker in missing:
-        job_key = ("research", ticker)
-        if job_key not in jobs:
-            jobs[job_key] = _HOLDINGS_EXECUTOR.submit(_analyze_selected_stock, ticker)
     if jobs:
-        st.caption("Stock research is loading in the background; you can switch tabs.")
+        pending_research = sum(1 for kind, _ in jobs if kind == "research")
+        if pending_research:
+            st.caption(
+                f"Stock research is running for {pending_research} holding(s) "
+                "in the background; results appear as they complete."
+            )
+        else:
+            st.caption("Stock context is loading in the background; you can switch tabs.")
         _watch_holding_jobs()
     for _, holding in display.iterrows():
         ticker = _ticker_value(holding.get("Ticker"))

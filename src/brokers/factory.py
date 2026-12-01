@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import io
 import secrets
+import time
 from datetime import datetime, timedelta
 from math import isfinite
 from typing import Any, Literal, overload
@@ -48,6 +49,32 @@ class BrokerAPIError(RuntimeError):
 
 class BrokerCapabilityError(BrokerAPIError):
     """The broker does not expose the requested portfolio capability."""
+
+
+def _upstox_api_status(error: ApiException) -> int | None:
+    status = getattr(error, "status", None)
+    if status is None:
+        status = getattr(error, "status_code", None)
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _upstox_api_error(operation: str, error: ApiException) -> BrokerAPIError:
+    status = _upstox_api_status(error)
+    reason = str(getattr(error, "reason", "") or "").strip()
+    if status == 423:
+        message = f"Upstox temporarily locked the {operation} request (HTTP 423). Wait a moment and refresh again."
+    elif status == 429:
+        message = f"Upstox rate-limited the {operation} request (HTTP 429). Wait a moment and refresh again."
+    elif status is not None:
+        message = f"Unable to retrieve the Upstox {operation} (HTTP {status})."
+        if reason:
+            message += f" {reason}"
+    else:
+        message = f"Unable to retrieve the Upstox {operation}."
+    return BrokerAPIError(message)
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
@@ -232,14 +259,21 @@ class UpstoxAdapter(BrokerInterface):
         )
 
     def fetch_balance(self, token: str) -> float:
-        try:
-            response = UserApi(self._api_client(token)).get_user_fund_margin(
-                api_version="2.0",
-                segment="SEC",
-                _request_timeout=self._request_timeout(),
-            )
-        except ApiException as exc:
-            raise BrokerAPIError("Unable to retrieve the Upstox cash balance.") from exc
+        for attempt in range(3):
+            try:
+                response = UserApi(self._api_client(token)).get_user_fund_margin(
+                    api_version="2.0",
+                    segment="SEC",
+                    _request_timeout=self._request_timeout(),
+                )
+                break
+            except ApiException as exc:
+                status = _upstox_api_status(exc)
+                if status in (423, 429) or (status is not None and 500 <= status <= 599):
+                    if attempt < 2:
+                        time.sleep(1 if status == 423 else 2)
+                        continue
+                raise _upstox_api_error("cash balance", exc) from exc
         data = _field(response, "data")
         equity = _field(data, "equity")
         balance = _field(equity, "available_margin")
