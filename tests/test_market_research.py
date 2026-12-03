@@ -1002,6 +1002,10 @@ class MarketResearchTests(unittest.TestCase):
         self.assertFalse(
             any("Last broker sync:" in item.value for item in app.caption)
         )
+        self.assertIn("workspace_refresh_home", {item.key for item in app.button})
+        self.assertIn(
+            "home_broker_auto_refresh", {item.key for item in app.toggle}
+        )
         self.assertIn("workspace_disconnect_home", {item.key for item in app.button})
         self.assertIn("run_analysis_home", {item.key for item in app.button})
         self.assertIn("run_analysis_all", {item.key for item in app.button})
@@ -1018,42 +1022,29 @@ class MarketResearchTests(unittest.TestCase):
             any("Last broker sync:" in item.value for item in app.caption)
         )
         self.assertIn(
+            "workspace_refresh_equities", {item.key for item in app.button}
+        )
+        self.assertIn(
             "workspace_disconnect_equities", {item.key for item in app.button}
         )
         self.assertNotIn("run_analysis_home", {item.key for item in app.button})
         self.assertNotIn("run_analysis_all", {item.key for item in app.button})
 
-    def test_completed_broker_refresh_does_not_leave_success_banner(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        broker = Mock()
-        broker.fetch_balance.return_value = 100.0
-        broker.fetch_positions.return_value = pd.DataFrame(
-            columns=["Ticker", "Qty", "Avg_Price", "LTP"]
-        )
-        broker.fetch_holdings.return_value = pd.DataFrame(
-            columns=["Ticker", "Qty", "Avg_Price", "LTP"]
-        )
-        broker.fetch_mutual_fund_holdings.return_value = pd.DataFrame(
-            columns=["Fund", "Folio", "ISIN", "Units", "Avg_NAV", "Latest_NAV", "NAV_Date"]
-        )
-        app.session_state["token"] = "test-token"
-        app.session_state["broker_state"] = broker
-        app.session_state["broker_name"] = "Upstox"
-        app.session_state["last_sync_attempt"] = None
-        app.session_state["profile_fetch_attempted"] = True
-        app.run(timeout=20)
+    def test_broker_refresh_requires_manual_request_or_enabled_auto_refresh(self):
+        from application import dashboard
 
-        self.assertFalse(app.exception)
-        self.assertIsNotNone(app.session_state["last_sync"])
-        self.assertFalse(app.status)
-        self.assertTrue(
-            any(
-                item.value == "Upstox portfolio data refreshed."
-                for item in app.get("toast")
-            )
-        )
+        state = {
+            "token": "test-token",
+            "broker_state": Mock(),
+            "home_broker_auto_refresh": False,
+            "home_broker_auto_refresh_due": False,
+            "home_broker_refresh_requested": False,
+            "broker_sync_in_progress": False,
+        }
+        with patch.object(dashboard.st, "session_state", state):
+            self.assertFalse(dashboard._should_sync_broker_data())
+            dashboard._request_broker_refresh()
+            self.assertTrue(dashboard._should_sync_broker_data())
 
     def test_portfolio_analysis_opens_setup_dialog_when_provider_key_is_missing(self):
         app = AppTest.from_file(

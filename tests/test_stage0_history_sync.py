@@ -172,6 +172,48 @@ def test_fresh_checkpoint_skips_network_request(tmp_path):
     assert not db_path.exists()
 
 
+def test_turso_history_sync_reads_checkpoints_in_batches(tmp_path):
+    candles = [
+        {
+            "trade_date": (TARGET - timedelta(days=index)).isoformat(),
+            "open": 100,
+            "high": 102,
+            "low": 99,
+            "close": 101,
+            "volume": 1000,
+        }
+        for index in range(history_sync.MINIMUM_HISTORY_BARS)
+    ]
+    read_batch = {
+        key: {"candles": candles, "last_synced_date": TARGET.isoformat()}
+        for key in (NSE_KEY, BSE_KEY)
+    }
+    _reset_client([])
+    with (
+        patch.object(history_sync, "turso_is_configured", return_value=True),
+        patch.object(history_sync, "read_daily_equity_history_states", return_value=read_batch) as read,
+        patch.object(history_sync, "_acquire_lease", return_value="owner"),
+        patch.object(history_sync, "_release_lease"),
+        patch.object(
+            history_sync,
+            "_read_symbol_state",
+            side_effect=AssertionError("Turso checkpoints must use batch reads."),
+        ),
+    ):
+        result = asyncio.run(
+            history_sync.sync_daily_history(
+                [NSE_KEY, BSE_KEY],
+                "token",
+                tmp_path / "history.sqlite3",
+                now=FIXED_NOW,
+            )
+        )
+
+    assert result["skipped"] == 2
+    read.assert_called_once_with([NSE_KEY, BSE_KEY])
+    assert FakeAsyncClient.requests == []
+
+
 def test_waits_for_existing_daily_history_sync_lease(tmp_path):
     sleeps = []
 

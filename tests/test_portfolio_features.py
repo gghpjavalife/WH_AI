@@ -877,6 +877,33 @@ render_user_settings("registry-test-user")
         self.assertEqual(funds.loc[0, "ISIN"], "")
         self.assertEqual(funds.loc[0, "NAV_Date"], "")
 
+    def test_upstox_mutual_fund_feed_maps_documented_response(self):
+        response = {
+            "data": [
+                {
+                    "fund": "Index fund",
+                    "folio": "folio-123",
+                    "instrument_key": "INF123456789",
+                    "quantity": 2.5,
+                    "average_price": 100.0,
+                    "last_price": 110.0,
+                    "last_price_date": "2026-10-01",
+                }
+            ]
+        }
+        with patch("brokers.factory.MutualFundApi") as mutual_fund_api, patch.object(
+            UpstoxAdapter, "_api_client", return_value=None
+        ):
+            mutual_fund_api.return_value.get_mutual_fund_holdings.return_value = (
+                response
+            )
+            holdings = UpstoxAdapter().fetch_mutual_fund_holdings("session-token")
+
+        self.assertEqual(len(holdings), 1)
+        self.assertEqual(holdings.loc[0, "Fund"], "Index fund")
+        self.assertEqual(holdings.loc[0, "Units"], 2.5)
+        self.assertEqual(holdings.loc[0, "Latest_NAV"], 110.0)
+
     def test_zerodha_fetches_mutual_fund_holdings(self):
         adapter = ZerodhaAdapter(api_key="kite-key", api_secret="kite-secret")
         with patch.object(

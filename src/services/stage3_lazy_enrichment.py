@@ -20,11 +20,13 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from core.config import settings
+from core.config import configured_value, settings
 from services.cloud import turso_is_configured
 from services.stage_cache import (
+    acquire_upstox_options_slot,
     acquire_pipeline_lease,
     read_stage_cache,
+    read_stage_cache_many,
     release_pipeline_lease,
     write_stage_cache,
 )
@@ -38,7 +40,7 @@ UPSTOX_OPTION_CONTRACT_URL = (
 UPSTOX_OPTION_CHAIN_URL = (
     f"{settings.upstox_api_base.rstrip('/')}/v2/option/chain"
 )
-DEFAULT_TTL_SECONDS = 15 * 60
+DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
 RATE_LIMIT_CACHE_MIN_SECONDS = 30
 UPSTOX_RETRY_BASE_SECONDS = 1.0
 UPSTOX_MAX_RETRIES = 2
@@ -64,6 +66,9 @@ def _pace_upstox_request() -> None:
         if elapsed < _UPSTOX_REQUEST_INTERVAL_SECONDS:
             time.sleep(_UPSTOX_REQUEST_INTERVAL_SECONDS - elapsed)
         _UPSTOX_LAST_REQUEST_STARTED = time.monotonic()
+    acquire_upstox_options_slot(
+        interval_seconds=_UPSTOX_REQUEST_INTERVAL_SECONDS
+    )
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
@@ -502,20 +507,31 @@ async def fetch_single_stock_enrichment(
     access_token: str,
     exchange: str = "NSE",
     spot_price: float | None = None,
+    is_fno_eligible: bool | None = None,
 ) -> dict[str, Any]:
     """Fetch option-chain and Yahoo enrichment concurrently for one listing."""
     if not isinstance(symbol, str) or not symbol.strip():
         raise ValueError("A stock symbol is required.")
     yahoo_ticker = _to_yahoo_symbol(symbol, exchange)
-    options_task = asyncio.create_task(
-        fetch_upstox_option_context(
-            instrument_key, access_token, spot_price=spot_price
+    options_task = (
+        asyncio.create_task(
+            fetch_upstox_option_context(
+                instrument_key, access_token, spot_price=spot_price
+            )
         )
+        if is_fno_eligible is not False
+        else None
     )
     yahoo_task = asyncio.to_thread(_fetch_yahoo_news_and_consensus_sync, yahoo_ticker)
-    options_data, news_consensus = await asyncio.gather(
-        options_task, yahoo_task, return_exceptions=True
-    )
+    if options_task is None:
+        options_data, news_consensus = (
+            {"is_fno_eligible": False, "status": "NOT_FNO"},
+            await yahoo_task,
+        )
+    else:
+        options_data, news_consensus = await asyncio.gather(
+            options_task, yahoo_task, return_exceptions=True
+        )
     if isinstance(options_data, Exception):
         options_data = {
             "is_fno_eligible": None,
@@ -638,6 +654,63 @@ def _cache_ttl_for_payload(payload: Mapping[str, Any], ttl_seconds: int) -> int:
     return min(ttl_seconds, transient_ttl)
 
 
+def load_cached_stage3_enrichment(
+    listings: list[Mapping[str, str]],
+    access_token: str,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+) -> dict[str, dict[str, Any]]:
+    """Bulk-load fresh Turso enrichment for the supplied listing identities."""
+    if ttl_seconds < 0:
+        raise ValueError("Cache TTL must be nonnegative.")
+    if not listings or not turso_is_configured():
+        return {}
+    tokens = [access_token.strip()]
+    configured_token = configured_value("UPSTOX_ANALYTICS_TOKEN", "")
+    if isinstance(configured_token, str) and configured_token.strip():
+        tokens.append(configured_token.strip())
+    tokens = list(dict.fromkeys(token for token in tokens if token))
+    identities: dict[str, str] = {}
+    for listing in listings:
+        instrument_key = str(listing.get("instrument_key") or "").strip()
+        symbol = str(listing.get("symbol") or "").strip()
+        exchange = str(listing.get("exchange") or "NSE").strip()
+        if not instrument_key or not symbol:
+            continue
+        symbols = [symbol]
+        if exchange.strip().upper() in {"BSE", "BSE_EQ"}:
+            bare_symbol = symbol.strip().upper()
+            if bare_symbol.endswith(".BO"):
+                bare_symbol = bare_symbol[:-3]
+            symbols.extend((bare_symbol, f"{bare_symbol}.BO"))
+        for token in tokens:
+            for candidate_symbol in dict.fromkeys(symbols):
+                identities[
+                    _cache_key(
+                        instrument_key, candidate_symbol, exchange, token
+                    )
+                ] = instrument_key
+    cached = read_stage_cache_many("stock_enrichment", list(identities))
+    now = time.time()
+    output: dict[str, dict[str, Any]] = {}
+    output_timestamps: dict[str, float] = {}
+    for cache_key, entry in cached.items():
+        payload = entry["payload"]
+        fetched_at = entry["fetched_at"]
+        instrument_key = identities.get(cache_key)
+        is_fresh = 0 <= now - fetched_at < _cache_ttl_for_payload(
+            payload, ttl_seconds
+        )
+        if instrument_key is not None and is_fresh:
+            if fetched_at > output_timestamps.get(instrument_key, 0):
+                output[instrument_key] = {
+                    **payload,
+                    "fetched_at": fetched_at,
+                    "cache_source": "TURSO_CACHE",
+                }
+                output_timestamps[instrument_key] = fetched_at
+    return output
+
+
 def _acquire_lease(db_path: str | Path, cache_key: str) -> str | None:
     owner = uuid4().hex
     with _lease_locks_lock:
@@ -672,6 +745,7 @@ def get_stage3_enrichment_cached(
     exchange: str = "NSE",
     spot_price: float | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    is_fno_eligible: bool | None = None,
 ) -> dict[str, Any]:
     """Return cached stock enrichment or fetch it lazily."""
     if ttl_seconds < 0:
@@ -736,6 +810,7 @@ def get_stage3_enrichment_cached(
                 access_token=token,
                 exchange=exchange,
                 spot_price=spot_price,
+                is_fno_eligible=is_fno_eligible,
             )
         )
         fetched_at = float(fresh["fetched_at"])

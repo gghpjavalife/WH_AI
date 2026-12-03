@@ -2,6 +2,7 @@ import gzip
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -64,6 +65,103 @@ class Stage0Tests(unittest.TestCase):
 
         self.assertEqual([row["symbol"] for row in actual], ["ABC", "ABC.BO"])
         self.assertEqual(actual[0]["instrument_key"], "NSE_EQ|INE000A01001")
+
+    def test_upstox_master_tags_fno_equities_by_underlying_isin_and_symbol(self):
+        rows = [
+            {
+                "segment": "NSE_EQ",
+                "instrument_type": "EQ",
+                "instrument_key": "NSE_EQ|INE000A01001",
+                "trading_symbol": "ABC",
+                "isin": "INE000A01001",
+            },
+            {
+                "segment": "NSE_EQ",
+                "instrument_type": "EQ",
+                "instrument_key": "NSE_EQ|INE000A01002",
+                "trading_symbol": "XYZ",
+                "isin": "INE000A01002",
+            },
+            {
+                "segment": "NSE_FO",
+                "instrument_type": "OPTSTK",
+                "underlying_type": "EQUITY",
+                "underlying_isin": "INE000A01001",
+            },
+            {
+                "segment": "NSE_FO",
+                "instrument_type": "FUTSTK",
+                "underlying_type": "EQUITY",
+                "underlying_key": "NSE_EQ|XYZ",
+            },
+        ]
+        response = SimpleNamespace(
+            content=json.dumps(rows).encode("utf-8"),
+            raise_for_status=lambda: None,
+        )
+        with patch.object(stage0, "_retry_after_rate_limit", side_effect=lambda op, **_: op()):
+            actual = stage0.fetch_upstox_universe(get=lambda *args, **kwargs: response)
+
+        assert [row["is_fno"] for row in actual] == [True, True]
+
+    def test_upstox_fo_master_ce_pe_fut_rows_tag_equity_underlyings(self):
+        rows = [
+            {
+                "segment": "NSE_EQ",
+                "instrument_type": "EQ",
+                "instrument_key": "NSE_EQ|INE000A01001",
+                "trading_symbol": "ABC",
+                "isin": "INE000A01001",
+            },
+            {
+                "segment": "NSE_FO",
+                "instrument_type": "PE",
+                "underlying_type": "EQUITY",
+                "underlying_symbol": "ABC",
+                "underlying_key": "NSE_EQ|INE000A01001",
+                "expiry": 4_102_444_799_000,
+            },
+        ]
+        response = SimpleNamespace(
+            content=json.dumps(rows).encode("utf-8"),
+            raise_for_status=lambda: None,
+        )
+        with patch.object(
+            stage0, "_retry_after_rate_limit", side_effect=lambda op, **_: op()
+        ):
+            actual = stage0.fetch_upstox_universe(
+                get=lambda *args, **kwargs: response
+            )
+
+        assert len(actual) == 1
+        assert actual[0]["symbol"] == "ABC"
+        assert actual[0]["is_fno"] is True
+
+    def test_scheduled_fundamentals_refresh_checks_turso_records_in_one_read(self):
+        now = time.time()
+        symbols = ["ABC", "XYZ"]
+        records = [
+            {"symbol": symbol, "status": "COMPLETED", "last_updated": now}
+            for symbol in symbols
+        ]
+        with (
+            patch.object(stage0, "turso_is_configured", return_value=True),
+            patch.object(stage0, "read_fundamental_records", return_value=records) as read,
+            patch.object(
+                stage0,
+                "_read_record",
+                side_effect=AssertionError("Turso fundamentals should be read in bulk."),
+            ),
+            patch.object(
+                stage0,
+                "get_fundamental_snapshots",
+                return_value={symbol: {} for symbol in symbols},
+            ),
+        ):
+            refreshed = stage0.refresh_fundamentals_for_symbols(symbols)
+
+        assert refreshed == len(symbols)
+        read.assert_called_once_with()
 
     def test_bse_master_augments_the_shared_universe_without_duplicate_isins(self):
         upstream = [

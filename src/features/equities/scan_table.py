@@ -557,6 +557,8 @@ function render(){
  const pages=Math.max(1,Math.ceil(rows.length/size));
  st.page=Math.min(Math.max(1,st.page|0||1),pages);
  const start=(st.page-1)*size, slice=rows.slice(start,start+size);
+ const visibleRows=JSON.stringify(slice.map(row=>row.ticker));
+ if(st.visibleRows!==visibleRows){st.visibleRows=visibleRows;setTriggerValue('visible_rows',visibleRows);}
  const fields=selectedFields();
  const rowIndexes=new Map(DATA.map((row,index)=>[row,index]));
  $('head').innerHTML='<th class="nosort"></th><th class="nosort select-column"><input id="selectAll" class="select-all" type="checkbox" aria-label="Select all filtered stocks" title="Select all filtered stocks"></th>'+COLS.map(([k,l,n])=>
@@ -996,6 +998,7 @@ def show_scan_table(
     config: dict[str, object],
     on_refresh: Callable[[], None] | None = None,
     on_select_stock: Callable[[], None] | None = None,
+    on_visible_rows: Callable[[], None] | None = None,
 ) -> None:
     """Mount the table; tableKey must uniquely identify each mounted instance."""
     key = str(config.get("tableKey", "equities-scan-table"))
@@ -1022,4 +1025,5 @@ def show_scan_table(
         on_refresh_change=on_refresh or (lambda: None),
         on_add_to_cart_change=add_to_cart,
         on_select_stock_change=on_select_stock or (lambda: None),
+        on_visible_rows_change=on_visible_rows or (lambda: None),
     )

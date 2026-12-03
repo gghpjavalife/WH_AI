@@ -35,6 +35,7 @@ def test_pipeline_controls_and_results_table_render_before_data_is_loaded():
     app = AppTest.from_string(_APP)
     app.session_state["equities_jev_v3_enabled_min_last_price"] = False
     with (
+        patch.object(pipeline, "read_equity_scanner_meta", return_value=None),
         patch.object(
             pipeline,
             "read_stage0_cache",
@@ -87,6 +88,149 @@ def test_pipeline_controls_and_results_table_render_before_data_is_loaded():
     assert config["showCart"] is False
 
 
+def test_scanner_load_consumes_turso_snapshot_without_bootstrap_or_live_quotes():
+    app = AppTest.from_string(_APP)
+    snapshot = {
+        "batch_id": "batch-1",
+        "published_at": time.time(),
+        "row_count": 1,
+        "rows": [
+            {
+                "instrument_key": "NSE_EQ|ABC",
+                "symbol": "ABC",
+                "exchange": "NSE",
+                "payload": {
+                    "instrument": _UNIVERSE[0],
+                    "quote": {
+                        "last_price": 100,
+                        "close": 99,
+                        "volume": 100_000,
+                        "bid_ask_spread_pct": None,
+                    },
+                    "features": {
+                        "last_price": 100,
+                        "sma_50": 95,
+                        "sma_200": 90,
+                        "adx_14": 25,
+                        "choppiness_14": 50,
+                        "rsi_14": 60,
+                        "macd_hist": 1,
+                    },
+                    "fundamentals": {},
+                    "enrichment": {
+                        "derivatives": {
+                            "is_fno_eligible": None,
+                            "status": "UNAVAILABLE",
+                        }
+                    },
+                },
+            }
+        ],
+    }
+    with (
+        patch.object(pipeline, "read_equity_scanner_meta", return_value=None),
+        patch.object(
+            pipeline,
+            "read_stage0_cache",
+            return_value={
+                "universe": _UNIVERSE,
+                "macro": {},
+                "updated_at": time.time(),
+            },
+        ),
+        patch.object(pipeline, "read_equity_scanner_snapshot", return_value=snapshot),
+        patch("features.equities.scan_table.show_scan_table") as show_table,
+        patch.object(
+            pipeline,
+            "request_stage0_refresh",
+            side_effect=AssertionError("scanner load must not refresh market data"),
+        ),
+        patch.object(
+            pipeline,
+            "_advance_automatic_stages",
+            side_effect=AssertionError("scanner load must consume the producer cache"),
+        ),
+    ):
+        app.run(timeout=10)
+        assert not app.exception
+        assert show_table.call_args.args[0] == []
+        app.selectbox[0].select("Pick individual stocks").run(timeout=10)
+        app.multiselect[0].select("ABC").run(timeout=10)
+
+    assert not app.exception
+    rows = show_table.call_args.args[0]
+    assert [row["ticker"] for row in rows] == ["ABC"]
+    assert any("no valid bid/ask spread" in item.value for item in app.warning)
+
+
+def test_scanner_reads_only_selected_listing_features():
+    app = AppTest.from_string(_APP)
+    with (
+        patch.object(
+            pipeline,
+            "read_equity_scanner_meta",
+            return_value={
+                "active_batch_id": "selected-batch",
+                "published_at": time.time(),
+                "published_at_ist": "2026-12-03 19:00:00.000+05:30",
+            },
+        ),
+        patch.object(
+            pipeline,
+            "read_stage0_cache",
+            return_value={"universe": _UNIVERSE, "macro": {}, "updated_at": 1},
+        ),
+        patch.object(
+            pipeline,
+            "_cached_scanner_features",
+            return_value=pd.DataFrame(),
+        ) as read_features,
+        patch("features.equities.scan_table.show_scan_table"),
+    ):
+        app.run(timeout=10)
+        assert not app.exception
+        read_features.assert_not_called()
+        app.selectbox[0].select("Pick individual stocks").run(timeout=10)
+        assert not app.exception
+        read_features.assert_not_called()
+        app.multiselect[0].select("ABC").run(timeout=10)
+
+    assert not app.exception
+    read_features.assert_called_once_with(
+        "selected-batch", "ALL_NSE_BSE", ("NSE_EQ|ABC",)
+    )
+
+
+def test_snapshot_feature_adapter_restores_history_bars_from_payload():
+    features = pd.DataFrame.from_records(
+        [
+            {
+                "instrument_key": "NSE_EQ|ABC",
+                "ticker": "ABC",
+                "exchange": "NSE",
+                "row_payload": {"history_bars": 84},
+            }
+        ]
+    )
+
+    snapshot = pipeline._scanner_snapshot_from_features(
+        features, "batch-1", time.time()
+    )
+
+    assert snapshot["rows"][0]["payload"]["scanner_fields"]["history_bars"] == 84
+
+
+def test_unusable_spread_count_treats_missing_and_negative_values_as_unknown():
+    records = [
+        {"spread_pct": 0.2},
+        {"spread_pct": None, "quote": {"bid_ask_spread_pct": None}},
+        {"spread_pct": -100},
+        {"quote": {"bid_ask_spread_pct": 0.5}},
+    ]
+
+    assert pipeline._unusable_spread_count(records) == 2
+
+
 def test_pipeline_table_keeps_all_technical_passes_for_bulk_and_individual_universes():
     rows = [
         {"Ticker": "AAA", "Investment_tag": "REJECT"},
@@ -105,6 +249,38 @@ def test_pipeline_table_keeps_all_technical_passes_for_bulk_and_individual_unive
     assert [row["Ticker"] for row in individual_rows] == ["AAA", "BBB"]
     assert [row["Ticker"] for row in bulk_rows] == ["AAA", "BBB"]
     assert [row["Ticker"] for row in portfolio_rows] == ["AAA", "BBB"]
+
+
+def test_jev_rule_edits_reuse_cached_features_without_indicator_recalculation():
+    record = {
+        "instrument_key": "NSE_EQ|ABC",
+        "symbol": "ABC",
+        "quote": {
+            "last_price": 10,
+            "volume": 100_000,
+            "bid_ask_spread_pct": 0.1,
+        },
+        "features": {
+            "last_price": 10,
+            "sma_50": 9,
+            "sma_200": 8,
+            "adx_14": 25,
+            "choppiness_14": 50,
+        },
+        "fundamentals": {},
+    }
+    initial = pipeline._evaluate_stage2_feature_records(
+        [record], pipeline.GatekeeperConfig(), None
+    )[0]
+    changed = pipeline._evaluate_stage2_feature_records(
+        [record],
+        pipeline.GatekeeperConfig(enable_min_last_price=False),
+        None,
+    )[0]
+
+    assert "PENNY_PRICE<20.0" in initial.reject_reasons
+    assert changed.passed
+    assert changed.features == record["features"]
 
 
 def test_portfolio_fallback_rows_retain_holdings_without_screen_decisions():
@@ -379,18 +555,19 @@ def test_stage2_table_can_include_rejected_individual_picks():
         "Pick individual stocks",
     ),
 )
-def test_missing_bse_catalog_starts_stage0_refresh_instead_of_failing(selection):
+def test_missing_bse_catalog_does_not_start_market_data_refresh_on_load(selection):
     app = AppTest.from_string(_APP)
     snapshot = {
         "universe": _UNIVERSE,
         "macro": {},
         "updated_at": time.time(),
     }
-    refresh = Future()
     with (
+        patch.object(pipeline, "read_equity_scanner_meta", return_value=None),
+        patch.object(pipeline, "read_equity_scanner_snapshot", return_value=None),
         patch.object(pipeline, "read_stage0_cache", return_value=snapshot),
         patch.object(pipeline, "stage0_cache_is_fresh", return_value=True),
-        patch.object(pipeline, "request_stage0_refresh", return_value=refresh) as request,
+        patch.object(pipeline, "request_stage0_refresh") as request,
         patch("features.equities.scan_table.show_scan_table"),
         patch.object(pipeline, "_advance_automatic_stages"),
     ):
@@ -399,9 +576,9 @@ def test_missing_bse_catalog_starts_stage0_refresh_instead_of_failing(selection)
 
     state = app.session_state["_equity_pipeline_state"]["equities"]
     assert not app.exception
-    request.assert_called_once_with(force=True)
-    assert state["statuses"][0] == "running"
-    assert "BSE stock list" in state["messages"][0]
+    request.assert_not_called()
+    assert state["statuses"][0] == "refresh_required"
+    assert "BSE listings" in state["messages"][0]
 
 
 def test_stage0_refreshes_a_fresh_cache_when_selected_bse_ticker_is_missing():
@@ -1099,6 +1276,80 @@ def test_stage3_batch_enriches_only_stage2_passes():
     assert list(results) == ["NSE_EQ|ABC"]
     assert not errors
     fetch.assert_called_once()
+
+
+def test_stage3_bulk_cache_hit_skips_per_stock_enrichment_calls():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+
+    decision = GatekeeperDecision(
+        instrument_key="NSE_EQ|ABC",
+        symbol="ABC",
+        passed=True,
+        signal_tier="BUY",
+        score=80,
+        features={"last_price": 123.0},
+    )
+    cached = {"NSE_EQ|ABC": {"news_and_consensus": {"status": "OK"}}}
+    with (
+        patch.object(
+            pipeline, "load_cached_stage3_enrichment", return_value=cached
+        ) as bulk_read,
+        patch.object(pipeline, "get_stage3_enrichment_cached") as fetch,
+    ):
+        results, errors = pipeline._stage3_batch_worker(
+            [decision],
+            _UNIVERSE,
+            {},
+            "token",
+            Queue(),
+            bulk_cache_lookup=True,
+        )
+
+    assert results == cached
+    assert not errors
+    bulk_read.assert_called_once_with(
+        [{"instrument_key": "NSE_EQ|ABC", "symbol": "ABC", "exchange": "NSE"}],
+        "token",
+    )
+    fetch.assert_not_called()
+
+
+def test_snapshot_hydration_does_not_claim_visible_enrichment_is_running():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+
+    state = pipeline._new_pipeline_state("universe")
+    decision = GatekeeperDecision(
+        instrument_key="NSE_EQ|ABC",
+        symbol="ABC",
+        passed=True,
+        signal_tier="BUY",
+        score=80,
+        features={"last_price": 123.0},
+    )
+    with patch.object(
+        pipeline,
+        "_scanner_snapshot_table_rows",
+        return_value=(
+            [],
+            {"NSE_EQ|ABC": decision},
+            {},
+            {},
+            [],
+        ),
+    ):
+        pipeline._hydrate_scanner_snapshot(
+            state,
+            {"batch_id": "batch-1", "published_at": time.time(), "rows": []},
+            _UNIVERSE,
+            None,
+            [],
+        )
+
+    assert state["statuses"][3] == "refresh_required"
+    assert state["messages"][3] == (
+        "Enrichment cache is checked for visible rows; "
+        "available results appear there."
+    )
 
 
 def test_portfolio_stage3_enriches_rejected_stocks_when_requested():

@@ -97,6 +97,13 @@ def render_mutual_funds(
     if error:
         st.info(error)
     if holdings.empty:
+        if st.session_state.get("broker_name") == "Upstox":
+            st.info(
+                "Upstox returned zero mutual-fund holdings. Check that the "
+                "Mutual Fund API route is enabled for your developer app and "
+                "that this is the Upstox account holding the funds, then select "
+                "Refresh. If the funds are held elsewhere, import a statement CSV."
+            )
         if not error:
             st.info("No mutual-fund holdings were returned by the connected broker.")
         return

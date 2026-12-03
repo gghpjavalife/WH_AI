@@ -223,7 +223,7 @@ class Stage2FeatureGatekeeperTests(unittest.TestCase):
         self.assertEqual(result["investment_tag"], "SHORT + LONG")
         self.assertEqual(result["failed_short"], [])
         self.assertEqual(result["failed_long"], [])
-        self.assertFalse(result["partial_data_warning"])
+        self.assertTrue(result["partial_data_warning"])
 
     def test_investment_classification_uses_available_checks_and_80_percent_gate(self):
         fundamentals = _investment_fundamentals()

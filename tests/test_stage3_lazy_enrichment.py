@@ -32,6 +32,98 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
         self.addCleanup(self.turso_write.stop)
         self.addCleanup(self.turso_config.stop)
 
+    def test_default_ttl_matches_weekly_full_universe_refresh(self):
+        self.assertEqual(stage3.DEFAULT_TTL_SECONDS, 7 * 24 * 60 * 60)
+
+    def test_bulk_cache_lookup_loads_fresh_matching_enrichment_once(self):
+        listing = {
+            "instrument_key": "NSE_EQ|ABC",
+            "symbol": "ABC",
+            "exchange": "NSE",
+        }
+        cache_key = stage3._cache_key(
+            listing["instrument_key"], listing["symbol"], listing["exchange"], "token"
+        )
+        payload = {"news_and_consensus": {"status": "OK"}}
+        now = time.time()
+        with (
+            patch.object(stage3, "turso_is_configured", return_value=True),
+            patch.object(stage3, "configured_value", return_value=""),
+            patch.object(
+                stage3,
+                "read_stage_cache_many",
+                return_value={
+                    cache_key: {"payload": payload, "fetched_at": now}
+                },
+            ) as read_many,
+        ):
+            result = stage3.load_cached_stage3_enrichment([listing], "token")
+
+        self.assertEqual(result["NSE_EQ|ABC"]["news_and_consensus"]["status"], "OK")
+        self.assertEqual(result["NSE_EQ|ABC"]["cache_source"], "TURSO_CACHE")
+        read_many.assert_called_once_with("stock_enrichment", [cache_key])
+
+    def test_bulk_cache_lookup_excludes_expired_enrichment(self):
+        listing = {
+            "instrument_key": "NSE_EQ|ABC",
+            "symbol": "ABC",
+            "exchange": "NSE",
+        }
+        cache_key = stage3._cache_key(
+            listing["instrument_key"], listing["symbol"], listing["exchange"], "token"
+        )
+        with (
+            patch.object(stage3, "turso_is_configured", return_value=True),
+            patch.object(
+                stage3,
+                "read_stage_cache_many",
+                return_value={
+                    cache_key: {
+                        "payload": {"news_and_consensus": {"status": "OLD"}},
+                        "fetched_at": time.time() - stage3.DEFAULT_TTL_SECONDS - 1,
+                    }
+                },
+            ),
+        ):
+            result = stage3.load_cached_stage3_enrichment([listing], "token")
+
+        self.assertEqual(result, {})
+
+    def test_bulk_lookup_matches_scheduled_bse_cache_and_configured_token(self):
+        listing = {
+            "instrument_key": "BSE_EQ|ABC",
+            "symbol": "ABC.BO",
+            "exchange": "BSE",
+        }
+        scheduled_key = stage3._cache_key(
+            listing["instrument_key"], "ABC", "BSE", "scheduled-token"
+        )
+        payload = {"news_and_consensus": {"status": "OK"}}
+        now = time.time()
+        with (
+            patch.object(stage3, "turso_is_configured", return_value=True),
+            patch.object(
+                stage3,
+                "configured_value",
+                return_value="scheduled-token",
+            ),
+            patch.object(
+                stage3,
+                "read_stage_cache_many",
+                return_value={
+                    scheduled_key: {"payload": payload, "fetched_at": now}
+                },
+            ) as read_many,
+        ):
+            result = stage3.load_cached_stage3_enrichment(
+                [listing], "connected-user-token"
+            )
+
+        assert result["BSE_EQ|ABC"]["news_and_consensus"]["status"] == "OK"
+        requested_keys = read_many.call_args.args[1]
+        assert scheduled_key in requested_keys
+        assert len(requested_keys) == 4
+
     def test_yahoo_symbol_uses_listing_exchange(self):
         self.assertEqual(stage3._to_yahoo_symbol("reliance", "NSE"), "RELIANCE.NS")
         self.assertEqual(stage3._to_yahoo_symbol("TCS.BO", "NSE"), "TCS.BO")

@@ -41,6 +41,7 @@ UPSTOX_MASTER_URL = (
 )
 MACRO_SYMBOLS = ("^INDIAVIX", "^NSEI", "INR=X", "BZ=F", "GC=F")
 STAGE0_TTL_SECONDS = 12 * 60 * 60
+MACRO_TTL_SECONDS = 5 * 24 * 60 * 60
 FUNDAMENTALS_TTL_SECONDS = 7 * 24 * 60 * 60
 FUNDAMENTALS_BATCH_SIZE = 15
 FUNDAMENTALS_BATCH_DELAY = (2.5, 4.5)
@@ -149,6 +150,36 @@ def read_stage0_cache() -> dict[str, Any] | None:
     }
 
 
+def save_stage0_fno_tags(tags: dict[str, bool | None]) -> None:
+    """Persist only known F&O eligibility values into the shared Stage 0 master."""
+    snapshot = read_stage0_cache()
+    if not isinstance(snapshot, dict):
+        return
+    normalized = {
+        str(key).strip().upper().replace(":", "|"): value
+        for key, value in tags.items()
+        if isinstance(key, str) and isinstance(value, bool)
+    }
+    if not normalized:
+        return
+    changed = False
+    for instrument in snapshot["universe"]:
+        if not isinstance(instrument, dict):
+            continue
+        key = str(
+            instrument.get("instrument_key") or instrument.get("key") or ""
+        ).strip().upper().replace(":", "|")
+        if key in normalized and instrument.get("is_fno") is not normalized[key]:
+            instrument["is_fno"] = normalized[key]
+            changed = True
+    if changed:
+        _write_record(
+            "bootstrap:market_data",
+            snapshot,
+            snapshot.get("updated_at"),
+        )
+
+
 def stage0_cache_is_fresh(snapshot: dict[str, Any] | None, *, now: float | None = None) -> bool:
     if not snapshot:
         return False
@@ -246,6 +277,53 @@ def fetch_upstox_universe(
     if not isinstance(rows, list):
         raise ValueError("Upstox instrument master must be a JSON array.")
 
+    fno_isins: set[str] = set()
+    fno_symbols: set[str] = set()
+    today_ist = pd.Timestamp.now(tz="Asia/Kolkata").date()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("segment") or "").strip().upper() != "NSE_FO":
+            continue
+        if str(row.get("underlying_type") or "").strip().upper() not in {
+            "",
+            "EQUITY",
+        }:
+            continue
+        underlying_type = str(row.get("instrument_type") or "").strip().upper()
+        if underlying_type not in {"OPTSTK", "FUTSTK", "CE", "PE", "FUT"}:
+            continue
+        expiry_value = row.get("expiry")
+        if expiry_value not in (None, "", 0, "0"):
+            try:
+                if isinstance(expiry_value, (int, float)):
+                    unit = "ms" if abs(float(expiry_value)) >= 100_000_000_000 else "s"
+                    expiry = pd.to_datetime(
+                        expiry_value, unit=unit, utc=True, errors="coerce"
+                    )
+                else:
+                    expiry = pd.to_datetime(expiry_value, utc=True, errors="coerce")
+                if not pd.isna(expiry) and expiry.tz_convert(
+                    "Asia/Kolkata"
+                ).date() < today_ist:
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                pass
+        isin = str(row.get("underlying_isin") or row.get("isin") or "").strip().upper()
+        if isin:
+            fno_isins.add(isin)
+        underlying = str(
+            row.get("underlying_symbol")
+            or row.get("underlying_trading_symbol")
+            or row.get("underlying")
+            or row.get("underlying_key")
+            or row.get("underlying_instrument_key")
+            or ""
+        ).strip().upper()
+        if underlying:
+            underlying = underlying.rsplit("|", 1)[-1]
+            fno_symbols.add(underlying.removesuffix(".NS").removesuffix(".BO"))
+
     universe = []
     for row in rows:
         if not isinstance(row, dict):
@@ -275,6 +353,11 @@ def fetch_upstox_universe(
                 "exchange_token": str(row.get("exchange_token") or ""),
                 "lot_size": row.get("lot_size"),
                 "tick_size": row.get("tick_size"),
+                "is_fno": (
+                    row.get("is_fno") is True
+                    or str(row.get("isin") or "").strip().upper() in fno_isins
+                    or symbol.removesuffix(".BO") in fno_symbols
+                ),
             }
         )
     if not universe:
@@ -309,6 +392,11 @@ def _augment_bse_listings(
         instrument_key = f"BSE_EQ|{isin}"
         if isin in known_bse_isins or instrument_key in known_bse_keys:
             continue
+        isin_fno = any(
+            str(item.get("isin") or "").strip().upper() == isin
+            and item.get("is_fno") is True
+            for item in universe
+        )
         additions.append(
             {
                 "symbol": f"{ticker}.BO",
@@ -321,6 +409,7 @@ def _augment_bse_listings(
                 "exchange_token": str(row.get("Code") or ""),
                 "lot_size": 1,
                 "tick_size": None,
+                "is_fno": isin_fno,
             }
         )
         known_bse_isins.add(isin)
@@ -392,6 +481,7 @@ def _save_bootstrap(
     macro: dict[str, Any],
     *,
     macro_updated_at: float | None = None,
+    hydrate_fundamentals: bool = True,
 ) -> None:
     now = time.time()
     macro_updated_at = macro_updated_at if macro_updated_at is not None else now
@@ -413,11 +503,12 @@ def _save_bootstrap(
     if macro_updated_at is not None and existing:
         snapshot["macro"] = existing["macro"]
     _write_record("bootstrap:market_data", snapshot, now)
-    enqueue_fundamentals(universe)
-    start_fundamentals_worker()
+    if hydrate_fundamentals:
+        enqueue_fundamentals(universe)
+        start_fundamentals_worker()
 
 
-def _refresh_bootstrap(owner: str) -> None:
+def _refresh_bootstrap(owner: str, *, hydrate_fundamentals: bool = True) -> None:
     try:
         try:
             universe = fetch_upstox_universe()
@@ -445,21 +536,41 @@ def _refresh_bootstrap(owner: str) -> None:
             raise RuntimeError("The exchange feeds returned no equity listings.")
         _renew_bootstrap_lease(owner)
         macro_updated_at = None
-        try:
-            macro = fetch_macro_anchors()
-        except Exception:
-            logger.exception("Stage 0 macro-anchor refresh failed.")
-            cached = read_stage0_cache()
-            if not cached:
-                raise
+        cached = read_stage0_cache()
+        cached_macro_at = (
+            float(cached.get("macro_updated_at") or 0)
+            if isinstance(cached, dict)
+            else 0
+        )
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("macro"), dict)
+            and 0 <= time.time() - cached_macro_at < MACRO_TTL_SECONDS
+        ):
             macro = cached["macro"]
-            macro_updated_at = cached["macro_updated_at"]
-        _save_bootstrap(universe, macro, macro_updated_at=macro_updated_at)
+            macro_updated_at = cached_macro_at
+        else:
+            try:
+                macro = fetch_macro_anchors()
+            except Exception:
+                logger.exception("Stage 0 macro-anchor refresh failed.")
+                if not cached:
+                    raise
+                macro = cached["macro"]
+                macro_updated_at = cached["macro_updated_at"]
+        _save_bootstrap(
+            universe,
+            macro,
+            macro_updated_at=macro_updated_at,
+            hydrate_fundamentals=hydrate_fundamentals,
+        )
     finally:
         _release_bootstrap_lease(owner)
 
 
-def request_stage0_refresh(*, force: bool = False) -> Future | None:
+def request_stage0_refresh(
+    *, force: bool = False, hydrate_fundamentals: bool = True
+) -> Future | None:
     """Schedule one shared refresh; stale cached data remains available to sessions."""
     global _bootstrap_future
     snapshot = read_stage0_cache()
@@ -471,7 +582,11 @@ def request_stage0_refresh(*, force: bool = False) -> Future | None:
         owner = _acquire_bootstrap_lease()
         if owner is None:
             return _bootstrap_future
-        _bootstrap_future = _bootstrap_executor.submit(_refresh_bootstrap, owner)
+        _bootstrap_future = _bootstrap_executor.submit(
+            _refresh_bootstrap,
+            owner,
+            hydrate_fundamentals=hydrate_fundamentals,
+        )
         _bootstrap_future.add_done_callback(_log_bootstrap_result)
         return _bootstrap_future
 
@@ -770,6 +885,94 @@ def start_fundamentals_worker() -> Future | None:
             return _fundamentals_future
         _fundamentals_future = _fundamentals_executor.submit(_run_fundamentals_queue)
         return _fundamentals_future
+
+
+def refresh_fundamentals_for_symbols(symbols: list[str]) -> int:
+    """Synchronously refresh only the requested symbols for scheduled pipelines."""
+    normalized = list(
+        dict.fromkeys(
+            symbol.strip().upper()
+            for symbol in symbols
+            if isinstance(symbol, str) and symbol.strip()
+        )
+    )
+    if not normalized:
+        return 0
+
+    use_turso = turso_is_configured()
+    cached_records = (
+        {
+            str(record.get("symbol") or "").strip().upper(): record
+            for record in read_fundamental_records()
+            if str(record.get("symbol") or "").strip()
+        }
+        if use_turso
+        else {}
+    )
+    now = time.time()
+    pending: list[tuple[str, str | None]] = []
+    acquired_leases: list[tuple[str, str]] = []
+    records_to_refresh: list[tuple[str, dict[str, Any], str]] = []
+    for symbol in normalized:
+        record = (
+            cached_records.get(symbol, {})
+            if use_turso
+            else _read_record(f"fundamentals:{symbol}") or {}
+        )
+        last_updated = record.get("last_updated")
+        if (
+            record.get("status") == "COMPLETED"
+            and last_updated is not None
+            and float(last_updated) > now - FUNDAMENTALS_TTL_SECONDS
+        ):
+            continue
+
+        owner = uuid4().hex
+        lease_key = f"lease:fundamentals:{symbol}"
+        if turso_is_configured():
+            acquired = acquire_pipeline_lease(
+                lease_key, owner, now, now + 300
+            )
+            if acquired is not True:
+                for leased_symbol, leased_owner in acquired_leases:
+                    release_pipeline_lease(
+                        f"lease:fundamentals:{leased_symbol}", leased_owner
+                    )
+                raise TimeoutError(
+                    f"Fundamentals for {symbol} are being refreshed by another worker."
+                )
+            acquired_leases.append((symbol, owner))
+        records_to_refresh.append((symbol, record, owner))
+
+    for symbol, record, owner in records_to_refresh:
+        record.update(
+            {
+                "symbol": symbol,
+                "status": "IN_PROGRESS",
+                "retry_after": None,
+                "error": None,
+                "lease_until": now + 300,
+                "lease_owner": owner if turso_is_configured() else None,
+            }
+        )
+        _write_record(f"fundamentals:{symbol}", record, now)
+        pending.append((symbol, record.get("instrument_key")))
+
+    remaining = list(pending)
+    for start in range(0, len(pending), FUNDAMENTALS_BATCH_SIZE):
+        batch = pending[start : start + FUNDAMENTALS_BATCH_SIZE]
+        try:
+            results = _fetch_yahooquery_batch(batch)
+        except Exception as error:
+            _mark_fundamentals_retry(remaining, str(error), 60)
+            raise RuntimeError(
+                f"Yahoo fundamentals refresh failed for {len(batch)} symbol(s)."
+            ) from error
+        _save_fundamentals_batch(batch, results)
+        remaining = remaining[len(batch) :]
+
+    snapshots = get_fundamental_snapshots(normalized)
+    return len(snapshots)
 
 
 def prioritize_fundamentals(symbols: list[str]) -> int:
