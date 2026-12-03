@@ -20,6 +20,53 @@ render_stock_holdings_table(pd.DataFrame([{
 
 
 class HoldingsBackgroundTests(unittest.TestCase):
+    def test_scanner_match_preserves_broker_position_values_without_fallback(self):
+        app = AppTest.from_string("""
+import pandas as pd
+import streamlit as st
+from features.analysis.holdings import render_stock_holdings_table
+st.session_state["broker_name"] = "Upstox"
+st.session_state["token"] = "session-token"
+st.session_state["broker_state"] = "connected"
+render_stock_holdings_table(pd.DataFrame([{
+    "Ticker": "ABC", "Instrument_Key": "NSE_EQ|INE001", "Qty": 2,
+    "Avg_Price": 100, "LTP": 110, "Market_Value": 220, "P&L": 20,
+    "Returns_%": 10, "Allocation_%": 25,
+}]), key="matched_holdings", theme="dark", layout="home_equity",
+scanner_features={"NSE_EQ|INE001": {
+    "instrument_key": "NSE_EQ|INE001", "ticker": "ABC", "exchange": "NSE",
+    "positive_checks": 15, "horizon_tag": "SHORT + LONG", "row_payload": {},
+    "stage3_enrichment": None,
+}})
+""")
+        master = pd.DataFrame([{
+            "Symbol": "ABC", "Company": "ABC Limited", "Exchange": "NSE",
+        }])
+        with patch.object(holdings, "_scanner_feature_research", return_value={
+            "signal": "Buy",
+            "score": 75,
+            "reason": "Cached Jev rules passed.",
+            "technical": {"raw_indicators": {}, "bullish_checks": 15,
+                          "evaluated_checks": 22, "indicators": []},
+            "scanner": {
+                "passed": True, "positive_checks": 15, "horizon_tag": "SHORT + LONG",
+                "features": {}, "investment_classification": {},
+                "reject_reasons": [],
+            },
+        }), patch("features.equities.scanner._load_indian_equity_master", return_value=master), \
+                patch("features.equities.scan_table.show_scan_table") as table, \
+                patch.object(holdings, "_HOLDINGS_EXECUTOR") as executor:
+            app.run(timeout=5)
+
+        self.assertFalse(app.exception)
+        executor.submit.assert_not_called()
+        row = table.call_args.args[0][0]
+        self.assertEqual(row["quantity"], 2)
+        self.assertEqual(row["average"], 100)
+        self.assertEqual(row["price"], 110)
+        self.assertEqual(row["pnl"], 20)
+        self.assertEqual(row["holdingValue"], 220)
+
     def test_holding_cart_label_uses_listed_company_master(self):
         app = AppTest.from_string("""
 import pandas as pd

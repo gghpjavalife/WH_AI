@@ -118,7 +118,12 @@ def normalize_upstox_quote(
     best_ask = _finite_float(ask.get("price"))
     last_price = _finite_float(raw.get("last_price"))
     spread_pct = None
-    if best_bid is not None and best_ask is not None and best_bid > 0:
+    if (
+        best_bid is not None
+        and best_ask is not None
+        and best_bid > 0
+        and best_ask >= best_bid
+    ):
         spread_pct = round((best_ask - best_bid) / best_bid * 100, 4)
 
     lower_circuit = _finite_float(raw.get("lower_circuit_limit"))

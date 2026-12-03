@@ -16,6 +16,13 @@ from ..analysis.stock_context import holding_identity
 from ..equities.workspace import build_equity_holdings_display
 from ..portfolio.metrics import calculate_allocation
 from ..shared.performance import style_returns
+from services.cloud import turso_is_configured
+from services.home_holdings_cache import (
+    holding_cache_key,
+    load_scanner_features_for_holdings,
+)
+from services.stage_cache import read_equity_scanner_meta
+from core.logging import log_failure
 from ui.helpers import workspace_subtabs_css
 
 ALLOCATION_DESCRIPTIONS = {
@@ -177,12 +184,42 @@ def render_home_dashboard(
     return metrics
 
 
+@st.fragment(run_every="60s")
+def _render_home_summary(
+    balance: float,
+    equity_holdings: pd.DataFrame,
+    trading_positions: pd.DataFrame,
+    mutual_funds: pd.DataFrame,
+) -> None:
+    render_home_dashboard(
+        st.session_state.get("balance", balance),
+        st.session_state.get("equity_holdings", equity_holdings),
+        st.session_state.get("portfolio", trading_positions),
+        st.session_state.get("mutual_funds", mutual_funds),
+    )
+
+
+@st.fragment(run_every="30s")
 def _render_home_holdings(
     equity_holdings: pd.DataFrame,
     trading_positions: pd.DataFrame,
     mutual_funds: pd.DataFrame,
-    metrics: dict[str, Any],
 ) -> None:
+    equity_holdings = st.session_state.get("equity_holdings", equity_holdings)
+    trading_positions = st.session_state.get("portfolio", trading_positions)
+    mutual_funds = st.session_state.get("mutual_funds", mutual_funds)
+    metrics = calculate_allocation(
+        st.session_state.get("balance", 0.0),
+        equity_holdings,
+        trading_positions,
+        mutual_funds,
+    )
+    sync_home_holdings_scanner_cache(equity_holdings, trading_positions)
+    scanner_features = st.session_state.get("home_scanner_features", {})
+    scanner_features = scanner_features if isinstance(scanner_features, dict) else {}
+    scanner_published_at_ist = st.session_state.get(
+        "home_scanner_published_at_ist"
+    )
     total_investments = metrics["total_investments"]
     allocations = metrics["allocation"]
     fno_value = allocations["Options"] + allocations["Futures"]
@@ -218,6 +255,8 @@ def _render_home_holdings(
                     key="home_equity_holdings_table",
                     theme=theme,
                     layout="home_equity",
+                    scanner_features=scanner_features,
+                    scanner_published_at_ist=scanner_published_at_ist,
                 )
 
         with trading_tab:
@@ -260,6 +299,8 @@ def _render_home_holdings(
                         key="home_trading_positions_table",
                         theme=theme,
                         layout="trading",
+                        scanner_features=scanner_features,
+                        scanner_published_at_ist=scanner_published_at_ist,
                     )
                 if (~stock_mask).any():
                     st.caption("Other positions are shown without stock-specific research.")
@@ -267,7 +308,10 @@ def _render_home_holdings(
 
         with funds_tab:
             if mutual_funds.empty:
-                st.info("No mutual-fund holdings were returned by the connected broker.")
+                st.info(
+                    "No mutual-fund holdings were returned by the connected broker. "
+                    "Check the Mutual Funds tab to import a statement."
+                )
             else:
                 fund_display = mutual_funds.copy()
                 fund_display["Invested_Value"] = (
@@ -305,6 +349,64 @@ def _render_home_holdings(
             )
 
 
+def sync_home_holdings_scanner_cache(
+    equity_holdings: pd.DataFrame,
+    trading_positions: pd.DataFrame,
+    *,
+    show_status: bool = True,
+) -> None:
+    holdings = []
+    for frame in (equity_holdings, trading_positions):
+        if not frame.empty:
+            holdings.extend(frame.to_dict("records"))
+    broker = str(st.session_state.get("broker_name") or "")
+    holding_keys = sorted(
+        key
+        for holding in holdings
+        if (key := holding_cache_key(holding, broker))
+    )
+    try:
+        meta = (
+            read_equity_scanner_meta("ALL_NSE_BSE")
+            if turso_is_configured()
+            else None
+        )
+    except Exception as error:
+        log_failure("Home holdings scanner metadata read", error)
+        st.session_state["home_scanner_read_error"] = (
+            "Scanner signals are temporarily unavailable."
+        )
+        if show_status:
+            st.caption(st.session_state["home_scanner_read_error"])
+        return
+    meta = meta if isinstance(meta, dict) else {}
+    batch_id = str(meta.get("active_batch_id") or "").strip() or None
+    previous_keys = st.session_state.get("home_scanner_holding_keys")
+    published_at = meta.get("published_at_ist")
+    if published_at and show_status:
+        st.caption(
+            f"Scanner signals synced: {published_at} "
+            "(IST; updates every 30 seconds)"
+        )
+    elif batch_id is None and show_status:
+        st.caption("No database timestamp")
+    if (
+        st.session_state.get("home_scanner_batch_id") == batch_id
+        and previous_keys == holding_keys
+    ):
+        return
+    features = load_scanner_features_for_holdings(
+        holdings, active_batch_id=batch_id, broker=broker
+    )
+    st.session_state["home_scanner_features"] = features
+    st.session_state["home_scanner_holding_keys"] = holding_keys
+    st.session_state["home_scanner_batch_id"] = batch_id
+    st.session_state["home_scanner_published_at_ist"] = meta.get(
+        "published_at_ist"
+    )
+    st.session_state.pop("home_scanner_read_error", None)
+
+
 def render_home_workspace(
     balance: float,
     equity_holdings: pd.DataFrame,
@@ -316,14 +418,13 @@ def render_home_workspace(
     run_portfolio_analysis: Callable[[], None],
     render_portfolio_review: Callable[[], None],
 ) -> None:
-    metrics = render_home_dashboard(
+    _render_home_summary(
         balance, equity_holdings, trading_positions, mutual_funds
     )
     _render_home_holdings(
         equity_holdings,
         trading_positions,
         mutual_funds,
-        metrics,
     )
     if live_prices:
         with st.expander("Live NSE quotes used for AI recommendations"):

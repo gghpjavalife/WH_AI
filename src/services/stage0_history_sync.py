@@ -26,6 +26,7 @@ from services.cloud import turso_is_configured
 from services.stage_cache import (
     acquire_pipeline_lease,
     read_daily_equity_histories,
+    read_daily_equity_history_states,
     read_daily_equity_history,
     release_pipeline_lease,
     renew_pipeline_lease,
@@ -253,13 +254,21 @@ def _write_history(instrument_key: str, payload: dict[str, Any]) -> None:
 def _read_symbol_state(
     db_path: str | Path, instrument_key: str
 ) -> tuple[str | None, int]:
-    record = _read_history(instrument_key) or {}
+    return _history_state(_read_history(instrument_key))
+
+
+def _history_state(record: dict[str, Any] | None) -> tuple[str | None, int]:
+    record = record or {}
     candles = record.get("candles")
     candles = candles if isinstance(candles, list) else []
     checkpoint = record.get("last_synced_date") or (
         candles[-1].get("trade_date") if candles else None
     )
-    return str(checkpoint) if checkpoint else None, len(candles)
+    try:
+        count = int(record.get("bar_count", len(candles)) or 0)
+    except (TypeError, ValueError, OverflowError):
+        count = len(candles)
+    return str(checkpoint) if checkpoint else None, count
 
 
 def _acquire_lease(db_path: str | Path) -> str | None:
@@ -303,8 +312,14 @@ def _store_symbol_history(
     instrument_key: str,
     candles: Sequence[Mapping[str, Any]],
     last_synced_date: date,
+    *,
+    existing_record: Mapping[str, Any] | None = None,
 ) -> int:
-    record = _read_history(instrument_key) or {}
+    record = (
+        dict(existing_record)
+        if existing_record is not None
+        else _read_history(instrument_key) or {}
+    )
     merged = {
         candle["trade_date"]: candle
         for candle in record.get("candles", [])
@@ -453,9 +468,15 @@ async def sync_daily_history(
     to_sync: list[tuple[str, date]] = []
     skipped: list[str] = []
     bar_counts: dict[str, int] = {}
+    cached_histories: dict[str, dict[str, Any]] = {}
     try:
+        if turso_is_configured():
+            cached_histories = read_daily_equity_history_states(keys)
         for key in keys:
-            last_synced, count = _read_symbol_state(db_path, key)
+            if turso_is_configured():
+                last_synced, count = _history_state(cached_histories.get(key))
+            else:
+                last_synced, count = _read_symbol_state(db_path, key)
             bar_counts[key] = count
             if last_synced == latest:
                 skipped.append(key)
@@ -471,6 +492,14 @@ async def sync_daily_history(
                     ) from error
                 from_date = checkpoint - timedelta(days=3)
             to_sync.append((key, from_date))
+        existing_keys = [
+            key for key, _from_date in to_sync if key in cached_histories
+        ]
+        existing_histories = (
+            read_daily_equity_histories(existing_keys)
+            if turso_is_configured() and existing_keys
+            else {}
+        )
     except Exception:
         _release_lease(db_path, owner)
         raise
@@ -502,7 +531,15 @@ async def sync_daily_history(
                         sleep=sleep,
                     )
                     bar_counts[key] = _store_symbol_history(
-                        db_path, key, candles, target_date
+                        db_path,
+                        key,
+                        candles,
+                        target_date,
+                        existing_record=(
+                            existing_histories.get(key, {})
+                            if turso_is_configured()
+                            else None
+                        ),
                     )
                     completed.append(key)
                 except (httpx.HTTPError, OSError, RuntimeError, ValueError) as error:

@@ -57,6 +57,21 @@ class Stage1LivePulseTests(unittest.TestCase):
         self.assertIsNone(quote["high"])
         self.assertEqual(quote["oi"], 0)
 
+    def test_normalization_does_not_create_spread_from_missing_or_crossed_ask(self):
+        for ask in (None, 0, 100):
+            with self.subTest(ask=ask):
+                quote = stage1.normalize_upstox_quote(
+                    "NSE_EQ|INE000A01001",
+                    {
+                        "last_price": 101,
+                        "depth": {
+                            "buy": [{"price": 101}],
+                            "sell": [{"price": ask}],
+                        },
+                    },
+                )
+                self.assertIsNone(quote["bid_ask_spread_pct"])
+
     def test_live_fetch_batches_and_maps_response_tokens_to_requested_keys(self):
         requests = []
 

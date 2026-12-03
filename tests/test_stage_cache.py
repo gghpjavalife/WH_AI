@@ -85,6 +85,35 @@ class StageCacheTests(unittest.TestCase):
             stage_cache.write_stage_cache("universe", "key", {"items": []}, 1.0)
         execute.assert_not_called()
 
+    def test_batch_stage_cache_read_uses_one_parameterized_query(self):
+        rows = [
+            {
+                "cache_key": "first",
+                "payload_json": '{"status":"OK"}',
+                "fetched_at": 123.0,
+            },
+            {
+                "cache_key": "second",
+                "payload_json": '{"status":"CACHED"}',
+                "fetched_at": 124.0,
+            },
+        ]
+        with (
+            patch.object(stage_cache, "turso_is_configured", return_value=True),
+            patch.object(stage_cache, "_ensure_table"),
+            patch.object(stage_cache, "execute_turso_query", return_value=rows) as execute,
+        ):
+            result = stage_cache.read_stage_cache_many(
+                "stock_enrichment", ["first", "second"]
+            )
+
+        self.assertEqual(result["first"]["payload"], {"status": "OK"})
+        self.assertEqual(result["second"]["fetched_at"], 124.0)
+        execute.assert_called_once()
+        statement, arguments = execute.call_args.args
+        self.assertIn("WHERE enrichment_key IN (?,?)", statement)
+        self.assertEqual(arguments, ("first", "second"))
+
     def test_turso_failures_degrade_to_cache_misses_without_breaking_pipeline(self):
         stage_cache._READY_TABLES.clear()
         with (
@@ -143,6 +172,44 @@ class StageCacheTests(unittest.TestCase):
             self.assertIn(f"INSERT INTO {table}", statements_text)
             self.assertNotIn(f"{table}_cache", statements_text)
 
+    def test_scanner_feature_schema_is_created_on_demand(self):
+        statements = []
+
+        def execute(statement, arguments=()):
+            statements.append(statement)
+            return []
+
+        with (
+            patch.object(stage_cache, "turso_is_configured", return_value=True),
+            patch.object(stage_cache, "execute_turso_query", side_effect=execute),
+        ):
+            stage_cache._ensure_auxiliary_table("scanner_features")
+
+        schema = "\n".join(statements)
+        self.assertIn("CREATE TABLE IF NOT EXISTS equity_scanner_meta", schema)
+        self.assertIn("CREATE TABLE IF NOT EXISTS equity_scanner_features", schema)
+        self.assertIn("PRIMARY KEY(batch_id, instrument_key)", schema)
+        self.assertIn("row_payload_json TEXT NOT NULL", schema)
+        self.assertNotIn("DROP COLUMN published_at_ist", schema)
+
+    def test_global_upstox_options_slot_retries_until_lease_expires(self):
+        with (
+            patch.object(stage_cache, "turso_is_configured", return_value=True),
+            patch.object(
+                stage_cache,
+                "acquire_pipeline_lease",
+                side_effect=[False, True],
+            ) as acquire,
+            patch.object(stage_cache.time, "sleep"),
+        ):
+            stage_cache.acquire_upstox_options_slot(timeout_seconds=1)
+
+        self.assertEqual(acquire.call_count, 2)
+        self.assertEqual(
+            acquire.call_args.args[0],
+            "rate_limit:upstox_options",
+        )
+
     def test_batch_history_read_uses_one_legacy_lookup_for_missing_keys(self):
         statements = []
 
@@ -179,6 +246,59 @@ class StageCacheTests(unittest.TestCase):
         ]
         self.assertEqual(len(legacy_reads), 1)
         self.assertIn("cache_key IN (?,?,?)", legacy_reads[0])
+
+    def test_batch_history_checkpoint_read_avoids_candle_payloads(self):
+        statements = []
+
+        def execute(statement, arguments=()):
+            statements.append((statement, arguments))
+            if "FROM daily_equity_history WHERE instrument_key IN" in statement:
+                return [
+                    {
+                        "instrument_key": "NSE_EQ|ABC",
+                        "last_synced_date": "2026-12-02",
+                        "bar_count": "260",
+                    }
+                ]
+            if "sqlite_master" in statement and "equity_technical_screen_cache" in arguments:
+                return [{"name": "equity_technical_screen_cache"}]
+            if "FROM equity_technical_screen_cache" in statement:
+                return [
+                    {
+                        "cache_key": "history:NSE_EQ|DEF",
+                        "payload_json": (
+                            '{"candles":[{"trade_date":"2026-12-01"}],'
+                            '"last_synced_date":"2026-12-02"}'
+                        ),
+                        "fetched_at": 123.0,
+                    }
+                ]
+            return []
+
+        with (
+            patch.object(stage_cache, "turso_is_configured", return_value=True),
+            patch.object(stage_cache, "_ensure_auxiliary_table"),
+            patch.object(stage_cache, "execute_turso_query", side_effect=execute),
+        ):
+            states = stage_cache.read_daily_equity_history_states(
+                ["NSE_EQ|ABC", "NSE_EQ|DEF", "BSE_EQ|GHI"]
+            )
+
+        self.assertEqual(
+            states["NSE_EQ|ABC"],
+            {"last_synced_date": "2026-12-02", "bar_count": 260},
+        )
+        self.assertEqual(
+            states["NSE_EQ|DEF"],
+            {"last_synced_date": "2026-12-02", "bar_count": 1},
+        )
+        checkpoint_queries = [
+            statement
+            for statement, _ in statements
+            if "FROM daily_equity_history WHERE instrument_key IN" in statement
+        ]
+        self.assertEqual(len(checkpoint_queries), 1)
+        self.assertIn("SELECT instrument_key, last_synced_date, bar_count", checkpoint_queries[0])
 
     def test_existing_generic_stage_schema_is_upgraded_in_place(self):
         statements = []

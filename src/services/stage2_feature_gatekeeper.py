@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 import math
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
 STAGE2_PROGRESS_INTERVAL = 250
+_IST = ZoneInfo("Asia/Kolkata")
 
 
 @dataclass(frozen=True)
@@ -373,7 +376,7 @@ def evaluate_investment_classification(
     def bucket_passes(checks: list[tuple[str, bool]]) -> bool:
         return bool(checks) and sum(passed for _, passed in checks) / len(checks) >= 0.8
 
-    pass_short = bucket_passes(short_checks) and market_regime_pass is True
+    pass_short = bucket_passes(short_checks) and market_regime_pass is not False
     pass_long = bucket_passes(long_checks)
     tag = (
         "SHORT + LONG"
@@ -428,6 +431,8 @@ def select_liquid_universe(
     prior_metrics: Mapping[str, Mapping[str, Any]] | None = None,
     max_instruments: int = 2500,
     min_avg_turnover_inr: float = 5_000_000.0,
+    *,
+    deduplicate_issuers: bool = True,
 ) -> list[str]:
     """Select a deterministic capped equity universe, preferring liquid listings.
 
@@ -443,6 +448,7 @@ def select_liquid_universe(
     prior_metrics = prior_metrics or {}
 
     by_issuer: dict[str, tuple[float, int, str]] = {}
+    candidates = []
     for item in stage0_universe:
         if not isinstance(item, Mapping):
             continue
@@ -469,6 +475,9 @@ def select_liquid_universe(
         isin = str(item.get("isin") or "").strip().upper()
         issuer_key = f"ISIN:{isin}" if isin else f"KEY:{key}"
         candidate = (rank_turnover, exchange_priority, key)
+        if not deduplicate_issuers:
+            candidates.append(candidate)
+            continue
         current = by_issuer.get(issuer_key)
         if current is None or (
             candidate[0] > current[0]
@@ -480,7 +489,7 @@ def select_liquid_universe(
             by_issuer[issuer_key] = candidate
 
     ranked = sorted(
-        by_issuer.values(),
+        candidates if not deduplicate_issuers else by_issuer.values(),
         key=lambda candidate: (-candidate[0], -candidate[1], candidate[2]),
     )
     return [candidate[2] for candidate in ranked[:max_instruments]]
@@ -494,6 +503,18 @@ def _history_frame(history_df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError(f"History is missing required columns: {', '.join(missing)}.")
     frame = history_df.loc[:, [column_lookup[column] for column in required]].copy()
     frame.columns = list(required)
+    date_column = next(
+        (
+            column_lookup[name]
+            for name in ("date", "trade_date", "timestamp", "time")
+            if name in column_lookup
+        ),
+        None,
+    )
+    if date_column is not None:
+        frame.index = pd.to_datetime(history_df[date_column], errors="coerce")
+    elif not isinstance(history_df.index, pd.RangeIndex):
+        frame.index = history_df.index
     for column in required:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     frame = frame.replace([np.inf, -np.inf], np.nan)
@@ -530,14 +551,32 @@ def _append_or_update_live_candle(
 
     date_value = live_quote.get("timestamp") or live_quote.get("last_trade_time")
     if date_value is not None and len(frame):
-        live_date = pd.to_datetime(date_value, errors="coerce", utc=True)
-        index_values = pd.to_datetime(frame.index, errors="coerce", utc=True)
-        if not pd.isna(live_date) and len(index_values) and not pd.isna(index_values[-1]):
-            if live_date.date() == index_values[-1].date():
+        live_date = _ist_calendar_date(date_value)
+        history_date = _ist_calendar_date(frame.index[-1])
+        if live_date is not None and history_date is not None:
+            if live_date == history_date:
                 for column, value in live_row.items():
                     frame.iloc[-1, frame.columns.get_loc(column)] = value
                 return frame.reset_index(drop=True)
     return pd.concat([frame, pd.DataFrame([live_row])], ignore_index=True)
+
+
+def _ist_calendar_date(value: Any) -> date | None:
+    try:
+        if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(
+            value, bool
+        ):
+            unit = "ms" if abs(float(value)) >= 100_000_000_000 else "s"
+            timestamp = pd.to_datetime(value, unit=unit, utc=True, errors="coerce")
+        else:
+            timestamp = pd.to_datetime(value, errors="coerce")
+        if pd.isna(timestamp):
+            return None
+        if timestamp.tzinfo is not None:
+            timestamp = timestamp.tz_convert(_IST)
+        return timestamp.date()
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _latest_number(series: pd.Series) -> float | None:
@@ -776,7 +815,7 @@ def evaluate_jev_gatekeeper(
         and last_price < config.min_last_price
     ):
         reasons.append(f"PENNY_PRICE<{config.min_last_price}")
-    if config.enable_max_spread_pct and spread is None:
+    if config.enable_max_spread_pct and (spread is None or spread < 0):
         reasons.append("MISSING_SPREAD")
     elif config.enable_max_spread_pct and spread > config.max_spread_pct:
         reasons.append(f"WIDE_SPREAD>{config.max_spread_pct}%")
@@ -885,6 +924,7 @@ def run_stage2_batch(
     session_state: MutableMapping[str, Any] | None = None,
     market_regime: Mapping[str, Any] | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    deduplicate_issuers: bool = True,
 ) -> Stage2BatchResult:
     """Run Stage 2 using caller-supplied local snapshots only.
 
@@ -896,6 +936,7 @@ def run_stage2_batch(
         prior_metrics,
         max_instruments=max_instruments,
         min_avg_turnover_inr=min_avg_turnover_inr,
+        deduplicate_issuers=deduplicate_issuers,
     )
     universe_by_key = {
         _normalized_key(item.get("instrument_key") or item.get("key")): item
@@ -963,3 +1004,359 @@ def run_stage2_batch(
             decision.instrument_key: decision for decision in decisions
         }
     return result
+
+
+def compute_stage2_features(
+    stage0_universe: Sequence[Mapping[str, Any]],
+    live_quotes: Mapping[str, Mapping[str, Any]],
+    history_by_instrument: Mapping[str, pd.DataFrame],
+    fundamentals_by_symbol: Mapping[str, Mapping[str, Any]] | None = None,
+    prior_metrics: Mapping[str, Mapping[str, Any]] | None = None,
+    *,
+    config: GatekeeperConfig = GatekeeperConfig(),
+    market_regime: Mapping[str, Any] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> pd.DataFrame:
+    """Compute one unfiltered feature row per Stage 0 equity listing, locally."""
+    sanitized_histories: dict[str, pd.DataFrame] = {}
+    for raw_key, history in history_by_instrument.items():
+        key = _normalized_key(raw_key)
+        if key is None or not isinstance(history, pd.DataFrame):
+            continue
+        try:
+            normalized = _history_frame(history)
+        except ValueError:
+            continue
+        if not normalized.empty:
+            sanitized_histories[key] = history
+    equity_count = sum(
+        isinstance(item, Mapping)
+        and str(item.get("segment") or item.get("exchange") or "").strip().upper()
+        in {"NSE_EQ", "BSE_EQ", "NSE", "BSE"}
+        and str(item.get("instrument_type") or "EQ").strip().upper() == "EQ"
+        for item in stage0_universe
+    )
+    result = run_stage2_batch(
+        stage0_universe,
+        live_quotes,
+        sanitized_histories,
+        fundamentals_by_symbol,
+        prior_metrics,
+        max_instruments=equity_count,
+        min_avg_turnover_inr=0.0,
+        config=config,
+        market_regime=market_regime,
+        on_progress=on_progress,
+        deduplicate_issuers=False,
+    )
+    instruments = {
+        key: item
+        for item in stage0_universe
+        if isinstance(item, Mapping)
+        and (key := _normalized_key(item.get("instrument_key") or item.get("key")))
+    }
+    quotes = {
+        key: value
+        for raw_key, value in live_quotes.items()
+        if (key := _normalized_key(raw_key)) is not None
+    }
+    histories = {
+        key: value
+        for raw_key, value in history_by_instrument.items()
+        if (key := _normalized_key(raw_key)) is not None
+    }
+    fundamentals = {
+        str(symbol).strip().upper(): value
+        for symbol, value in (fundamentals_by_symbol or {}).items()
+    }
+    metrics = {
+        key: value
+        for raw_key, value in (prior_metrics or {}).items()
+        if (key := _normalized_key(raw_key)) is not None
+    }
+    records: list[dict[str, Any]] = []
+    for decision in result.decisions:
+        key = decision.instrument_key
+        instrument = instruments.get(key, {})
+        symbol = str(
+            instrument.get("symbol")
+            or instrument.get("trading_symbol")
+            or decision.symbol
+        ).strip().upper()
+        quote = quotes.get(key) or {}
+        tech = decision.features if isinstance(decision.features, dict) else {}
+        fundamental = fundamentals.get(symbol)
+        if not isinstance(fundamental, Mapping):
+            fundamental = fundamentals.get(symbol.removesuffix(".BO"))
+        fundamental = dict(fundamental) if isinstance(fundamental, Mapping) else {}
+        sector = (
+            fundamental.get("sector")
+            or instrument.get("sector")
+            or fundamental.get("industry")
+        )
+        history = histories.get(key)
+        history_count = 0
+        if isinstance(history, pd.DataFrame):
+            normalized_history = _history_frame(history)
+            quote_for_candle = quotes.get(key)
+            if isinstance(quote_for_candle, Mapping):
+                normalized_history = _append_or_update_live_candle(
+                    normalized_history.copy(), quote_for_candle
+                )
+            history_count = len(normalized_history)
+        passed_indicators = _positive_indicator_count(tech)
+        turnover = _finite_number(metrics.get(key, {}).get("avg_20d_turnover")) if isinstance(metrics.get(key), Mapping) else None
+        horizon_tag = (
+            "SHORT + LONG"
+            if decision.pass_short and decision.pass_long
+            else "SHORT-TERM"
+            if decision.pass_short
+            else "LONG-TERM"
+            if decision.pass_long
+            else "REJECT"
+        )
+        change_pct = next(
+            (
+                number
+                for field in ("change_pct", "change_percent", "net_change_pct")
+                if (number := _finite_number(quote.get(field))) is not None
+            ),
+            None,
+        )
+        if change_pct is None:
+            last_price = _finite_number(quote.get("last_price"))
+            previous_close = _finite_number(quote.get("close"))
+            if (
+                last_price is not None
+                and previous_close is not None
+                and previous_close > 0
+            ):
+                change_pct = (last_price - previous_close) / previous_close * 100
+        row_payload = {
+            "instrument": dict(instrument),
+            "quote": dict(quote),
+            "features": dict(tech),
+            "decision": {
+                "passed": decision.passed,
+                "signal_tier": decision.signal_tier,
+                "score": decision.score,
+                "reject_reasons": list(decision.reject_reasons),
+                "investment_classification": dict(
+                    decision.investment_classification
+                ),
+                "pass_short": decision.pass_short,
+                "pass_long": decision.pass_long,
+                "failed_short": list(decision.failed_short),
+                "failed_long": list(decision.failed_long),
+                "missing_metrics": list(
+                    decision.investment_classification.get("missing_metrics") or []
+                ),
+                "horizon_tag": horizon_tag,
+            },
+            "fundamentals": fundamental,
+            "history_bars": history_count,
+        }
+        records.append(
+            {
+                "instrument_key": key,
+                "ticker": symbol,
+                "exchange": (
+                    "BSE"
+                    if str(instrument.get("segment") or "").upper() == "BSE_EQ"
+                    else "NSE"
+                ),
+                "sector": sector,
+                "is_fno": instrument.get("is_fno") is True
+                or instrument.get("is_fno") == 1,
+                "ltp": _finite_number(quote.get("last_price")),
+                "change_pct": change_pct,
+                "spread_pct": _finite_number(quote.get("bid_ask_spread_pct")),
+                "volume": _finite_number(quote.get("volume")),
+                "turnover_20d": turnover,
+                "adx_14": _finite_number(tech.get("adx_14")),
+                "choppiness_14": _finite_number(tech.get("choppiness_14")),
+                "piotroski_f": _finite_number(
+                    _fundamental_value(fundamental, "piotroski_f_score")
+                ),
+                "altman_z": _finite_number(
+                    _fundamental_value(fundamental, "altman_z_score")
+                ),
+                "promoter_pledge_pct": _finite_number(
+                    _fundamental_value(fundamental, "promoter_pledge_pct")
+                ),
+                "positive_checks": passed_indicators,
+                "horizon_tag": horizon_tag,
+                "is_locked": quote.get("is_circuit_locked") is True,
+                "history_bars": history_count,
+                "stage2_passed": bool(decision.passed and decision.features),
+                "row_payload": row_payload,
+            }
+        )
+    return pd.DataFrame.from_records(records)
+
+
+def _positive_indicator_count(features: Mapping[str, Any]) -> int:
+    price = _finite_number(features.get("last_price"))
+    macd_line = _finite_number(features.get("macd_line"))
+    macd_signal = _finite_number(features.get("macd_signal"))
+    positives = 0
+    for name in (
+        "sma_20",
+        "sma_50",
+        "sma_200",
+        "ema_21",
+        "macd_line",
+        "macd_signal",
+        "macd_hist",
+        "rsi_14",
+        "bb_upper",
+        "bb_lower",
+        "bb_width_pct",
+        "atr_14",
+        "atr_percentile",
+        "squeeze_alert",
+        "adx_14",
+        "choppiness_14",
+        "mfi_14",
+        "vpt",
+        "rvol_20",
+        "stoch_k",
+        "roc_10",
+        "dist_52w_high_pct",
+    ):
+        value = _finite_number(features.get(name))
+        if name in {"sma_20", "sma_50", "sma_200", "ema_21", "bb_lower"}:
+            passed = price is not None and value is not None and price > value
+        elif name == "macd_line":
+            passed = (
+                macd_line is not None
+                and macd_signal is not None
+                and macd_line > macd_signal
+            )
+        elif name == "macd_signal":
+            passed = value is not None and value > 0
+        elif name in {"macd_hist", "vpt", "roc_10"}:
+            passed = value is not None and value > 0
+        elif name == "rsi_14":
+            passed = value is not None and 50 <= value <= 70
+        elif name == "adx_14":
+            passed = value is not None and value >= 18
+        elif name == "choppiness_14":
+            passed = value is not None and value <= 61.8
+        elif name == "mfi_14":
+            passed = value is not None and value >= 50
+        elif name == "rvol_20":
+            passed = value is not None and value >= 1
+        elif name == "stoch_k":
+            passed = value is not None and 20 <= value <= 80
+        elif name == "dist_52w_high_pct":
+            passed = value is not None and value >= -10
+        else:
+            passed = False
+        positives += int(passed)
+    return positives
+
+
+def score_technical_features(features: Mapping[str, Any] | None) -> float:
+    """Return the deterministic trend score independently of Jev rule thresholds."""
+    if not isinstance(features, Mapping) or not features:
+        return 0.0
+    score = 50.0
+    last_price = _finite_number(features.get("last_price"))
+    sma_50 = _finite_number(features.get("sma_50"))
+    sma_200 = _finite_number(features.get("sma_200"))
+    macd_hist = _finite_number(features.get("macd_hist"))
+    rsi = _finite_number(features.get("rsi_14"))
+    relative_volume = _finite_number(features.get("rvol_20"))
+    if last_price is not None and sma_50 is not None and last_price > sma_50:
+        score += 10.0
+    if sma_50 is not None and sma_200 is not None and sma_50 > sma_200:
+        score += 10.0
+    if macd_hist is not None and macd_hist > 0:
+        score += 8.0
+    if rsi is not None and 50 <= rsi <= 70:
+        score += 8.0
+    if features.get("above_vwap") is True:
+        score += 7.0
+    if relative_volume is not None and relative_volume >= 1.2:
+        score += 7.0
+    return min(100.0, round(score, 1))
+
+
+def apply_jev_gatekeeper_rules(
+    features_df: pd.DataFrame, jev_config: Mapping[str, Any]
+) -> pd.DataFrame:
+    """Apply editable scanner thresholds to precomputed columns without I/O."""
+    if features_df.empty:
+        return features_df.copy()
+    defaults = GatekeeperConfig()
+    config = {
+        name: jev_config.get(name, getattr(defaults, name))
+        for name in GatekeeperConfig.__dataclass_fields__
+    }
+    validated = GatekeeperConfig(**config)
+    config = {
+        name: getattr(validated, name)
+        for name in GatekeeperConfig.__dataclass_fields__
+    }
+    if int(config["min_history_bars"]) < 50:
+        raise ValueError("At least 50 history bars are required.")
+
+    def numeric(name: str) -> np.ndarray:
+        if name not in features_df:
+            return np.full(len(features_df), np.nan, dtype=float)
+        return pd.to_numeric(features_df[name], errors="coerce").to_numpy(
+            dtype=float, na_value=np.nan
+        )
+
+    ltp = numeric("ltp")
+    mask = np.isfinite(ltp) & (ltp >= float(config["min_last_price"]))
+    if not config["enable_min_last_price"]:
+        mask = np.isfinite(ltp) & (ltp > 0)
+    enabled_rules = (
+        ("enable_max_spread_pct", "spread_pct", "le", "max_spread_pct"),
+        ("enable_min_daily_volume", "volume", "ge", "min_daily_volume"),
+        ("enable_min_adx_trend", "adx_14", "ge", "min_adx_trend"),
+        (
+            "enable_max_choppiness_index",
+            "choppiness_14",
+            "le",
+            "max_choppiness_index",
+        ),
+        ("enable_min_piotroski_score", "piotroski_f", "ge", "min_piotroski_score"),
+        ("enable_min_altman_z_score", "altman_z", "ge", "min_altman_z_score"),
+        (
+            "enable_max_promoter_pledge_pct",
+            "promoter_pledge_pct",
+            "le",
+            "max_promoter_pledge_pct",
+        ),
+    )
+    for enabled, column, operation, threshold in enabled_rules:
+        if not config[enabled]:
+            continue
+        values = numeric(column)
+        known = np.isfinite(values)
+        threshold_value = float(config[threshold])
+        comparison = (
+            values <= threshold_value if operation == "le" else values >= threshold_value
+        )
+        if column == "spread_pct":
+            comparison &= values >= 0
+        if column in {"piotroski_f", "altman_z", "promoter_pledge_pct"}:
+            # Unknown fundamentals remain unknown and do not become zero-valued failures.
+            mask &= ~known | comparison
+        else:
+            mask &= known & comparison
+    history = numeric("history_bars")
+    mask &= np.isfinite(history) & (history >= int(config["min_history_bars"]))
+    if "is_locked" in features_df:
+        locked = features_df["is_locked"].map(
+            lambda value: (
+                value
+                if isinstance(value, (bool, np.bool_))
+                else str(value).strip().lower() in {"1", "true", "yes"}
+            )
+        ).to_numpy(dtype=bool)
+        mask &= ~locked
+    return features_df.loc[mask].copy()

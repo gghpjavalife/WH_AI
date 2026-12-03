@@ -27,6 +27,10 @@ from .stock_context import (
 )
 from core.config import configured_value
 from core.logging import log_failure
+from services.home_holdings_cache import (
+    apply_live_jev_gatekeeper,
+    holding_cache_key,
+)
 
 _HOLDINGS_EXECUTOR = ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="holdings-research"
@@ -352,14 +356,24 @@ def _build_holding_scan_row(
         for key, source in market_keys.items()
         if source in indicators
     }
+    positive_count = assessment.get("bullish_checks")
+    try:
+        positive_count = int(positive_count) if positive_count is not None else None
+    except (TypeError, ValueError, OverflowError):
+        positive_count = None
+    evaluated_count = assessment.get("evaluated_checks")
+    try:
+        evaluated_count = int(evaluated_count) if evaluated_count is not None else None
+    except (TypeError, ValueError, OverflowError):
+        evaluated_count = None
     scanner_row.update(
         {
             "Ticker": qualified_ticker,
             "Price": _number(holding.get("LTP")),
             "Recommendation": str(research.get("signal", "Not rated")).upper(),
             "Signal_score": _number(research.get("score")),
-            "Positive_signals": int(assessment.get("bullish_checks", 0)),
-            "Total_signals": int(assessment.get("evaluated_checks", 0)),
+            "Positive_signals": positive_count,
+            "Total_signals": evaluated_count,
             "Reason": str(research.get("reason", "No research is available.")),
             "Indicator_checks": [
                 (
@@ -546,6 +560,215 @@ def _build_holding_scan_row(
     return item, config
 
 
+def _scanner_feature_research(feature_row: dict[str, Any]) -> dict[str, Any]:
+    result = apply_live_jev_gatekeeper(feature_row)
+    payload = feature_row.get("row_payload")
+    payload = payload if isinstance(payload, dict) else {}
+    features = payload.get("features")
+    features = features if isinstance(features, dict) else {}
+    technical_keys = {
+        "sma20": "sma_20",
+        "sma50": "sma_50",
+        "sma200": "sma_200",
+        "rsi14": "rsi_14",
+        "macd": "macd_line",
+        "macd_signal": "macd_signal",
+        "macd_histogram": "macd_hist",
+        "atr14": "atr_14",
+        "atr_pct": "atr_percentile",
+        "adx14": "adx_14",
+        "mfi14": "mfi_14",
+        "bollinger_lower": "bb_lower",
+        "bollinger_middle": "bb_middle",
+        "bollinger_upper": "bb_upper",
+        "bollinger_width_pct": "bb_width_pct",
+        "stochastic_k": "stoch_k",
+        "relative_volume": "rvol_20",
+    }
+    raw_indicators = {
+        target: features[source]
+        for target, source in technical_keys.items()
+        if source in features
+    }
+    positive_checks = feature_row.get("positive_checks")
+    try:
+        positive_checks = int(positive_checks)
+    except (TypeError, ValueError, OverflowError):
+        positive_checks = None
+    signal = {
+        "STRONG_BUY": "Strong Buy",
+        "BUY": "Buy",
+        "WATCH": "Hold",
+        "REJECTED": "Rejected",
+    }.get(str(result.get("signal_tier") or "").upper(), "Not rated")
+    reasons = result.get("reject_reasons") or []
+    reason = (
+        "Jev Gatekeeper passed using the current cached scanner snapshot."
+        if result["passed"]
+        else "Jev Gatekeeper: " + ", ".join(str(item) for item in reasons)
+        if reasons
+        else "Jev Gatekeeper rules did not pass this holding."
+    )
+    classification = result.get("investment_classification") or {}
+    if not isinstance(classification, dict):
+        classification = {}
+    decision = payload.get("decision")
+    decision = decision if isinstance(decision, dict) else {}
+    classification = {
+        **classification,
+        **{
+            name: decision[name]
+            for name in (
+                "pass_short",
+                "pass_long",
+                "failed_short",
+                "failed_long",
+                "missing_metrics",
+            )
+            if name in decision
+        },
+    }
+    return {
+        "signal": signal,
+        "score": result.get("score"),
+        "reason": reason,
+        "technical": {
+            "raw_indicators": raw_indicators,
+            "bullish_checks": positive_checks,
+            "evaluated_checks": 22,
+            "indicators": [],
+        },
+        "scanner": {
+            **result,
+            "investment_classification": classification,
+            "batch_id": feature_row.get("batch_id"),
+        },
+    }
+
+
+def _append_scanner_feature_details(
+    row: dict[str, Any],
+    feature_row: dict[str, Any],
+    research: dict[str, Any],
+    published_at_ist: str | None,
+) -> None:
+    scanner = research.get("scanner")
+    if not isinstance(scanner, dict):
+        return
+    indicator = row.setdefault("ind", {})
+    groups = row.setdefault("extraGroups", [])
+    details: list[tuple[str, Any]] = [
+        ("Jev Gatekeeper", "Passed" if scanner.get("passed") else "Did not pass"),
+        ("Investment horizon", scanner.get("horizon_tag")),
+        ("Positive technical checks", (
+            f"{scanner['positive_checks']}/22"
+            if scanner.get("positive_checks") is not None
+            else None
+        )),
+        ("Scanner snapshot", published_at_ist),
+    ]
+    for index, (label, value) in enumerate(details):
+        if value is None:
+            continue
+        key = f"scanner_signal_{index}"
+        indicator[key] = [str(value), "neu"]
+    groups.append(
+        [
+            "Cached scanner signal",
+            [
+                [f"scanner_signal_{index}", label]
+                for index, (label, value) in enumerate(details)
+                if value is not None
+            ],
+        ]
+    )
+
+    feature_values = scanner.get("features")
+    feature_values = feature_values if isinstance(feature_values, dict) else {}
+    if feature_values:
+        technical_items = []
+        for index, (name, value) in enumerate(feature_values.items()):
+            key = f"scanner_indicator_{index}"
+            rendered = (
+                "Unavailable"
+                if value is None
+                else "Yes"
+                if value is True
+                else "No"
+                if value is False
+                else str(value)
+            )
+            tone = "unknown" if value is None else "neu"
+            indicator[key] = [rendered, tone]
+            technical_items.append([key, name.replace("_", " ").title()])
+        if technical_items:
+            groups.append(["Cached daily technical indicators", technical_items])
+
+    classification = scanner.get("investment_classification")
+    classification = classification if isinstance(classification, dict) else {}
+    rule_items = []
+    for field, label in (
+        ("pass_short", "Short-term classification"),
+        ("pass_long", "Long-term classification"),
+        ("failed_short", "Short-term checks not met"),
+        ("failed_long", "Long-term checks not met"),
+        ("missing_metrics", "Unavailable fundamentals"),
+    ):
+        value = classification.get(field)
+        if value is None or value == []:
+            continue
+        key = f"scanner_rule_{len(rule_items)}"
+        rendered = "Yes" if value is True else "No" if value is False else ", ".join(
+            str(item) for item in value
+        ) if isinstance(value, list) else str(value)
+        indicator[key] = [rendered, "neu"]
+        rule_items.append([key, label])
+    reject_reasons = scanner.get("reject_reasons")
+    if isinstance(reject_reasons, list) and reject_reasons:
+        key = f"scanner_rule_{len(rule_items)}"
+        indicator[key] = [", ".join(str(item) for item in reject_reasons), "neu"]
+        rule_items.append([key, "Current Jev rule results"])
+    if rule_items:
+        groups.append(["Jev rule breakdown", rule_items])
+
+    enrichment = feature_row.get("stage3_enrichment")
+    if not isinstance(enrichment, dict):
+        key = "scanner_enrichment_status"
+        indicator[key] = ["Not cached", "unknown"]
+        groups.append(["Cached Stage 3 enrichment", [[key, "Availability"]]])
+        return
+    indicator["scanner_enrichment_status"] = ["Cached", "pos"]
+    enrichment_items = [["scanner_enrichment_status", "Availability"]]
+    for section, section_data in enrichment.items():
+        if not isinstance(section_data, dict):
+            continue
+        for name, value in section_data.items():
+            if value is None or isinstance(value, dict):
+                continue
+            if isinstance(value, list):
+                if name in {"recent_headlines", "headlines"}:
+                    for article in value[:5]:
+                        if not isinstance(article, dict) or not article.get("title"):
+                            continue
+                        key = f"scanner_enrichment_{len(enrichment_items)}"
+                        indicator[key] = [str(article["title"]), "neu"]
+                        enrichment_items.append(
+                            [
+                                key,
+                                f"{section.replace('_', ' ').title()} · "
+                                f"{name.replace('_', ' ').title()}",
+                            ]
+                        )
+                continue
+            key = f"scanner_enrichment_{len(enrichment_items)}"
+            indicator[key] = [str(value), "neu"]
+            enrichment_items.append(
+                [key, f"{section.replace('_', ' ').title()} · {name.replace('_', ' ').title()}"]
+            )
+    if enrichment_items:
+        groups.append(["Cached Stage 3 enrichment", enrichment_items])
+
+
 def _holding_table_columns(layout: str) -> list[list[object]]:
     equity_columns: list[list[object]] = [
         ["ticker", "Ticker", 0],
@@ -602,6 +825,8 @@ def render_stock_holdings_table(
     key: str,
     theme: str,
     layout: str = "equity",
+    scanner_features: dict[str, dict[str, Any]] | None = None,
+    scanner_published_at_ist: str | None = None,
 ) -> None:
     """Render holdings using the shared market-scanner table and detail panels."""
     cache = st.session_state.setdefault("stock_research_cache", {})
@@ -620,13 +845,24 @@ def render_stock_holdings_table(
     _collect_holding_jobs()
     jobs = st.session_state.setdefault("holding_research_jobs", {})
     connected = bool(st.session_state.get("token") and st.session_state.get("broker_state"))
+    session_scanner_hydration = scanner_features is not None and connected
     broker = str(st.session_state.get("broker_name") or "")
     analytics_available = bool(str(configured_value("UPSTOX_ANALYTICS_TOKEN", "") or "").strip()) if connected else False
     company_names = _listed_company_names(_load_indian_equity_master())
+    scanner_features = scanner_features if isinstance(scanner_features, dict) else {}
+    scanner_rows_by_index: dict[Any, dict[str, Any]] = {}
+    for index, holding in display.iterrows():
+        feature = scanner_features.get(
+            holding_cache_key(holding.to_dict(), broker)
+        )
+        if isinstance(feature, dict):
+            scanner_rows_by_index[index] = feature
     missing = {
         _ticker_value(holding.get("Ticker"))
-        for _, holding in display.iterrows()
+        for index, holding in display.iterrows()
         if _ticker_value(holding.get("Ticker"))
+        and index not in scanner_rows_by_index
+        and not session_scanner_hydration
         and not isinstance(
             cache.get(
                 f"selected_stock_research_{_ticker_value(holding.get('Ticker'))}"
@@ -641,7 +877,9 @@ def render_stock_holdings_table(
 
     identities = {
         identity for _, holding in display.iterrows()
-        if connected and (identity := holding_identity(holding, layout, broker)) is not None
+        if connected
+        and holding_cache_key(holding.to_dict(), broker) not in scanner_features
+        and (identity := holding_identity(holding, layout, broker)) is not None
     }
     now = datetime.now(timezone.utc)
     for identity in identities:
@@ -668,10 +906,16 @@ def render_stock_holdings_table(
             st.caption("Stock context is loading in the background; you can switch tabs.")
         _watch_holding_jobs()
     for _, holding in display.iterrows():
+        holding_index = holding.name
         ticker = _ticker_value(holding.get("Ticker"))
         if not ticker:
             continue
-        research = cache.get(f"selected_stock_research_{ticker}")
+        feature_row = scanner_rows_by_index.get(holding_index)
+        research = (
+            _scanner_feature_research(feature_row)
+            if feature_row is not None
+            else cache.get(f"selected_stock_research_{ticker}")
+        )
         if not isinstance(research, dict):
             research = {
                 "signal": "Not rated",
@@ -692,6 +936,10 @@ def render_stock_holdings_table(
             row["currency"] = "INR"
         entry = context_cache.get((*identity, analytics_available)) if identity else None
         append_context_to_row(row, row_config, entry[1] if entry else None)
+        if feature_row is not None:
+            _append_scanner_feature_details(
+                row, feature_row, research, scanner_published_at_ist
+            )
         payload.append(row)
         config = row_config
     if not payload:

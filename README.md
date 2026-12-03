@@ -50,16 +50,16 @@ limits; context snapshots retain their original timestamps and may be stale.
 
 ## Stage 0 market-data hydration
 
-When a universe is selected, the pipeline checks the Stage 0 server snapshot
-and its matching Turso selection cache; selections are cached in Turso for
-12 hours. No universe,
-quote, technical-screen, or enrichment data is stored in browser localStorage
-or IndexedDB. A stale or empty cache triggers a background refresh that
-downloads Upstox's compressed
+The Equity scanner is a cache-first consumer. Opening or polling the page reads
+the current producer snapshot from Turso and does not request market data.
+The page checks for a newer complete batch every 60 seconds; if no producer
+snapshot exists, it explains that the scheduled worker must publish one.
+Selections are cached in Turso for 12 hours. No universe, quote,
+technical-screen, or enrichment data is stored in browser localStorage or
+IndexedDB. The scheduled producer refreshes the Stage 0 master using Upstox's compressed
 [instrument master](https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz)
-and a five-day Yahoo Finance macro batch. Scanners prefer this cached master;
-while it is unavailable, only broker-mapped symbols are offered rather than
-issuing uncoordinated exchange-list requests.
+and a Yahoo Finance macro batch, then publishes the full NSE/BSE equity
+listing set. User-page loads do not start an exchange-list or quote refresh.
 
 The app is Streamlit rather than an HTTP API service, so bootstrap is an
 in-process background operation coordinated across sessions and server
@@ -162,34 +162,21 @@ not promise a sub-500 ms run for a 2,500-symbol universe.
 
 ### Equity scanner pipeline
 
-The Equity market scanner is the only UI surface that runs Stages 0–4. It
-keeps the universe picker, individual-stock picker, five explicit stage
-buttons, and results table visible before or after data is available. Each
-stage button includes its completion count, status, and hover help. The
-Technical screen button has an inline Jev-rules edit control.
-Buttons are green when ready, red on failure, blue when a refresh/prerequisite
-is needed, and uncolored before the stage is loaded.
+The Equity market scanner consumes complete Stage 0–3 batches published by
+the producer. It keeps the universe picker, individual-stock picker, five
+stage indicators, and results table visible before or after data is available.
+Jev rules can be edited in place; each edit re-evaluates the cached feature
+vectors locally without refetching quotes or recomputing indicators.
 
-Stage 0 refreshes the Stage 0 universe only when stale and incrementally syncs
-daily candles for the selected subset when an Upstox token is available. The
-action uses the cached Stage 0 NSE/BSE equity master, ranks/deduplicates it
-with the Stage 2 liquid-universe selector, and caps the request at 2,500
-listings. Stage 0 combines the Upstox instrument master with the active public
-BSE equity list by ISIN; selecting BSE-listed stocks automatically refreshes
-an incomplete catalog instead of failing against an older local cache. Selecting
-a universe starts Stages 0, 1, and 2 in sequence; Stage 0 runs in a background
-job and checkpoints each completed symbol. Stages 1–4 read their shared Turso
-caches by default; stale live quotes are shown while refreshing, Stage 2
-reuses matching cached decisions, and Stage 3 refreshes missing enrichment in
-the background. Stage 3 automatically enriches all stocks that pass the initial
-Stage 2 screen, with ten stocks fetched concurrently and live progress;
-concurrency is fixed at ten to protect provider rate limits. Each enrichment
-appears in the table as soon as it finishes, and stocks without displayed
-enrichment are prioritized for background work. When history sync adds candles,
-the technical screen and its dependent enrichment refresh automatically. All
-technical Stage 2 passes remain visible even when the separate investment
-horizon classification is `REJECT`. Only Stage 2-passed stocks are shown
-in the table. Expanding a stock row shows its information in category panels:
+The Modal worker refreshes Stage 0, Stage 1 quotes, daily history, fundamentals,
+Stage 2 technical features and Jev decisions, and prioritized Stage 3 context.
+Stage 2 evaluates every NSE and BSE listing independently; duplicate issuer
+listings are not dropped from the scanner snapshot. Missing quotes, history,
+fundamentals, and F&O eligibility remain unknown. Known non-F&O listings are
+tagged in Stage 0 and skip future option-chain requests. Visible table pages
+load any missing Stage 3 context asynchronously, prioritizing the current
+page. The table continues to show rejected or incomplete listings with their
+missing data explicit. Expanding a stock row shows its information in category panels:
 company/listing, live quote, all 22 technical indicators with explanations,
 Jev rules and decision, investment classification, fundamentals, options,
 analyst outlook, news, market
@@ -203,6 +190,35 @@ for comparison.
 Generated confidence scores appear immediately after ticker and assessed rows
 sort highest-confidence first. Automatic work is keyed to the selected universe
 and is not restarted on ordinary Streamlit reruns.
+
+The Modal function `refresh_equity_scanner` runs on weekdays at 6:00 PM IST.
+Deploy it with `uv sync --extra modal-worker` and
+`modal deploy src/services/equity_pipeline_modal.py`. Create the Modal secret
+`equity-pipeline-secrets` with `TURSO_PRIMARY_DB_URL`, `TURSO_AUTH_TOKEN`, and
+`UPSTOX_ANALYTICS_TOKEN`. The GitHub Actions daily workflow remains available
+as a manual fallback. Stage 4 AI thesis generation remains an explicit app
+action and performs a three-second cache-only Stage 3 readiness precheck.
+
+Scanner batches are staged in Turso before one atomic active-batch pointer
+switch; readers never see a partially written batch. The current and previous
+published batches are retained. The shared `pipeline_jobs` table records job
+ownership/status and uses the same lease mechanism as other pipeline work.
+Database timestamps are stored as readable IST strings while Python APIs
+continue to return epoch seconds.
+
+The separate GitHub Actions workflow `Keep Streamlit app warm` uses Playwright
+to visit the app without saving cookies, browser storage, or pipeline data.
+Set the repository secret `STREAMLIT_APP_URL` to enable it.
+
+The separate GitHub Actions workflow `Refresh weekly NSE and BSE enrichment`
+runs Stage 3 for every listing in the current Stage 0 NSE/BSE equity master on
+Sundays at 7:30 AM IST. It writes each listing's enrichment to the same Turso
+cache as the app and processes in bounded batches; successful records survive a
+partial failure and are reused on a rerun. Set the same
+`UPSTOX_ANALYTICS_TOKEN` used by the app as a GitHub secret: Stage 3 cache keys
+are intentionally scoped to the token identity. GitHub Actions scheduled runs
+can be delayed, and the full-universe refresh may take hours or hit provider
+rate limits.
 
 Hovering each pipeline button describes its inputs, data fetched, local
 processing, and cache/trigger behavior. The Technical screen edit control
@@ -260,17 +276,18 @@ two requests per second within this process. HTTP 429 and 5xx responses receive
 bounded retries; `Retry-After` is honored for waits of up to ten seconds, and
 longer server-directed waits are surfaced with the endpoint and retry time.
 Rate-limited cache entries expire after the provider's retry interval (minimum
-30 seconds) rather than the normal 15-minute TTL. Stage 3 reports completed and
+30 seconds) rather than the normal seven-day TTL. Stage 3 reports completed and
 recent-symbol progress and reuses the per-listing Turso cache.
 Upstox option contracts/chain and Yahoo Finance profile, analyst consensus,
-and recent headlines are loaded independently. The nearest non-expired option
-expiry is selected, and chain metrics include OI/volume PCR, max pain, ATM IV,
+and recent headlines are loaded independently. The weekly cache TTL lets the
+app reuse scheduled records instead of immediately refetching them. The nearest
+non-expired option expiry is selected, and chain metrics include OI/volume PCR, max pain, ATM IV,
 and available ATM Greeks. A listing without an active chain is marked
 `NOT_FNO`; this expected non-F&O status is explained in coverage details but
 does not by itself mark the entire enrichment stage as needing refresh. Rate
 limits and other provider failures stay explicit and require attention.
 
-Snapshots use a 15-minute default TTL and per-result Turso lease, and their
+Snapshots use a seven-day default TTL and per-result Turso lease, and their
 key includes a one-way fingerprint of the Upstox token so tokens are never
 stored and different connected accounts do not share an entitlement-specific
 snapshot. A missing Upstox token still permits Yahoo enrichment, with
