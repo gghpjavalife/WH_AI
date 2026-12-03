@@ -28,11 +28,16 @@ class CloudServiceTests(unittest.TestCase):
                     "response": {
                         "type": "execute",
                         "result": {
-                            "cols": [{"name": "name"}, {"name": "balance"}],
+                            "cols": [
+                                {"name": "name"},
+                                {"name": "balance"},
+                                {"name": "connected"},
+                            ],
                             "rows": [
                                 [
                                     {"type": "text", "value": "Ada"},
                                     {"type": "float", "value": 1250.5},
+                                    {"type": "integer", "value": "1"},
                                 ]
                             ],
                         },
@@ -57,7 +62,9 @@ class CloudServiceTests(unittest.TestCase):
                 ("tenant-1",),
             )
 
-        self.assertEqual(rows, [{"name": "Ada", "balance": 1250.5}])
+        self.assertEqual(
+            rows, [{"name": "Ada", "balance": 1250.5, "connected": 1}]
+        )
         self.assertEqual(
             post.call_args.args[0],
             "https://portfolio-example.turso.io/v2/pipeline",
