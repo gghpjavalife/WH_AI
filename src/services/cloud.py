@@ -119,6 +119,20 @@ def execute_turso_query(
                 values.append(None)
             elif cell.get("type") == "blob":
                 values.append(base64.b64decode(cell.get("base64", "")))
+            elif cell.get("type") == "integer":
+                try:
+                    values.append(int(cell["value"]))
+                except (KeyError, TypeError, ValueError, OverflowError) as error:
+                    raise RuntimeError(
+                        "Turso returned an invalid integer value."
+                    ) from error
+            elif cell.get("type") == "float":
+                try:
+                    values.append(float(cell["value"]))
+                except (KeyError, TypeError, ValueError, OverflowError) as error:
+                    raise RuntimeError(
+                        "Turso returned an invalid floating-point value."
+                    ) from error
             else:
                 values.append(cell.get("value"))
         output.append(dict(zip(names, values, strict=False)))
