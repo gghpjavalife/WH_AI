@@ -19,7 +19,8 @@ render_stock_holdings_table(pd.DataFrame([{
     "Ticker": "ABC", "Qty": 1, "Avg_Price": 100, "LTP": 101,
     "Investment": 100, "Market_Value": 101, "P&L": 1,
     "Returns_%": 1, "Allocation_%": 100,
-}]), key="example", theme="dark")
+}]), key="example", theme="dark", layout="home_equity",
+    scanner_published_at_ist="2026-12-03 21:11:29.168+05:30")
 """)
         with patch("features.equities.scan_table.show_scan_table") as table:
             app.run()
@@ -27,6 +28,7 @@ render_stock_holdings_table(pd.DataFrame([{
             self.assertEqual(len(app.button), 0)
             self.assertTrue(callable(table.call_args.kwargs["on_refresh"]))
             self.assertEqual(table.call_args.args[1]["tableKey"], "example")
+            self.assertNotIn("toolbarStatus", table.call_args.args[1])
 
     def test_refresh_clears_only_selected_research_and_all_local_context(self):
         state = {

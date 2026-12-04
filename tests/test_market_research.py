@@ -1021,9 +1021,7 @@ class MarketResearchTests(unittest.TestCase):
         self.assertFalse(
             any("Last broker sync:" in item.value for item in app.caption)
         )
-        self.assertIn(
-            "workspace_refresh_equities", {item.key for item in app.button}
-        )
+        self.assertIn("workspace_refresh_equities", {item.key for item in app.button})
         self.assertIn(
             "workspace_disconnect_equities", {item.key for item in app.button}
         )

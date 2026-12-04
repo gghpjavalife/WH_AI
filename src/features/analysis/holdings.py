@@ -608,8 +608,10 @@ def _scanner_feature_research(feature_row: dict[str, Any]) -> dict[str, Any]:
         "Jev Gatekeeper passed using the current cached scanner snapshot."
         if result["passed"]
         else "Jev Gatekeeper: " + ", ".join(str(item) for item in reasons)
-        if reasons
-        else "Jev Gatekeeper rules did not pass this holding."
+        if result["passed"] is False and reasons
+        else "Jev Gatekeeper did not pass; no rejection details were published."
+        if result["passed"] is False
+        else "Jev Gatekeeper decision is unavailable in the cached scanner row."
     )
     classification = result.get("investment_classification") or {}
     if not isinstance(classification, dict):
@@ -660,7 +662,14 @@ def _append_scanner_feature_details(
     indicator = row.setdefault("ind", {})
     groups = row.setdefault("extraGroups", [])
     details: list[tuple[str, Any]] = [
-        ("Jev Gatekeeper", "Passed" if scanner.get("passed") else "Did not pass"),
+        (
+            "Jev Gatekeeper",
+            "Passed"
+            if scanner.get("passed") is True
+            else "Did not pass"
+            if scanner.get("passed") is False
+            else "Not available",
+        ),
         ("Investment horizon", scanner.get("horizon_tag")),
         ("Positive technical checks", (
             f"{scanner['positive_checks']}/22"

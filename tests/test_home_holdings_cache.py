@@ -1,6 +1,8 @@
 import unittest
 import time
+from datetime import datetime
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -143,7 +145,7 @@ class HomeHoldingsCacheTests(unittest.TestCase):
         self.assertIn("2026-12-03 14:15:00.123+05:30", rendered)
         self.assertTrue(any(value.endswith("+05:30") for value in rendered))
 
-    def test_missing_fundamentals_remain_unknown_during_live_jev_evaluation(self):
+    def test_cached_stage2_decision_is_used_without_re_evaluating_rules(self):
         row = {
             "instrument_key": "NSE_EQ|INE001",
             "ltp": 100,
@@ -162,13 +164,114 @@ class HomeHoldingsCacheTests(unittest.TestCase):
                 "quote": {},
                 "features": {"adx_14": 22, "choppiness_14": 50},
                 "history_bars": 100,
-                "decision": {"investment_classification": {}},
+                "decision": {
+                    "passed": True,
+                    "signal_tier": "BUY",
+                    "score": 74.5,
+                    "reject_reasons": [],
+                    "investment_classification": {"pass_long": True},
+                },
             },
         }
         result = home_holdings_cache.apply_live_jev_gatekeeper(row)
         self.assertTrue(result["passed"])
+        self.assertEqual(result["signal_tier"], "BUY")
+        self.assertEqual(result["score"], 74.5)
+        self.assertEqual(result["investment_classification"], {"pass_long": True})
         self.assertIsNone(row["piotroski_f"])
         self.assertIsNone(row["altman_z"])
+
+    def test_holding_signal_and_panel_use_published_scanner_decision(self):
+        research = holdings_ui._scanner_feature_research(
+            {
+                "positive_checks": 15,
+                "horizon_tag": "SHORT + LONG",
+                "row_payload": {
+                    "features": {"adx_14": 22},
+                    "decision": {
+                        "passed": True,
+                        "signal_tier": "BUY",
+                        "score": 74.5,
+                        "reject_reasons": [],
+                        "investment_classification": {"pass_long": True},
+                    },
+                },
+            }
+        )
+
+        self.assertEqual(research["signal"], "Buy")
+        self.assertTrue(research["scanner"]["passed"])
+        self.assertEqual(research["scanner"]["score"], 74.5)
+        self.assertEqual(
+            research["scanner"]["investment_classification"]["pass_long"], True
+        )
+
+    def test_missing_cached_stage2_decision_is_not_shown_as_rejected(self):
+        result = home_holdings_cache.apply_live_jev_gatekeeper(
+            {"row_payload": {"decision": {}}}
+        )
+
+        self.assertIsNone(result["passed"])
+        self.assertIsNone(result["signal_tier"])
+
+    def test_home_signal_uses_current_market_scanner_rules(self):
+        from dataclasses import asdict
+
+        from features.equities.pipeline import GatekeeperConfig
+        from features.home import workspace
+
+        feature = {
+            "instrument_key": "NSE_EQ|ABC",
+            "ticker": "ABC",
+            "exchange": "NSE",
+            "ltp": 10,
+            "spread_pct": 0.1,
+            "volume": 100_000,
+            "turnover_20d": 10_000_000,
+            "adx_14": 25,
+            "choppiness_14": 50,
+            "row_payload": {
+                "instrument": {"symbol": "ABC", "segment": "NSE_EQ"},
+                "quote": {
+                    "last_price": 10,
+                    "volume": 100_000,
+                    "bid_ask_spread_pct": 0.1,
+                },
+                "features": {
+                    "last_price": 10,
+                    "sma_50": 9,
+                    "sma_200": 8,
+                    "adx_14": 25,
+                    "choppiness_14": 50,
+                },
+                "fundamentals": {},
+                "history_bars": 260,
+                "decision": {
+                    "passed": False,
+                    "signal_tier": "REJECTED",
+                    "score": 50,
+                    "reject_reasons": ["PENNY_PRICE<20.0"],
+                },
+            },
+        }
+        config = asdict(GatekeeperConfig())
+        config["enable_min_last_price"] = False
+        state = {
+            "_equity_pipeline_state": {
+                "equities": {"gatekeeper_config": config, "market_regime": {}}
+            }
+        }
+        features = {"NSE_EQ|ABC": feature}
+
+        with patch.object(workspace.st, "session_state", state):
+            workspace._apply_current_scanner_decisions(features, "batch-1")
+
+        result = home_holdings_cache.apply_live_jev_gatekeeper(feature)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["signal_tier"], "BUY")
+        self.assertEqual(
+            feature["row_payload"]["decision"]["signal_tier"], "REJECTED"
+        )
 
     def test_home_signals_reload_only_when_batch_or_holdings_change(self):
         from features.home import workspace
@@ -186,7 +289,14 @@ class HomeHoldingsCacheTests(unittest.TestCase):
                 patch.object(
                     workspace,
                     "load_scanner_features_for_holdings",
-                    return_value={"NSE:ABC": {"batch_id": "batch-1"}},
+                    return_value={
+                        "NSE:ABC": {
+                            "batch_id": "batch-1",
+                            "row_payload": {
+                                "quote": {"timestamp": "2026-12-03T15:29:00+05:30"}
+                            },
+                        }
+                    },
                 ) as load:
             workspace.sync_home_holdings_scanner_cache(
                 holdings, pd.DataFrame()
@@ -194,11 +304,32 @@ class HomeHoldingsCacheTests(unittest.TestCase):
             workspace.sync_home_holdings_scanner_cache(
                 holdings, pd.DataFrame()
             )
+            workspace.st.caption.assert_not_called()
             self.assertEqual(load.call_count, 1)
             self.assertEqual(state["home_scanner_batch_id"], "batch-1")
             self.assertEqual(
                 state["home_scanner_published_at_ist"],
                 "2026-12-03 14:15:00.000+05:30",
+            )
+            self.assertEqual(
+                state["home_scanner_market_data_at"],
+                datetime(2026, 12, 3, 15, 29, tzinfo=ZoneInfo("Asia/Kolkata")),
+            )
+
+            updated_meta = {
+                **meta,
+                "published_at_ist": "2026-12-03 14:16:00.000+05:30",
+            }
+            with patch.object(
+                workspace, "read_equity_scanner_meta", return_value=updated_meta
+            ):
+                workspace.sync_home_holdings_scanner_cache(
+                    holdings, pd.DataFrame()
+                )
+            self.assertEqual(load.call_count, 1)
+            self.assertEqual(
+                state["home_scanner_published_at_ist"],
+                "2026-12-03 14:16:00.000+05:30",
             )
 
             changed_meta = {**meta, "active_batch_id": "batch-2"}
@@ -209,6 +340,39 @@ class HomeHoldingsCacheTests(unittest.TestCase):
                     holdings, pd.DataFrame()
                 )
             self.assertEqual(load.call_count, 2)
+
+    def test_market_data_timestamp_uses_latest_quote_time_not_batch_time(self):
+        from features.home.workspace import (
+            _market_data_refresh_label,
+            _scanner_quote_updated_at,
+        )
+
+        updated_at = _scanner_quote_updated_at(
+            {
+                "NSE:ABC": {
+                    "row_payload": {
+                        "quote": {"timestamp": "2026-12-03T15:29:00+05:30"}
+                    }
+                },
+                "BSE:XYZ": {
+                    "row_payload": {
+                        "quote": {"last_trade_time": 1796292000000}
+                    }
+                },
+                "NSE:BAD": {
+                    "row_payload": {"quote": {"timestamp": "not-a-timestamp"}}
+                },
+            }
+        )
+        self.assertEqual(
+            updated_at,
+            datetime.fromtimestamp(1796292000, ZoneInfo("Asia/Kolkata")),
+        )
+        self.assertEqual(
+            _market_data_refresh_label(updated_at),
+            "Market data updated · 03 Dec 2026, 15:30 IST",
+        )
+        self.assertIsNone(_market_data_refresh_label(None))
 
 
 if __name__ == "__main__":
