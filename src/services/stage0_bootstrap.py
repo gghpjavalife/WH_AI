@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -67,6 +68,21 @@ _memory_records_lock = threading.RLock()
 _bootstrap_memory_lease: tuple[str, float] | None = None
 _fundamentals_priority: dict[str, int] = {}
 _fundamentals_priority_lock = threading.Lock()
+_ISIN_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+
+
+def canonical_equity_instrument_key(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    key = value.strip().upper().replace(":", "|")
+    parts = key.split("|")
+    if (
+        len(parts) != 2
+        or parts[0] not in {"NSE_EQ", "BSE_EQ"}
+        or not _ISIN_PATTERN.fullmatch(parts[1])
+    ):
+        return None
+    return key
 
 
 def _read_record(key: str) -> dict[str, Any] | None:
@@ -335,7 +351,8 @@ def fetch_upstox_universe(
             continue
         instrument_key = row.get("instrument_key")
         trading_symbol = row.get("trading_symbol")
-        if not isinstance(instrument_key, str) or not instrument_key.strip():
+        canonical_key = canonical_equity_instrument_key(instrument_key)
+        if canonical_key is None or canonical_key.split("|", 1)[0] != segment:
             continue
         if not isinstance(trading_symbol, str) or not trading_symbol.strip():
             continue
@@ -349,7 +366,7 @@ def fetch_upstox_universe(
                 "name": str(row.get("name") or trading_symbol).strip(),
                 "isin": str(row.get("isin") or "").strip().upper(),
                 "segment": segment,
-                "instrument_key": instrument_key.strip(),
+                "instrument_key": canonical_key,
                 "exchange_token": str(row.get("exchange_token") or ""),
                 "lot_size": row.get("lot_size"),
                 "tick_size": row.get("tick_size"),
@@ -370,14 +387,24 @@ def _augment_bse_listings(
     bse_master: pd.DataFrame,
 ) -> list[dict[str, Any]]:
     """Include active BSE equities absent from the broker instrument master."""
+    valid_universe = []
+    for item in universe:
+        if not isinstance(item, dict):
+            continue
+        segment = str(item.get("segment") or "").strip().upper()
+        key = canonical_equity_instrument_key(
+            item.get("instrument_key") or item.get("key")
+        )
+        if key is not None and key.split("|", 1)[0] == segment:
+            valid_universe.append({**item, "instrument_key": key})
     known_bse_isins = {
         str(item.get("isin") or "").strip().upper()
-        for item in universe
+        for item in valid_universe
         if str(item.get("segment") or "").strip().upper() == "BSE_EQ"
     }
     known_bse_keys = {
         str(item.get("instrument_key") or "").strip().upper()
-        for item in universe
+        for item in valid_universe
         if str(item.get("segment") or "").strip().upper() == "BSE_EQ"
     }
     additions = []
@@ -387,7 +414,11 @@ def _augment_bse_listings(
         isin = str(row.get("ISIN") or "").strip().upper()
         ticker = str(row.get("Ticker") or row.get("Symbol") or "").strip().upper()
         ticker = ticker.removesuffix(".BO")
-        if not isin or not ticker or ticker in {"NAN", "NONE"}:
+        if (
+            not _ISIN_PATTERN.fullmatch(isin)
+            or not ticker
+            or ticker in {"NAN", "NONE"}
+        ):
             continue
         instrument_key = f"BSE_EQ|{isin}"
         if isin in known_bse_isins or instrument_key in known_bse_keys:
@@ -395,7 +426,7 @@ def _augment_bse_listings(
         isin_fno = any(
             str(item.get("isin") or "").strip().upper() == isin
             and item.get("is_fno") is True
-            for item in universe
+            for item in valid_universe
         )
         additions.append(
             {
@@ -414,7 +445,7 @@ def _augment_bse_listings(
         )
         known_bse_isins.add(isin)
         known_bse_keys.add(instrument_key)
-    return [*universe, *additions]
+    return [*valid_universe, *additions]
 
 
 def _download_macro() -> dict[str, dict[str, Any]]:
