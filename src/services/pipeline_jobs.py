@@ -11,7 +11,6 @@ import time
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
-import math
 
 import pandas as pd
 
@@ -22,14 +21,16 @@ from services.stage0_bootstrap import (
     read_stage0_cache,
     refresh_fundamentals_for_symbols,
     request_stage0_refresh,
-    stage0_cache_is_fresh,
 )
 from services.stage1_live_pulse import get_stage1_pulse_cached
 from services.stage2_feature_gatekeeper import (
     GatekeeperConfig,
     compute_stage2_features,
 )
-from services.stage3_lazy_enrichment import get_stage3_enrichment_cached
+from services.stage3_lazy_enrichment import (
+    get_stage3_enrichment_cached,
+    load_cached_stage3_enrichment,
+)
 from services.stage_cache import (
     acquire_pipeline_job,
     finish_pipeline_job,
@@ -86,13 +87,13 @@ def _access_token() -> str:
 
 def _load_universe() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     snapshot = read_stage0_cache()
-    if not stage0_cache_is_fresh(snapshot):
+    if not isinstance(snapshot, dict) or not snapshot.get("universe"):
         future = request_stage0_refresh(force=True, hydrate_fundamentals=False)
         if future is not None:
             future.result()
         snapshot = read_stage0_cache()
-    if not stage0_cache_is_fresh(snapshot):
-        raise RuntimeError("A fresh Stage 0 NSE/BSE catalog is unavailable.")
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("universe"), list):
+        raise RuntimeError("The Stage 0 NSE/BSE catalog is unavailable.")
     instruments = []
     seen = set()
     for source in snapshot["universe"]:
@@ -118,9 +119,16 @@ def _load_universe() -> tuple[list[dict[str, Any]], dict[str, Any]]:
 def execute_stage0_and_fundamentals_job() -> int:
     """Refresh Stage 0 and queue missing/stale fundamentals."""
     def run() -> int:
-        future = request_stage0_refresh(force=True, hydrate_fundamentals=False)
-        if future is not None:
-            future.result()
+        try:
+            future = request_stage0_refresh(force=True, hydrate_fundamentals=False)
+            if future is not None:
+                future.result()
+        except Exception:
+            if not isinstance(read_stage0_cache(), dict):
+                raise
+            _LOGGER.exception(
+                "Scheduled Stage 0 refresh failed; retaining the persisted catalog."
+            )
         instruments, _snapshot = _load_universe()
         symbols = list(
             dict.fromkeys(
@@ -183,7 +191,10 @@ def execute_full_universe_stage1_stage2_job() -> str:
         token = _access_token()
         keys = [item["instrument_key"] for item in instruments]
         pulse = get_stage1_pulse_cached(
-            instrument_keys=keys, access_token=token, session_state={}
+            instrument_keys=keys,
+            access_token=token,
+            session_state={},
+            force_refresh=True,
         )
         quotes = pulse.get("quotes")
         if not isinstance(quotes, dict):
@@ -272,6 +283,30 @@ def execute_priority_stage3_job() -> dict[str, int]:
                 and _number(row.get("adx_14")) >= 14
             )
         ]
+        cache_listings = [
+            {
+                "instrument_key": str(row["instrument_key"]),
+                "symbol": str(row["ticker"]),
+                "exchange": str(row.get("exchange") or "NSE").upper(),
+            }
+            for row in selected
+        ]
+        cached_enrichment = load_cached_stage3_enrichment(cache_listings, token)
+        selected = [
+            row
+            for row in selected
+            if not cached_enrichment.get(str(row["instrument_key"]), {}).get(
+                "cache_fresh", False
+            )
+        ]
+        selected.sort(
+            key=lambda row: float(
+                cached_enrichment.get(str(row["instrument_key"]), {}).get(
+                    "fetched_at", 0
+                )
+                or 0
+            )
+        )
         completed = errors = 0
 
         def enrich(row: dict[str, Any]) -> None:
@@ -281,6 +316,7 @@ def execute_priority_stage3_job() -> dict[str, int]:
                 symbol=str(row["ticker"]),
                 access_token=token,
                 exchange=exchange,
+                force_refresh=True,
                 spot_price=_number(row.get("ltp")),
                 is_fno_eligible=_number(row.get("is_fno")) == 1,
             )

@@ -398,15 +398,13 @@ def get_stage1_pulse_cached(
     *,
     session_state: MutableMapping[str, Any] | None = None,
     stale_while_revalidate: bool = False,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Return a fresh database/session snapshot or fetch a new live pulse."""
+    """Return the latest persisted pulse, or force a producer-side refresh."""
     if ttl_seconds < 0:
         raise ValueError("Cache TTL must be nonnegative.")
     cache_key, keys = _cache_key(instrument_keys)
     market_open = is_indian_market_open()
-    effective_ttl = (
-        ttl_seconds if market_open else max(ttl_seconds, MARKET_CLOSED_TTL_SECONDS)
-    )
     state = _session_state(session_state)
     session_key = f"_stage1_live_pulse_{cache_key}"
 
@@ -418,58 +416,42 @@ def get_stage1_pulse_cached(
             "quotes": {},
         }
 
-    if state is not None:
-        session_snapshot = state.get(session_key)
-        if isinstance(session_snapshot, dict) and _snapshot_is_fresh(
-            session_snapshot, effective_ttl
-        ):
-            return {
-                "source": "SESSION_CACHE",
-                "fetched_at": session_snapshot["fetched_at"],
-                "market_open": market_open,
-                "quotes": session_snapshot["quotes"],
-            }
-
     turso_snapshot = read_stage_cache("live_pulse", cache_key)
-    if turso_snapshot is not None:
+    if not force_refresh and turso_snapshot is not None:
         fetched_at = float(turso_snapshot["fetched_at"])
         quotes = turso_snapshot["payload"].get("quotes")
-        if (
-            0 <= time.time() - fetched_at < effective_ttl
-            and isinstance(quotes, dict)
-        ):
+        if _snapshot_is_not_future(
+            {"fetched_at": fetched_at}
+        ) and isinstance(quotes, dict):
             snapshot = {"fetched_at": fetched_at, "quotes": quotes}
             if state is not None:
                 state[session_key] = snapshot
             return {
-                "source": "TURSO_CACHE",
+                "source": (
+                    "TURSO_CACHE"
+                    if _snapshot_is_fresh({"fetched_at": fetched_at}, ttl_seconds)
+                    else "STALE_CACHE"
+                ),
                 "fetched_at": fetched_at,
                 "market_open": market_open,
                 "quotes": quotes,
+                "refresh_required": False,
             }
 
     cached = _read_snapshot(db_path, cache_key)
-    if _snapshot_is_fresh(cached, effective_ttl):
-        if state is not None and cached is not None:
+    if not force_refresh and _snapshot_is_not_future(cached):
+        if state is not None:
             state[session_key] = cached
         return {
-            "source": "CACHE",
+            "source": (
+                "CACHE"
+                if _snapshot_is_fresh(cached, ttl_seconds)
+                else "STALE_CACHE"
+            ),
             "fetched_at": cached["fetched_at"],
             "market_open": market_open,
             "quotes": cached["quotes"],
-        }
-
-    if (
-        stale_while_revalidate
-        and _snapshot_is_not_future(cached)
-        and isinstance(cached.get("quotes"), dict)
-    ):
-        return {
-            "source": "STALE_CACHE",
-            "fetched_at": cached["fetched_at"],
-            "market_open": market_open,
-            "quotes": cached["quotes"],
-            "refresh_required": True,
+            "refresh_required": False,
         }
 
     owner = _acquire_lease(db_path, cache_key)
@@ -477,14 +459,19 @@ def get_stage1_pulse_cached(
         deadline = time.monotonic() + LEASE_WAIT_SECONDS
         while time.monotonic() < deadline:
             cached = _read_snapshot(db_path, cache_key)
-            if _snapshot_is_fresh(cached, effective_ttl):
+            if not force_refresh and _snapshot_is_not_future(cached):
                 if state is not None and cached is not None:
                     state[session_key] = cached
                 return {
-                    "source": "CACHE",
+                    "source": (
+                        "CACHE"
+                        if _snapshot_is_fresh(cached, ttl_seconds)
+                        else "STALE_CACHE"
+                    ),
                     "fetched_at": cached["fetched_at"],
                     "market_open": market_open,
                     "quotes": cached["quotes"],
+                    "refresh_required": False,
                 }
             owner = _acquire_lease(db_path, cache_key)
             if owner is not None:
@@ -506,7 +493,8 @@ def get_stage1_pulse_cached(
             quotes = asyncio.run(fetch_live_market_pulse(keys, access_token))
         except (RuntimeError, ValueError) as error:
             if (
-                not market_open
+                not force_refresh
+                and not market_open
                 and cached is not None
                 and _snapshot_is_not_future(cached)
             ):

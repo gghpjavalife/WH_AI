@@ -8,7 +8,6 @@ from uuid import uuid4
 from services.stage0_bootstrap import (
     read_stage0_cache,
     request_stage0_refresh,
-    stage0_cache_is_fresh,
 )
 from services.stage0_history_sync import sync_daily_history_sync
 from services.stage_cache import acquire_pipeline_job, finish_pipeline_job
@@ -20,13 +19,13 @@ def run_history_backfill() -> dict[str, int]:
     if not token:
         raise RuntimeError("UPSTOX_ANALYTICS_TOKEN is required for history backfill.")
     snapshot = read_stage0_cache()
-    if not stage0_cache_is_fresh(snapshot):
+    if not isinstance(snapshot, dict) or not snapshot.get("universe"):
         future = request_stage0_refresh(force=True, hydrate_fundamentals=False)
         if future is not None:
             future.result()
         snapshot = read_stage0_cache()
-    if not stage0_cache_is_fresh(snapshot):
-        raise RuntimeError("A fresh Stage 0 catalog is required for history backfill.")
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("universe"), list):
+        raise RuntimeError("The Stage 0 catalog is unavailable for history backfill.")
     keys = list(
         dict.fromkeys(
             str(item.get("instrument_key") or item.get("key") or "")

@@ -1,8 +1,10 @@
 import unittest
+import time
 from unittest.mock import patch
 
 import pandas as pd
 
+from features.analysis import holdings as holdings_ui
 from services import home_holdings_cache
 
 
@@ -77,6 +79,69 @@ class HomeHoldingsCacheTests(unittest.TestCase):
                 ),
                 {},
             )
+
+    def test_matched_enrichment_older_than_seven_days_remains_available(self):
+        row = _feature_row()
+        token = "analytics-token"
+        cache_key = home_holdings_cache._cache_key(
+            row["instrument_key"], row["ticker"], row["exchange"], token
+        )
+        fetched_at = time.time() - 8 * 24 * 60 * 60
+        with (
+            patch.object(home_holdings_cache, "turso_is_configured", return_value=True),
+            patch.object(
+                home_holdings_cache,
+                "configured_value",
+                return_value=token,
+            ),
+            patch.object(
+                home_holdings_cache,
+                "execute_turso_query",
+                return_value=[
+                    {
+                        "enrichment_key": cache_key,
+                        "enrichment_json": '{"news_and_consensus":{"status":"PERSISTED"}}',
+                        "fetched_at": fetched_at,
+                    }
+                ],
+            ),
+        ):
+            result = home_holdings_cache._load_enrichment([row])
+
+        enrichment = result["NSE_EQ|INE001"]
+        self.assertEqual(enrichment["fetched_at"], fetched_at)
+        self.assertEqual(
+            enrichment["news_and_consensus"]["status"], "PERSISTED"
+        )
+
+    def test_matched_holding_details_show_persisted_feature_and_enrichment_times(self):
+        fetched_at = time.time() - 8 * 24 * 60 * 60
+        feature = {
+            **_feature_row(),
+            "updated_at": "2026-12-03 14:15:00.123+05:30",
+            "stage3_enrichment": {
+                "fetched_at": fetched_at,
+                "news_and_consensus": {"status": "PERSISTED"},
+            },
+        }
+        row = {}
+        research = {
+            "scanner": {
+                "passed": True,
+                "horizon_tag": "LONG-TERM",
+                "positive_checks": 12,
+                "features": {},
+                "investment_classification": {},
+            }
+        }
+
+        holdings_ui._append_scanner_feature_details(
+            row, feature, research, "2026-12-03 14:15:00.123+05:30"
+        )
+
+        rendered = [value[0] for value in row["ind"].values()]
+        self.assertIn("2026-12-03 14:15:00.123+05:30", rendered)
+        self.assertTrue(any(value.endswith("+05:30") for value in rendered))
 
     def test_missing_fundamentals_remain_unknown_during_live_jev_evaluation(self):
         row = {

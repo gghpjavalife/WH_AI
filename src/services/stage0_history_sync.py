@@ -637,5 +637,7 @@ def load_cached_history_frames(
                 columns=["open", "high", "low", "close", "volume"],
             )
             frame.attrs["_normalized_ohlcv"] = True
+            if record.get("updated_at") is not None:
+                frame.attrs["updated_at"] = record["updated_at"]
             result[key] = frame
     return result

@@ -206,9 +206,10 @@ ownership/status and uses the same lease mechanism as other pipeline work.
 Database timestamps are stored as readable IST strings while Python APIs
 continue to return epoch seconds.
 
-The separate GitHub Actions workflow `Keep Streamlit app warm` uses Playwright
-to visit the app without saving cookies, browser storage, or pipeline data.
-Set the repository secret `STREAMLIT_APP_URL` to enable it.
+The GitHub Actions workflow `keep_streamlit_awake.yml` (`Keep Streamlit
+Community Cloud awake`) uses Playwright to visit the app every six hours
+without saving cookies, browser storage, or pipeline data. Set the repository
+secret `STREAMLIT_APP_URL` to enable it.
 
 The separate GitHub Actions workflow `Refresh weekly NSE and BSE enrichment`
 runs Stage 3 for every listing in the current Stage 0 NSE/BSE equity master on

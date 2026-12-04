@@ -100,14 +100,14 @@ def test_firewall_blocks_missing_quote_circuit_lock_gate_rejection_and_default_s
             stage2_decision={"passed": False, "reject_reasons": ["LOW_VOLUME"]},
             **{key: value for key, value in base.items() if key != "stage2_decision"},
         )
-    with pytest.raises(JevFirewallError, match="stale"):
-        build_governed_ai_payload(
-            stage1_quote={"last_price": 2500, "timestamp": NOW - 901},
-            **base,
-        )
+    stale_context = build_governed_ai_payload(
+        stage1_quote={"last_price": 2500, "timestamp": NOW - 901},
+        **base,
+    )
+    assert stale_context.data_staleness_seconds["stage1_quote_age_s"] == 901
+    assert any("STAGE1_QUOTE_STALE" in item for item in stale_context.missing_data_caveats)
     stale_context = build_governed_ai_payload(
         stage1_quote={"last_price": 2500, "timestamp": NOW - 2044},
-        allow_stale_quote=True,
         **base,
     )
     assert stale_context.data_staleness_seconds["stage1_quote_age_s"] == 2044
@@ -184,7 +184,7 @@ def test_payload_includes_compact_final_screened_candidate_cohort():
     assert "screened_candidates" in context.model_dump_json(exclude_none=True)
 
 
-def test_firewall_rejects_mismatched_instrument_and_stale_enrichment():
+def test_firewall_rejects_mismatched_instrument_and_caveats_stale_enrichment():
     with pytest.raises(JevFirewallError, match="valid equity instrument key"):
         build_governed_ai_payload(
             instrument_key="NSE_FO|INE002A01018",
@@ -195,18 +195,25 @@ def test_firewall_rejects_mismatched_instrument_and_stale_enrichment():
             stage2_decision={"passed": True},
             now_epoch=NOW,
         )
-    with pytest.raises(JevFirewallError, match="Stage 3 enrichment is stale"):
-        build_governed_ai_payload(
-            instrument_key=KEY,
-            symbol="RELIANCE",
-            exchange="NSE",
-            stage0_macro={},
-            stage1_quote={"last_price": 2500, "timestamp": NOW},
-            stage2_decision={"passed": True},
-            stage3_enrichment={"fetched_at": NOW - 60},
-            now_epoch=NOW,
-            max_enrichment_age_seconds=30,
-        )
+    context = build_governed_ai_payload(
+        instrument_key=KEY,
+        symbol="RELIANCE",
+        exchange="NSE",
+        stage0_macro={},
+        stage1_quote={"last_price": 2500, "timestamp": NOW},
+        stage2_decision={"passed": True},
+        stage3_enrichment={"fetched_at": NOW - 8 * 24 * 60 * 60},
+        now_epoch=NOW,
+        max_enrichment_age_seconds=30,
+    )
+    assert context.data_staleness_seconds["stage3_enrichment_age_s"] == 8 * 24 * 60 * 60
+    assert any(
+        "STAGE3_ENRICHMENT_STALE" in item for item in context.missing_data_caveats
+    )
+
+
+def test_stage4_thesis_cache_ttl_remains_fifteen_minutes():
+    assert stage4.DEFAULT_TTL_SECONDS == 15 * 60
 
 
 def test_sanitizer_clamps_confidence_and_enforces_bullish_and_bearish_geometry():

@@ -564,9 +564,8 @@ def test_missing_bse_catalog_does_not_start_market_data_refresh_on_load(selectio
     }
     with (
         patch.object(pipeline, "read_equity_scanner_meta", return_value=None),
-        patch.object(pipeline, "read_equity_scanner_snapshot", return_value=None),
+        patch.object(pipeline, "read_equity_scanner_snapshot", return_value=None        ),
         patch.object(pipeline, "read_stage0_cache", return_value=snapshot),
-        patch.object(pipeline, "stage0_cache_is_fresh", return_value=True),
         patch.object(pipeline, "request_stage0_refresh") as request,
         patch("features.equities.scan_table.show_scan_table"),
         patch.object(pipeline, "_advance_automatic_stages"),
@@ -581,51 +580,24 @@ def test_missing_bse_catalog_does_not_start_market_data_refresh_on_load(selectio
     assert "BSE listings" in state["messages"][0]
 
 
-def test_stage0_refreshes_a_fresh_cache_when_selected_bse_ticker_is_missing():
-    refreshed_universe = [
-        {
-            "symbol": "ABC.BO",
-            "trading_symbol": "ABC",
-            "name": "ABC Limited",
-            "isin": "INABC",
-            "segment": "BSE_EQ",
-            "instrument_type": "EQ",
-            "instrument_key": "BSE_EQ|INABC",
-        }
-    ]
+def test_stage0_does_not_refresh_nonempty_catalog_for_missing_bse_listing():
     initial = {"universe": _UNIVERSE, "macro": {}, "updated_at": time.time()}
-    refreshed = {
-        "universe": refreshed_universe,
-        "macro": {},
-        "updated_at": time.time(),
-    }
-    completed_refresh = Future()
-    completed_refresh.set_result(None)
     with (
-        patch.object(
-            pipeline,
-            "read_stage0_cache",
-            side_effect=[initial, refreshed],
-        ),
+        patch.object(pipeline, "read_stage0_cache", return_value=initial),
         patch.object(pipeline, "read_stage_cache", return_value=None),
-        patch.object(pipeline, "write_stage_cache"),
-        patch.object(pipeline, "stage0_cache_is_fresh", return_value=True),
         patch.object(
             pipeline,
             "request_stage0_refresh",
-            return_value=completed_refresh,
         ) as request,
     ):
-        result = pipeline._stage0_prepare(["ABC.BO"])
+        with pytest.raises(RuntimeError, match="persisted Stage 0 master"):
+            pipeline._stage0_prepare(["ABC.BO"])
 
-    request.assert_called_once_with(force=True)
-    assert [item["instrument_key"] for item in result["instruments"]] == [
-        "BSE_EQ|INABC"
-    ]
+    request.assert_not_called()
 
 
 def test_stage0_reads_matching_turso_universe_without_blocking_on_history():
-    fetched_at = time.time()
+    fetched_at = time.time() - 3 * 24 * 60 * 60
     cached = {
         "payload": {
             "server_epoch": int(fetched_at),
@@ -647,6 +619,7 @@ def test_stage0_reads_matching_turso_universe_without_blocking_on_history():
     sync.assert_not_called()
     assert result["instruments"] == _UNIVERSE
     assert result["snapshot"]["macro"]["^NSEI"]["close"] == 100
+    assert result["snapshot"]["updated_at"] == fetched_at
 
 
 @pytest.mark.parametrize("synced_count", (0, 1))
@@ -713,7 +686,7 @@ def test_stage_timestamp_comes_only_from_turso_data():
         pipeline._record_stage_db_timestamp(state, 2, 1_795_873_800.0)
 
     assert pipeline._stage_updated_label(state, 2).startswith("DB · ")
-    assert pipeline._stage_updated_label(state, 2).endswith(" IST")
+    assert pipeline._stage_updated_label(state, 2).endswith("+05:30")
     assert pipeline._stage_updated_label(state, 0) == "No database timestamp"
 
 
@@ -1081,17 +1054,53 @@ def test_completed_live_pulse_stays_green_while_technical_screen_runs():
     assert pipeline._stage_display_status(state, 2) == "running"
 
 
-def test_stale_live_pulse_remains_refresh_required_during_technical_screen():
+def test_stage3_count_includes_only_enriched_stage2_passes():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+
+    state = pipeline._new_pipeline_state("universe")
+    state["stage2_decisions"] = {
+        "NSE_EQ|PASS": GatekeeperDecision(
+            instrument_key="NSE_EQ|PASS",
+            symbol="PASS",
+            passed=True,
+            signal_tier="BUY",
+            score=80,
+            features={"last_price": 123.0},
+        ),
+        "NSE_EQ|REJECT": GatekeeperDecision(
+            instrument_key="NSE_EQ|REJECT",
+            symbol="REJECT",
+            passed=False,
+            signal_tier="REJECTED",
+            score=0,
+            features={},
+        ),
+    }
+    state["stage3_results"] = {
+        "NSE_EQ|PASS": {"news_and_consensus": {"status": "OK"}},
+        "NSE_EQ|REJECT": {"news_and_consensus": {"status": "OK"}},
+    }
+
+    assert pipeline._stage_counts(
+        state,
+        [
+            {"instrument_key": "NSE_EQ|PASS"},
+            {"instrument_key": "NSE_EQ|REJECT"},
+        ],
+    )[3] == 1
+
+
+def test_stale_live_pulse_remains_usable_during_technical_screen():
     state = pipeline._new_pipeline_state("universe")
     state["stage1_result"] = {
         "source": "STALE_CACHE",
         "quotes": {"NSE_EQ|ABC": {}},
     }
     state["stage2_attempted"] = True
-    state["statuses"][1] = "refresh_required"
-    state["statuses"][2] = "running"
+    state["statuses"][1] = "success"
+    state["statuses"][2] = "success"
 
-    assert pipeline._stage_display_status(state, 1) == "refresh_required"
+    assert pipeline._stage_display_status(state, 1) == "success"
 
 
 def test_stage2_coverage_explains_missing_history_without_blame_on_quotes():
@@ -1326,16 +1335,20 @@ def test_snapshot_hydration_does_not_claim_visible_enrichment_is_running():
         score=80,
         features={"last_price": 123.0},
     )
-    with patch.object(
-        pipeline,
-        "_scanner_snapshot_table_rows",
-        return_value=(
-            [],
-            {"NSE_EQ|ABC": decision},
-            {},
-            {},
-            [],
+    with (
+        patch.object(
+            pipeline,
+            "_scanner_snapshot_table_rows",
+            return_value=(
+                [],
+                {"NSE_EQ|ABC": decision},
+                {},
+                {},
+                [],
+            ),
         ),
+        patch.object(pipeline, "_token", return_value="token"),
+        patch.object(pipeline, "load_cached_stage3_enrichment", return_value={}),
     ):
         pipeline._hydrate_scanner_snapshot(
             state,
@@ -1347,8 +1360,67 @@ def test_snapshot_hydration_does_not_claim_visible_enrichment_is_running():
 
     assert state["statuses"][3] == "refresh_required"
     assert state["messages"][3] == (
-        "Enrichment cache is checked for visible rows; "
-        "available results appear there."
+        "Loaded cached enrichment for 0 of 1 stocks; missing data loads when visible."
+    )
+
+
+def test_snapshot_hydration_bulk_loads_and_maps_persisted_enrichment():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+
+    state = pipeline._new_pipeline_state("universe")
+    decision = GatekeeperDecision(
+        instrument_key="NSE_EQ|ABC",
+        symbol="ABC",
+        passed=True,
+        signal_tier="BUY",
+        score=80,
+        features={"last_price": 123.0},
+    )
+    rejected = GatekeeperDecision(
+        instrument_key="NSE_EQ|REJECT",
+        symbol="REJECT",
+        passed=False,
+        signal_tier="REJECTED",
+        score=0,
+        features={},
+    )
+    cached = {
+        "NSE_EQ|ABC": {
+            "instrument_key": "NSE_EQ|ABC",
+            "fetched_at": time.time(),
+            "news_and_consensus": {"status": "PERSISTED"},
+        }
+    }
+    with (
+        patch.object(
+            pipeline,
+            "_scanner_snapshot_table_rows",
+            return_value=(
+                [],
+                {"NSE_EQ|ABC": decision, "NSE_EQ|REJECT": rejected},
+                {},
+                {},
+                [],
+            ),
+        ),
+        patch.object(pipeline, "_token", return_value="token"),
+        patch.object(
+            pipeline, "load_cached_stage3_enrichment", return_value=cached
+        ) as bulk_load,
+    ):
+        pipeline._hydrate_scanner_snapshot(
+            state,
+            {"batch_id": "batch-1", "published_at": time.time(), "rows": []},
+            _UNIVERSE,
+            None,
+            [],
+        )
+
+    assert state["stage3_results"] == cached
+    assert state["statuses"][3] == "success"
+    bulk_load.assert_called_once_with(
+        [{"instrument_key": "NSE_EQ|ABC", "symbol": "ABC", "exchange": "NSE"}],
+        "token",
     )
 
 

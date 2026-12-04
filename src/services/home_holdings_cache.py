@@ -20,9 +20,6 @@ from services.stage2_feature_gatekeeper import (
 from services.stage_cache import _timestamp_from_db, read_equity_scanner_meta
 from services.stage3_lazy_enrichment import _cache_key
 
-_ENRICHMENT_TTL_SECONDS = 7 * 24 * 60 * 60
-
-
 def _normalized_key(value: Any) -> str:
     return str(value or "").strip().upper().replace(":", "|")
 
@@ -174,7 +171,8 @@ def _query_feature_rows(
     statement = (
         "SELECT instrument_key, ticker, exchange, row_payload_json, ltp, change_pct, "
         "spread_pct, volume, turnover_20d, adx_14, choppiness_14, piotroski_f, "
-        "altman_z, promoter_pledge_pct, positive_checks, horizon_tag, is_locked "
+        "altman_z, promoter_pledge_pct, positive_checks, horizon_tag, is_locked, "
+        "updated_at "
         "FROM equity_scanner_features WHERE batch_id = ? AND universe_key = ? AND ("
         + " OR ".join(clauses)
         + ")"
@@ -228,16 +226,16 @@ def _load_enrichment(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]
             payload = json.loads(record.get("enrichment_json") or "{}")
         except (TypeError, ValueError, json.JSONDecodeError):
             continue
-        if (
-            not math.isfinite(fetched_at)
-            or now - fetched_at < 0
-            or now - fetched_at >= _ENRICHMENT_TTL_SECONDS
-            or not isinstance(payload, dict)
+        if not math.isfinite(fetched_at) or now - fetched_at < 0 or not isinstance(
+            payload, dict
         ):
             continue
         instrument_key = lookup.get(str(record.get("enrichment_key")))
         if instrument_key:
-            output[instrument_key] = payload
+            output[instrument_key] = {
+                **payload,
+                "fetched_at": fetched_at,
+            }
     return output
 
 

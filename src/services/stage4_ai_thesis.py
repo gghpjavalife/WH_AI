@@ -249,12 +249,6 @@ def build_governed_ai_payload(
     quote_age = _age_seconds(quote_timestamp, "Stage 1 quote", now)
     if quote_age is None:
         raise JevFirewallError("BLOCKED: Stage 1 quote timestamp is missing.")
-    if quote_age > max_quote_age_seconds and not allow_stale_quote:
-        raise JevFirewallError(
-            f"BLOCKED: Stage 1 live quote is stale ({quote_age}s > "
-            f"{max_quote_age_seconds}s)."
-        )
-
     macro = _mapping(stage0_macro)
     macro_timestamp = stage0_macro_fetched_at
     if macro_timestamp is None and isinstance(macro.get("fetched_at"), (int, float, str, datetime)):
@@ -265,21 +259,20 @@ def build_governed_ai_payload(
     enrichment_age = _age_seconds(
         enrichment.get("fetched_at"), "Stage 3 enrichment", now
     )
-    if (
-        enrichment_age is not None
-        and max_enrichment_age_seconds is not None
-        and enrichment_age > max_enrichment_age_seconds
-    ):
-        raise JevFirewallError(
-            f"BLOCKED: Stage 3 enrichment is stale ({enrichment_age}s > "
-            f"{max_enrichment_age_seconds}s)."
-        )
-
     caveats: list[str] = []
     if quote_age > max_quote_age_seconds:
         caveats.append(
             f"STAGE1_QUOTE_STALE ({quote_age}s; freshness threshold "
             f"{max_quote_age_seconds}s)"
+        )
+    if (
+        enrichment_age is not None
+        and max_enrichment_age_seconds is not None
+        and enrichment_age > max_enrichment_age_seconds
+    ):
+        caveats.append(
+            f"STAGE3_ENRICHMENT_STALE ({enrichment_age}s; freshness threshold "
+            f"{max_enrichment_age_seconds}s)"
         )
     if not macro or ("macro" in macro and not _mapping(macro.get("macro"))):
         caveats.append("MACRO_ANCHORS_UNAVAILABLE")
