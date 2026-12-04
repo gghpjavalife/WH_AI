@@ -32,7 +32,11 @@ from services.stage_cache import (
     renew_pipeline_lease,
     upsert_daily_equity_history,
 )
-from services.stage0_bootstrap import LEGACY_STAGE0_DB_PATH, STAGE0_DB_PATH
+from services.stage0_bootstrap import (
+    LEGACY_STAGE0_DB_PATH,
+    STAGE0_DB_PATH,
+    canonical_equity_instrument_key,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 HISTORY_DAYS = 380
@@ -62,6 +66,15 @@ class HistorySyncError(RuntimeError):
         super().__init__(
             f"Daily history sync completed {completed} symbol(s), but "
             f"{len(failures)} failed. {summary}"
+        )
+
+
+class UnsupportedInstrumentError(RuntimeError):
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__(
+            f"Upstox historical candle request returned HTTP {status_code} "
+            "for an unsupported instrument."
         )
 
 
@@ -396,6 +409,8 @@ async def _fetch_candles(
             await sleep(delay)
             continue
         if status < 200 or status >= 300:
+            if status in {400, 404}:
+                raise UnsupportedInstrumentError(status)
             raise RuntimeError(f"Upstox historical candle request failed with HTTP {status}.")
         try:
             payload = response.json()
@@ -434,7 +449,16 @@ async def sync_daily_history(
         or (lease_wait_seconds is not None and lease_wait_seconds < 0)
     ):
         raise ValueError("Pacing, retries, and lease wait must be nonnegative.")
-    keys = list(dict.fromkeys(_canonical_instrument_key(key) for key in instrument_keys))
+    keys = []
+    seen_keys = set()
+    for instrument_key in instrument_keys:
+        key = canonical_equity_instrument_key(instrument_key)
+        if key is None:
+            logger.warning("Skipping malformed equity instrument key in history sync.")
+            continue
+        if key not in seen_keys:
+            keys.append(key)
+            seen_keys.add(key)
     target_date = latest_completed_ist_trading_date(now)
     if not keys:
         return {
@@ -467,6 +491,7 @@ async def sync_daily_history(
     latest = target_date.isoformat()
     to_sync: list[tuple[str, date]] = []
     skipped: list[str] = []
+    symbol_statuses: dict[str, str] = {}
     bar_counts: dict[str, int] = {}
     cached_histories: dict[str, dict[str, Any]] = {}
     try:
@@ -480,6 +505,7 @@ async def sync_daily_history(
             bar_counts[key] = count
             if last_synced == latest:
                 skipped.append(key)
+                symbol_statuses[key] = "SKIPPED"
                 continue
             if count < MINIMUM_HISTORY_BARS or last_synced is None:
                 from_date = target_date - timedelta(days=HISTORY_DAYS)
@@ -513,6 +539,7 @@ async def sync_daily_history(
     }
     failures: dict[str, str] = {}
     completed: list[str] = []
+    unsupported: list[str] = []
     try:
         async with httpx.AsyncClient(headers=headers, timeout=20.0) as client:
 
@@ -542,6 +569,16 @@ async def sync_daily_history(
                         ),
                     )
                     completed.append(key)
+                    symbol_statuses[key] = "SYNCED"
+                except UnsupportedInstrumentError as error:
+                    logger.warning(
+                        "Skipping unsupported history symbol %s (HTTP %s).",
+                        key,
+                        error.status_code,
+                    )
+                    skipped.append(key)
+                    unsupported.append(key)
+                    symbol_statuses[key] = "UNSUPPORTED_SYMBOL"
                 except (httpx.HTTPError, OSError, RuntimeError, ValueError) as error:
                     failures[key] = str(error)
                 finally:
@@ -561,9 +598,16 @@ async def sync_daily_history(
         "bar_counts": bar_counts,
         "synced_instrument_keys": completed,
         "skipped_instrument_keys": skipped,
+        "unsupported_instrument_keys": unsupported,
+        "symbol_statuses": symbol_statuses,
     }
     if failures:
         raise HistorySyncError(failures, len(completed))
+    if to_sync and not completed:
+        raise HistorySyncError(
+            {"history_sync": "No queued symbols completed successfully."},
+            0,
+        )
     return result
 
 

@@ -10,7 +10,10 @@ from urllib.parse import quote
 import pandas as pd
 import pytest
 
-from services import stage0_history_sync as history_sync
+from services import (
+    equity_history_backfill_job as backfill_job,
+    stage0_history_sync as history_sync,
+)
 
 
 FIXED_NOW = datetime.fromisoformat("2026-11-13T18:00:00+05:30")
@@ -107,6 +110,90 @@ def test_backfill_encodes_instrument_key_and_stores_sorted_ohlcv(tmp_path):
     assert [row["close"] for row in record["candles"]] == [101.0, 102.0]
     assert record["last_synced_date"] == "2026-11-13"
     assert not db_path.exists()
+
+
+def test_history_sync_filters_malformed_instrument_keys(tmp_path):
+    _reset_client([FakeResponse(candles=[_candle(TARGET)])])
+
+    with patch.object(history_sync.httpx, "AsyncClient", FakeAsyncClient):
+        result = asyncio.run(
+            history_sync.sync_daily_history(
+                [NSE_KEY, "BSE_EQ|NA", "NSE_EQ|INE000A0100X"],
+                "access-token",
+                tmp_path / "history.sqlite3",
+                now=FIXED_NOW,
+                stagger_seconds=0,
+                sleep=_noop_sleep(0),
+            )
+        )
+
+    assert result["requested"] == 1
+    assert result["synced_instrument_keys"] == [NSE_KEY]
+    assert len(FakeAsyncClient.requests) == 1
+    assert "BSE_EQ%7CNA" not in FakeAsyncClient.requests[0]
+
+
+def test_backfill_job_filters_malformed_and_mismatched_keys():
+    snapshot = {
+        "universe": [
+            {"segment": "BSE_EQ", "instrument_key": "BSE_EQ|NA"},
+            {"segment": "NSE_EQ", "instrument_key": "NSE_EQ|INE000A0100X"},
+            {"segment": "BSE_EQ", "instrument_key": NSE_KEY},
+            {"segment": "NSE_EQ", "instrument_key": NSE_KEY},
+            {"segment": "BSE_EQ", "instrument_key": BSE_KEY},
+        ]
+    }
+
+    with (
+        patch.object(backfill_job, "configured_value", return_value="token"),
+        patch.object(backfill_job, "read_stage0_cache", return_value=snapshot),
+        patch.object(backfill_job, "sync_daily_history_sync", return_value={}) as sync,
+    ):
+        backfill_job.run_history_backfill()
+
+    sync.assert_called_once_with([NSE_KEY, BSE_KEY], "token")
+
+
+def test_http_400_and_404_are_skipped_when_other_symbols_sync(tmp_path):
+    unsupported_keys = [
+        "BSE_EQ|INE888Q01016",
+        "BSE_EQ|INE067R01015",
+        "BSE_EQ|INE562Q01017",
+        "BSE_EQ|INE888Q01024",
+        "BSE_EQ|INE123A01016",
+    ]
+    _reset_client(
+        [
+            FakeResponse(status_code=400),
+            FakeResponse(status_code=400),
+            FakeResponse(status_code=400),
+            FakeResponse(status_code=400),
+            FakeResponse(status_code=404),
+            FakeResponse(candles=[_candle(TARGET)]),
+        ]
+    )
+
+    with patch.object(history_sync.httpx, "AsyncClient", FakeAsyncClient):
+        result = asyncio.run(
+            history_sync.sync_daily_history(
+                [*unsupported_keys, NSE_KEY],
+                "access-token",
+                tmp_path / "history.sqlite3",
+                now=FIXED_NOW,
+                stagger_seconds=0,
+                sleep=_noop_sleep(0),
+            )
+        )
+
+    assert result["synced"] == 1
+    assert result["synced_instrument_keys"] == [NSE_KEY]
+    assert result["skipped_instrument_keys"] == unsupported_keys
+    assert result["unsupported_instrument_keys"] == unsupported_keys
+    assert all(
+        result["symbol_statuses"][key] == "UNSUPPORTED_SYMBOL"
+        for key in unsupported_keys
+    )
+    assert len(FakeAsyncClient.requests) == 6
 
 
 def test_latest_completed_date_uses_ist_close_and_skips_weekends():

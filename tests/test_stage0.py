@@ -44,6 +44,20 @@ class Stage0Tests(unittest.TestCase):
                 "isin": "INE000A01001",
             },
             {
+                "segment": "BSE_EQ",
+                "instrument_type": "EQ",
+                "instrument_key": "BSE_EQ|NA",
+                "trading_symbol": "INVALID",
+                "isin": "NA",
+            },
+            {
+                "segment": "NSE_EQ",
+                "instrument_type": "EQ",
+                "instrument_key": "NSE_EQ|INE000A0100X",
+                "trading_symbol": "INVALID",
+                "isin": "INE000A0100X",
+            },
+            {
                 "segment": "NSE_FO",
                 "instrument_type": "EQ",
                 "instrument_key": "NSE_FO|ABC",
@@ -215,12 +229,40 @@ class Stage0Tests(unittest.TestCase):
                     "Code": "500002",
                     "Exchange": "BSE",
                 },
+                {
+                    "Symbol": "NOISIN.BO",
+                    "Ticker": "NOISIN",
+                    "Company": "Invalid ISIN",
+                    "ISIN": "NA",
+                    "Code": "500003",
+                    "Exchange": "BSE",
+                },
+                {
+                    "Symbol": "BADISIN.BO",
+                    "Ticker": "BADISIN",
+                    "Company": "Malformed ISIN",
+                    "ISIN": "INE000A0100X",
+                    "Code": "500004",
+                    "Exchange": "BSE",
+                },
             ]
         )
 
-        result = stage0._augment_bse_listings(upstream, bse_master)
+        result = stage0._augment_bse_listings(
+            [
+                *upstream,
+                {
+                    "symbol": "INVALID.BO",
+                    "segment": "BSE_EQ",
+                    "instrument_key": "BSE_EQ|NA",
+                    "isin": "NA",
+                },
+            ],
+            bse_master,
+        )
 
         self.assertEqual(len(result), 3)
+        self.assertNotIn("BSE_EQ|NA", [row["instrument_key"] for row in result])
         added = result[-1]
         self.assertEqual(added["symbol"], "NEWCO.BO")
         self.assertEqual(added["instrument_key"], "BSE_EQ|INE000A01002")

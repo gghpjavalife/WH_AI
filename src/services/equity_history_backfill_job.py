@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 from uuid import uuid4
 
 from services.stage0_bootstrap import (
+    canonical_equity_instrument_key,
     read_stage0_cache,
     request_stage0_refresh,
 )
@@ -14,7 +16,7 @@ from services.stage_cache import acquire_pipeline_job, finish_pipeline_job
 from core.config import configured_value
 
 
-def run_history_backfill() -> dict[str, int]:
+def run_history_backfill() -> dict[str, Any]:
     token = str(configured_value("UPSTOX_ANALYTICS_TOKEN", "") or "").strip()
     if not token:
         raise RuntimeError("UPSTOX_ANALYTICS_TOKEN is required for history backfill.")
@@ -26,18 +28,20 @@ def run_history_backfill() -> dict[str, int]:
         snapshot = read_stage0_cache()
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("universe"), list):
         raise RuntimeError("The Stage 0 catalog is unavailable for history backfill.")
-    keys = list(
-        dict.fromkeys(
-            str(item.get("instrument_key") or item.get("key") or "")
-            .strip()
-            .upper()
-            .replace(":", "|")
-            for item in snapshot["universe"]
-            if isinstance(item, dict)
-            and str(item.get("segment") or "").upper() in {"NSE_EQ", "BSE_EQ"}
+    keys = []
+    seen_keys = set()
+    for item in snapshot["universe"]:
+        if not isinstance(item, dict):
+            continue
+        segment = str(item.get("segment") or "").strip().upper()
+        key = canonical_equity_instrument_key(
+            item.get("instrument_key") or item.get("key")
         )
-    )
-    keys = [key for key in keys if key]
+        if key is None or key.split("|", 1)[0] != segment:
+            continue
+        if key not in seen_keys:
+            keys.append(key)
+            seen_keys.add(key)
     if not keys:
         raise RuntimeError("Stage 0 contains no equity keys to backfill.")
     return sync_daily_history_sync(keys, token)
