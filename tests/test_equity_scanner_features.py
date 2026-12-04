@@ -59,6 +59,7 @@ def test_priority_stage3_includes_turso_string_encoded_fno_flags(monkeypatch):
         "read_equity_scanner_features",
         lambda *_args: rows,
     )
+    monkeypatch.setattr(pipeline_jobs, "load_cached_stage3_enrichment", lambda *_args: {})
     monkeypatch.setattr(
         pipeline_jobs,
         "get_stage3_enrichment_cached",
@@ -69,6 +70,60 @@ def test_priority_stage3_includes_turso_string_encoded_fno_flags(monkeypatch):
 
     assert result == {"selected": 1, "completed": 1, "errors": 0}
     assert calls[0]["is_fno_eligible"] is True
+
+
+def test_priority_stage3_refreshes_only_expired_enrichment_candidates(monkeypatch):
+    rows = [
+        {
+            "instrument_key": "NSE_EQ|FRESH",
+            "ticker": "FRESH",
+            "exchange": "NSE",
+            "is_fno": 1,
+        },
+        {
+            "instrument_key": "BSE_EQ|STALE",
+            "ticker": "STALE.BO",
+            "exchange": "BSE",
+            "is_fno": 1,
+        },
+    ]
+    calls = []
+    monkeypatch.setattr(pipeline_jobs, "_job", lambda _key, operation: operation())
+    monkeypatch.setattr(pipeline_jobs, "_access_token", lambda: "token")
+    monkeypatch.setattr(
+        pipeline_jobs,
+        "read_equity_scanner_meta",
+        lambda _universe: {"active_batch_id": "batch"},
+    )
+    monkeypatch.setattr(
+        pipeline_jobs,
+        "read_equity_scanner_features",
+        lambda *_args: rows,
+    )
+    monkeypatch.setattr(
+        pipeline_jobs,
+        "load_cached_stage3_enrichment",
+        lambda *_args: {
+            "NSE_EQ|FRESH": {
+                "fetched_at": time.time() - 24 * 60 * 60,
+                "cache_fresh": True,
+            },
+            "BSE_EQ|STALE": {
+                "fetched_at": time.time() - 8 * 24 * 60 * 60,
+                "cache_fresh": False,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        pipeline_jobs,
+        "get_stage3_enrichment_cached",
+        lambda **kwargs: calls.append(kwargs),
+    )
+
+    result = pipeline_jobs.execute_priority_stage3_job()
+
+    assert result == {"selected": 1, "completed": 1, "errors": 0}
+    assert [call["instrument_key"] for call in calls] == ["BSE_EQ|STALE"]
 
 
 def test_compute_stage2_features_keeps_full_universe_and_unknown_fundamentals():

@@ -6,6 +6,7 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -35,6 +36,7 @@ from services.home_holdings_cache import (
 _HOLDINGS_EXECUTOR = ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="holdings-research"
 )
+_IST = ZoneInfo("Asia/Kolkata")
 
 
 def _cancel_holding_jobs() -> None:
@@ -666,7 +668,23 @@ def _append_scanner_feature_details(
             else None
         )),
         ("Scanner snapshot", published_at_ist),
+        ("Feature row updated", feature_row.get("updated_at")),
     ]
+    enrichment = feature_row.get("stage3_enrichment")
+    if isinstance(enrichment, dict):
+        try:
+            fetched_at = float(enrichment.get("fetched_at"))
+            details.append(
+                (
+                    "Enrichment updated",
+                    datetime.fromtimestamp(fetched_at, timezone.utc)
+                    .astimezone(_IST)
+                    .strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                    + "+05:30",
+                )
+            )
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
     for index, (label, value) in enumerate(details):
         if value is None:
             continue
@@ -731,7 +749,6 @@ def _append_scanner_feature_details(
     if rule_items:
         groups.append(["Jev rule breakdown", rule_items])
 
-    enrichment = feature_row.get("stage3_enrichment")
     if not isinstance(enrichment, dict):
         key = "scanner_enrichment_status"
         indicator[key] = ["Not cached", "unknown"]
@@ -934,7 +951,11 @@ def render_stock_holdings_table(
         identity = holding_identity(holding, layout, broker) if connected else None
         if identity:
             row["currency"] = "INR"
-        entry = context_cache.get((*identity, analytics_available)) if identity else None
+        entry = (
+            context_cache.get((*identity, analytics_available))
+            if identity and feature_row is None
+            else None
+        )
         append_context_to_row(row, row_config, entry[1] if entry else None)
         if feature_row is not None:
             _append_scanner_feature_details(

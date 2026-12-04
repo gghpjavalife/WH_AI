@@ -16,7 +16,6 @@ from services.stage0_bootstrap import (
     read_stage0_cache,
     request_stage0_refresh,
     save_stage0_fno_tags,
-    stage0_cache_is_fresh,
 )
 from services.stage3_lazy_enrichment import (
     _cache_key as stage3_cache_key,
@@ -45,13 +44,13 @@ def _database_preflight() -> None:
 
 def _load_universe() -> list[dict[str, Any]]:
     snapshot = read_stage0_cache()
-    if not stage0_cache_is_fresh(snapshot):
+    if not isinstance(snapshot, dict) or not snapshot.get("universe"):
         future = request_stage0_refresh(force=True, hydrate_fundamentals=False)
         if future is not None:
             future.result()
         snapshot = read_stage0_cache()
-    if not stage0_cache_is_fresh(snapshot):
-        raise RuntimeError("A fresh NSE/BSE Stage 0 instrument master is unavailable.")
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("universe"), list):
+        raise RuntimeError("The NSE/BSE Stage 0 instrument master is unavailable.")
 
     listings: dict[str, dict[str, Any]] = {}
     for instrument in snapshot["universe"]:
@@ -94,6 +93,7 @@ def _refresh_listing(
         access_token=access_token,
         exchange=exchange,
         ttl_seconds=_WEEKLY_CACHE_TTL_SECONDS,
+        force_refresh=True,
         is_fno_eligible=(
             instrument.get("is_fno")
             if isinstance(instrument.get("is_fno"), bool)

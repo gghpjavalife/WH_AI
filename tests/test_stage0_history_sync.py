@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import date, datetime, timedelta
 import sqlite3
+import time
 from unittest.mock import patch
 from urllib.parse import quote
 
@@ -368,6 +369,38 @@ def test_stage2_loader_batches_turso_history_reads():
 
     assert frames == {}
     assert batch_sizes == [500, 500, 1]
+
+
+def test_stage2_loader_returns_turso_history_older_than_fifteen_minutes():
+    fetched_at = time.time() - 60 * 60
+    candles = [
+        {
+            "open": 100,
+            "high": 105,
+            "low": 99,
+            "close": 104,
+            "volume": 1000,
+        }
+    ]
+    with (
+        patch.object(history_sync, "turso_is_configured", return_value=True),
+        patch.object(
+            history_sync,
+            "read_daily_equity_histories",
+            return_value={
+                NSE_KEY: {
+                    "candles": candles,
+                    "updated_at": fetched_at,
+                }
+            },
+        ),
+    ):
+        frames = history_sync.load_cached_history_frames(
+            ":memory:", [NSE_KEY], limit_bars=260
+        )
+
+    assert frames[NSE_KEY]["close"].tolist() == [104]
+    assert frames[NSE_KEY].attrs["updated_at"] == fetched_at
 
 
 def test_stage2_loader_falls_back_to_the_previous_local_history_cache(tmp_path):

@@ -26,8 +26,8 @@ from services.stage_cache import (
     acquire_upstox_options_slot,
     acquire_pipeline_lease,
     read_stage_cache,
-    read_stage_cache_many,
     release_pipeline_lease,
+    scan_stage_cache,
     write_stage_cache,
 )
 from services.stage0_bootstrap import LEGACY_STAGE0_DB_PATH, STAGE0_DB_PATH
@@ -651,7 +651,7 @@ def _cache_ttl_for_payload(payload: Mapping[str, Any], ttl_seconds: int) -> int:
         RATE_LIMIT_CACHE_MIN_SECONDS,
         int(math.ceil(retry_after)) if retry_after is not None else 0,
     )
-    return min(ttl_seconds, transient_ttl)
+    return transient_ttl
 
 
 def load_cached_stage3_enrichment(
@@ -659,7 +659,7 @@ def load_cached_stage3_enrichment(
     access_token: str,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
 ) -> dict[str, dict[str, Any]]:
-    """Bulk-load fresh Turso enrichment for the supplied listing identities."""
+    """Bulk-load latest Turso enrichment and annotate its freshness."""
     if ttl_seconds < 0:
         raise ValueError("Cache TTL must be nonnegative.")
     if not listings or not turso_is_configured():
@@ -689,23 +689,27 @@ def load_cached_stage3_enrichment(
                         instrument_key, candidate_symbol, exchange, token
                     )
                 ] = instrument_key
-    cached = read_stage_cache_many("stock_enrichment", list(identities))
+    if not identities:
+        return {}
+    cached = scan_stage_cache("stock_enrichment", "")
     now = time.time()
     output: dict[str, dict[str, Any]] = {}
     output_timestamps: dict[str, float] = {}
-    for cache_key, entry in cached.items():
+    for entry in cached:
+        cache_key = entry["cache_key"]
         payload = entry["payload"]
         fetched_at = entry["fetched_at"]
         instrument_key = identities.get(cache_key)
         is_fresh = 0 <= now - fetched_at < _cache_ttl_for_payload(
             payload, ttl_seconds
         )
-        if instrument_key is not None and is_fresh:
+        if instrument_key is not None and 0 <= now - fetched_at:
             if fetched_at > output_timestamps.get(instrument_key, 0):
                 output[instrument_key] = {
                     **payload,
                     "fetched_at": fetched_at,
                     "cache_source": "TURSO_CACHE",
+                    "cache_fresh": is_fresh,
                 }
                 output_timestamps[instrument_key] = fetched_at
     return output
@@ -746,6 +750,7 @@ def get_stage3_enrichment_cached(
     spot_price: float | None = None,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     is_fno_eligible: bool | None = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Return cached stock enrichment or fetch it lazily."""
     if ttl_seconds < 0:
@@ -762,31 +767,65 @@ def get_stage3_enrichment_cached(
     if turso_cached is not None:
         payload = turso_cached["payload"]
         fetched_at = float(turso_cached["fetched_at"])
-        if (
-            0 <= time.time() - fetched_at
-            < _cache_ttl_for_payload(payload, ttl_seconds)
-        ):
-            return {**payload, "cache_source": "TURSO_CACHE"}
+        if 0 <= time.time() - fetched_at:
+            is_fresh = time.time() - fetched_at < _cache_ttl_for_payload(
+                payload, ttl_seconds
+            )
+            derivatives = payload.get("derivatives")
+            rate_limit_cooldown = (
+                isinstance(derivatives, Mapping)
+                and derivatives.get("status") == "RATE_LIMITED"
+                and is_fresh
+            )
+            if not force_refresh or rate_limit_cooldown:
+                return {
+                    **payload,
+                    "fetched_at": fetched_at,
+                    "cache_source": "TURSO_CACHE" if is_fresh else "STALE_CACHE",
+                    "cache_fresh": is_fresh,
+                }
 
     cached = _read_cache(db_path, cache_key)
-    if (
-        cached is not None
-        and 0 <= time.time() - float(cached["fetched_at"])
-        < _cache_ttl_for_payload(cached, ttl_seconds)
-    ):
-        return {**cached, "cache_source": "CACHE"}
+    if cached is not None:
+        fetched_at = float(cached["fetched_at"])
+        is_fresh = time.time() - fetched_at < _cache_ttl_for_payload(
+            cached, ttl_seconds
+        )
+        derivatives = cached.get("derivatives")
+        rate_limit_cooldown = (
+            isinstance(derivatives, Mapping)
+            and derivatives.get("status") == "RATE_LIMITED"
+            and is_fresh
+        )
+        if not force_refresh or rate_limit_cooldown:
+            return {
+                **cached,
+                "cache_source": "CACHE" if is_fresh else "STALE_CACHE",
+                "cache_fresh": is_fresh,
+            }
 
     owner = _acquire_lease(db_path, cache_key)
     if owner is None:
         deadline = time.monotonic() + LEASE_WAIT_SECONDS
         while time.monotonic() < deadline:
             cached = _read_cache(db_path, cache_key)
-            if (
-                cached is not None
-                and 0 <= time.time() - float(cached["fetched_at"])
-                < _cache_ttl_for_payload(cached, ttl_seconds)
-            ):
-                return {**cached, "cache_source": "CACHE"}
+            if cached is not None:
+                fetched_at = float(cached["fetched_at"])
+                is_fresh = time.time() - fetched_at < _cache_ttl_for_payload(
+                    cached, ttl_seconds
+                )
+                derivatives = cached.get("derivatives")
+                rate_limit_cooldown = (
+                    isinstance(derivatives, Mapping)
+                    and derivatives.get("status") == "RATE_LIMITED"
+                    and is_fresh
+                )
+                if not force_refresh or rate_limit_cooldown:
+                    return {
+                        **cached,
+                        "cache_source": "CACHE" if is_fresh else "STALE_CACHE",
+                        "cache_fresh": is_fresh,
+                    }
             owner = _acquire_lease(db_path, cache_key)
             if owner is not None:
                 break

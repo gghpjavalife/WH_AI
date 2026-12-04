@@ -163,6 +163,25 @@ class Stage0Tests(unittest.TestCase):
         assert refreshed == len(symbols)
         read.assert_called_once_with()
 
+    def test_fundamental_read_returns_week_old_data_during_refresh(self):
+        old_timestamp = time.time() - 8 * 24 * 60 * 60
+        record = {
+            "symbol": "ABC",
+            "status": "IN_PROGRESS",
+            "last_updated": old_timestamp,
+            "data": {"financialData": {"returnOnEquity": {"raw": 0.12}}},
+        }
+        with (
+            patch.object(stage0, "turso_is_configured", return_value=True),
+            patch.object(stage0, "read_fundamental_records", return_value=[record]),
+            patch.object(stage0, "_read_record", return_value=record),
+        ):
+            snapshots = stage0.get_fundamental_snapshots(["ABC"])
+            snapshot = stage0.get_fundamental_snapshot("ABC")
+
+        assert snapshots["ABC"]["financialData"]["returnOnEquity"]["raw"] == 0.12
+        assert snapshot == snapshots["ABC"]
+
     def test_bse_master_augments_the_shared_universe_without_duplicate_isins(self):
         upstream = [
             {
@@ -394,7 +413,7 @@ class Stage0Tests(unittest.TestCase):
 
         self.assertEqual(stage0.enqueue_fundamentals([{"symbol": "ABC"}]), 1)
         self.assertEqual(stage0.get_fundamentals_status("ABC"), "PENDING")
-        self.assertIsNone(stage0.get_fundamental_snapshot("ABC"))
+        self.assertEqual(stage0.get_fundamental_snapshot("ABC"), record["data"])
 
     def test_enqueue_does_not_reset_active_fundamentals_work_or_retry_backoff(self):
         now = stage0.time.time()

@@ -1,9 +1,11 @@
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from services import equity_pipeline_job as job
 from services import equity_enrichment_job as enrichment_job
+from services import pipeline_jobs as scanner_jobs
 from services import stage0_bootstrap
 
 
@@ -32,10 +34,15 @@ def test_daily_pipeline_universe_includes_all_nse_and_bse_listings(monkeypatch):
                 "segment": "NSE_FO",
                 "instrument_key": "NSE_FO|FUTURE",
             },
-        ]
+        ],
+        "updated_at": 1,
     }
     monkeypatch.setattr(job, "read_stage0_cache", lambda: snapshot)
-    monkeypatch.setattr(job, "stage0_cache_is_fresh", lambda _value: True)
+    monkeypatch.setattr(
+        job,
+        "request_stage0_refresh",
+        lambda **_kwargs: pytest.fail("A nonempty persisted catalog must be used"),
+    )
 
     listings, returned_snapshot = job._load_all_equity_listings()
 
@@ -190,7 +197,11 @@ def test_weekly_enrichment_reads_nse_and_bse_from_full_stage0_master(monkeypatch
         ]
     }
     monkeypatch.setattr(enrichment_job, "read_stage0_cache", lambda: snapshot)
-    monkeypatch.setattr(enrichment_job, "stage0_cache_is_fresh", lambda _value: True)
+    monkeypatch.setattr(
+        enrichment_job,
+        "request_stage0_refresh",
+        lambda **_kwargs: pytest.fail("A nonempty persisted catalog must be used"),
+    )
 
     listings = enrichment_job._load_universe()
 
@@ -199,3 +210,70 @@ def test_weekly_enrichment_reads_nse_and_bse_from_full_stage0_master(monkeypatch
         "BSE_EQ|IN123",
     ]
     assert listings[1]["symbol"] == "BSECO.BO"
+
+
+def test_full_universe_job_uses_old_turso_catalog_without_stage0_refresh(monkeypatch):
+    snapshot = {
+        "universe": [
+            {
+                "symbol": "ABC",
+                "segment": "NSE_EQ",
+                "instrument_key": "NSE_EQ|ABC",
+            }
+        ],
+        "macro": {},
+        "updated_at": 1,
+    }
+    batch_ids = []
+    feature_rows = [
+        {
+            "instrument_key": "NSE_EQ|ABC",
+            "ticker": "ABC",
+            "stage2_passed": True,
+            "history_bars": 50,
+        }
+    ]
+    monkeypatch.setattr(scanner_jobs, "turso_is_configured", lambda: False)
+    monkeypatch.setattr(scanner_jobs, "acquire_pipeline_job", lambda *_args: None)
+    monkeypatch.setattr(scanner_jobs, "read_stage0_cache", lambda: snapshot)
+    monkeypatch.setattr(
+        scanner_jobs,
+        "request_stage0_refresh",
+        lambda **_kwargs: pytest.fail("A nonempty persisted catalog must be used"),
+    )
+    monkeypatch.setattr(scanner_jobs, "configured_value", lambda *_args: "test-token")
+    monkeypatch.setattr(
+        scanner_jobs,
+        "get_stage1_pulse_cached",
+        lambda **kwargs: (
+            {"quotes": {"NSE_EQ|ABC": {"last_price": 123}}}
+            if kwargs.get("force_refresh") is True
+            else pytest.fail("Scheduled Stage 1 must refresh on its cadence")
+        ),
+    )
+    monkeypatch.setattr(scanner_jobs, "read_daily_equity_histories", lambda _keys: {})
+    monkeypatch.setattr(scanner_jobs, "get_fundamental_snapshots", lambda _symbols: {})
+    monkeypatch.setattr(
+        scanner_jobs,
+        "compute_stage2_features",
+        lambda *_args, **_kwargs: pd.DataFrame.from_records(feature_rows),
+    )
+    monkeypatch.setattr(
+        scanner_jobs,
+        "publish_equity_scanner_features",
+        lambda batch_id, *_args: batch_ids.append(batch_id) or True,
+    )
+    monkeypatch.setattr(
+        scanner_jobs,
+        "read_equity_scanner_meta",
+        lambda _universe: {"active_batch_id": batch_ids[-1]},
+    )
+    monkeypatch.setattr(
+        scanner_jobs,
+        "read_equity_scanner_features",
+        lambda _batch, _universe: feature_rows,
+    )
+
+    batch_id = scanner_jobs.execute_full_universe_stage1_stage2_job()
+
+    assert batch_id == batch_ids[0]

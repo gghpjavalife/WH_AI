@@ -999,11 +999,11 @@ def prioritize_fundamentals(symbols: list[str]) -> int:
 
 
 def get_fundamental_snapshot(symbol: str) -> dict[str, Any] | None:
-    """Return completed cached data, or None while it is pending/unavailable."""
+    """Return the latest persisted data while refreshing or when completed."""
     normalized = symbol.strip().upper()
     record = _read_record(f"fundamentals:{normalized}")
     data = record.get("data") if isinstance(record, dict) else None
-    if not record or record.get("status") != "COMPLETED" or not isinstance(data, dict):
+    if not isinstance(data, dict):
         return None
     return data
 
@@ -1036,7 +1036,6 @@ def get_fundamental_snapshots(symbols: list[str]) -> dict[str, dict[str, Any]]:
         symbol: cached[f"fundamentals:{symbol}"]["payload"]["data"]
         for symbol in normalized
         if f"fundamentals:{symbol}" in cached
-        and cached[f"fundamentals:{symbol}"]["payload"].get("status") == "COMPLETED"
         and isinstance(cached[f"fundamentals:{symbol}"]["payload"].get("data"), dict)
     }
     missing = [symbol for symbol in normalized if symbol not in results]

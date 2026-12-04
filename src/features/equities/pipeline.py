@@ -24,12 +24,10 @@ from core.config import configured_value
 from services.cloud import turso_is_configured
 from services.stage0_bootstrap import (
     STAGE0_DB_PATH,
-    STAGE0_TTL_SECONDS,
     get_fundamental_snapshots,
     prioritize_fundamentals,
     read_stage0_cache,
     request_stage0_refresh,
-    stage0_cache_is_fresh,
 )
 from services.stage0_history_sync import (
     HistorySyncError,
@@ -109,7 +107,8 @@ _STAGE_DESCRIPTIONS = (
     "only the checkpoint delta.",
     "INPUT: the selected Stage 0 instrument keys. FETCHES: Upstox full-quote batches "
     "with last price, OHLCV, VWAP, top-of-book spread, circuit limits, and circuit "
-    "status. Quotes are cached in Turso and reused during their freshness window.",
+    "status. The UI uses the latest persisted Turso snapshot; scheduled producers "
+    "own quote refreshes.",
     "INPUT: Stage 1 quotes, up to 260 cached daily candles, and cached fundamentals. "
     "PROCESSES LOCALLY (no network): 22 indicators (trend averages, MACD, RSI, "
     "Bollinger, ATR/squeeze, ADX/choppiness, MFI/VPT/relative volume, stochastic, "
@@ -502,7 +501,6 @@ def _stage0_prepare(
     cached = read_stage_cache("universe", cache_key)
     if (
         cached is not None
-        and 0 <= time.time() - float(cached["fetched_at"]) < STAGE0_TTL_SECONDS
         and isinstance(cached["payload"].get("instruments"), list)
         and isinstance(cached["payload"].get("macro"), dict)
         and isinstance(cached["payload"].get("missing_symbols", []), list)
@@ -532,14 +530,7 @@ def _stage0_prepare(
 
     cached_universe = snapshot.get("universe") or [] if isinstance(snapshot, dict) else []
     selected_instruments = _selected_instruments(symbols, cached_universe)
-    missing_selected_bse = bool(symbols) and all(
-        str(symbol).strip().upper().endswith(".BO") for symbol in symbols
-    ) and not selected_instruments
-    regime = _nifty_market_regime(snapshot)
-    missing_nifty_dma = (
-        regime["nifty_price"] is None or regime["nifty_dma_200"] is None
-    )
-    if not stage0_cache_is_fresh(snapshot) or missing_selected_bse or missing_nifty_dma:
+    if not isinstance(snapshot, dict) or not cached_universe:
         if hydrate_fundamentals:
             refresh_future = request_stage0_refresh(force=True)
         else:
@@ -549,19 +540,18 @@ def _stage0_prepare(
         if refresh_future is not None:
             refresh_future.result()
         snapshot = read_stage0_cache()
-    if not stage0_cache_is_fresh(snapshot):
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("universe"), list):
         raise RuntimeError("Stage 0 instrument and macro data are unavailable.")
     instruments = _selected_instruments(symbols, snapshot.get("universe") or [])
     if symbols and not instruments:
         if all(str(symbol).strip().upper().endswith(".BO") for symbol in symbols):
             raise RuntimeError(
-                "The refreshed Stage 0 master still has no matching BSE listing. "
-                "Check whether the BSE listing feed and Upstox instrument service "
-                "are available, then retry."
+                "The persisted Stage 0 master has no matching BSE listing. "
+                "Wait for the scheduled catalog refresh, then retry."
             )
         raise RuntimeError(
             "The selected stocks are not available in the Stage 0 instrument "
-            "master. Refresh Stage 0 and try again."
+            "master. Wait for the scheduled catalog refresh, then retry."
         )
     available_listings = {
         (
@@ -595,7 +585,7 @@ def _stage0_prepare(
         "instruments": instruments,
         "missing_symbols": missing_symbols,
     }
-    if stage0_cache_is_fresh(snapshot) and not missing_symbols:
+    if not missing_symbols:
         write_stage_cache(
             "universe",
             cache_key,
@@ -1346,6 +1336,42 @@ def _hydrate_scanner_snapshot(
     state["stage2_all_rows"] = rows
     state["stage2_attempted"] = True
     state["stage2_fundamentals_loaded"] = True
+    passed_keys = {
+        key
+        for key, decision in decisions.items()
+        if decision.passed and decision.features
+    }
+    enrichment = {
+        key: value for key, value in enrichment.items() if key in passed_keys
+    }
+    instruments_by_key = {
+        str(item.get("instrument_key") or item.get("key") or "")
+        .strip()
+        .upper()
+        .replace(":", "|"): item
+        for item in instruments
+    }
+    cache_listings = []
+    for key in passed_keys:
+        decision = decisions[key]
+        instrument = instruments_by_key.get(key, {})
+        symbol = str(
+            instrument.get("symbol")
+            or instrument.get("trading_symbol")
+            or decision.symbol
+        ).strip().upper()
+        is_bse = instrument.get("segment") == "BSE_EQ"
+        if is_bse and not symbol.endswith(".BO"):
+            symbol += ".BO"
+        cache_listings.append(
+            {
+                "instrument_key": key,
+                "symbol": symbol,
+                "exchange": "BSE" if is_bse else "NSE",
+            }
+        )
+    cached_enrichment = load_cached_stage3_enrichment(cache_listings, _token())
+    enrichment.update(cached_enrichment)
     state["stage3_results"] = enrichment
     state["stage3_attempted"] = True
     state["market_regime"] = market_regime
@@ -1356,10 +1382,6 @@ def _hydrate_scanner_snapshot(
         "Live quotes loaded from the producer snapshot.",
         "Jev decisions recalculated locally from cached Stage 2 features.",
     ]
-    passed_keys = {
-        key for key, decision in decisions.items()
-        if decision.passed and decision.features
-    }
     state["statuses"][3] = (
         "success"
         if passed_keys.issubset(enrichment)
@@ -1369,10 +1391,20 @@ def _hydrate_scanner_snapshot(
         "Cached Stage 3 enrichment is ready."
         if passed_keys.issubset(enrichment)
         else (
-            "Enrichment cache is checked for visible rows; "
-            "available results appear there."
+            f"Loaded cached enrichment for {len(enrichment)} of "
+            f"{len(passed_keys)} Stage 2-passed stocks; missing data loads "
+            "when visible."
         )
     )
+    cached_timestamps = []
+    for cached in enrichment.values():
+        if not isinstance(cached, dict):
+            continue
+        timestamp = cached.get("fetched_at")
+        if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
+            cached_timestamps.append(float(timestamp))
+    if cached_timestamps:
+        _record_stage_db_timestamp(state, 3, max(cached_timestamps))
     _record_stage_db_timestamp(state, 1, snapshot.get("published_at"))
     _record_stage_db_timestamp(state, 2, snapshot.get("published_at"))
 
@@ -1958,10 +1990,10 @@ def _handle_stage1(
             )
             source_labels = {
                 "LIVE_API": "Live quotes fetched from Upstox.",
-                "TURSO_CACHE": "Fresh quotes loaded from Turso cache.",
-                "SESSION_CACHE": "Fresh quotes loaded from session cache.",
-                "CACHE": "Fresh quotes loaded from process cache.",
-                "STALE_CACHE": "Showing cached quotes while refresh runs in background.",
+                "TURSO_CACHE": "Persisted quotes loaded from Turso.",
+                "SESSION_CACHE": "Persisted quotes loaded from session cache.",
+                "CACHE": "Persisted quotes loaded from process cache.",
+                "STALE_CACHE": "Latest persisted quotes loaded from Turso.",
                 "EMPTY": "No quote request was needed; no listings were selected.",
             }
             progress.update(
@@ -1986,20 +2018,12 @@ def _handle_stage1(
     quotes = result.get("quotes") if isinstance(result, dict) else {}
     count = len(quotes) if isinstance(quotes, dict) else 0
     if count == len(keys):
-        if result.get("source") == "STALE_CACHE":
-            _set_stage(
-                state,
-                1,
-                "refresh_required",
-                f"Showing {count} cached quote(s) while live quotes refresh "
-                + (
-                    "in the background."
-                    if token
-                    else "Connect Upstox to refresh them."
-                ),
-            )
-        else:
-            _set_stage(state, 1, "success", f"Live quote available for {count} listing(s).")
+        _set_stage(
+            state,
+            1,
+            "success",
+            f"Persisted quote snapshot available for {count} listing(s).",
+        )
     elif count:
         missing_keys = set(keys) - set(quotes)
         missing_bse = sum(key.startswith("BSE_EQ|") for key in missing_keys)
@@ -2701,11 +2725,9 @@ def _consume_stage2_future(
     passed_count = len(passed_decisions)
     quote_count = sum(decision.instrument_key in quotes for decision in decisions)
     stage1 = state.get("stage1_result")
-    stale_quotes = isinstance(stage1, dict) and stage1.get("source") == "STALE_CACHE"
     if (
         feature_count == len(decisions)
         and quote_count == len(decisions)
-        and not stale_quotes
     ):
         rejected_count = len(decisions) - passed_count
         _set_stage(
@@ -2724,7 +2746,6 @@ def _consume_stage2_future(
                 feature_count,
                 quote_count,
                 len(decisions),
-                stale_quotes=stale_quotes,
             ),
         )
 
@@ -2733,8 +2754,6 @@ def _stage2_coverage_message(
     feature_count: int,
     quote_count: int,
     total: int,
-    *,
-    stale_quotes: bool = False,
 ) -> str:
     missing_history = max(0, total - feature_count)
     missing_quote = max(0, total - quote_count)
@@ -2747,10 +2766,6 @@ def _stage2_coverage_message(
     if missing_quote:
         explanations.append(
             f"{missing_quote} stock(s) have no live quote; refresh quotes."
-        )
-    if stale_quotes:
-        explanations.append(
-            "The available quotes are stale; refresh quotes when the market is open."
         )
     return (
         f"Features: {feature_count}/{total}; quotes: {quote_count}/{total}. "
@@ -3730,14 +3745,27 @@ def _stage_counts(
         key in stage2
         for key in keys
     ) if isinstance(stage2, dict) else 0
+    stage3_keys = (
+        list(keys)
+        if state.get("stage3_include_rejected")
+        else [
+            key
+            for key, decision in stage2.items()
+            if key in keys
+            and getattr(decision, "passed", False)
+            and bool(getattr(decision, "features", None))
+        ]
+    ) if isinstance(stage2, dict) else []
+    stage3_total = len(stage3_keys)
+    stage3_count = sum(
+        key in state["stage3_results"] for key in stage3_keys
+    )
+    progress_count = int((state.get("stage3_progress") or {}).get("enriched", 0))
     return [
         len(instruments),
         len(quotes) if isinstance(quotes, dict) else 0,
         screened_count,
-        max(
-            sum(key in state["stage3_results"] for key in keys),
-            int((state.get("stage3_progress") or {}).get("enriched", 0)),
-        ),
+        min(stage3_total, max(stage3_count, progress_count)),
         sum(key in state["stage4_results"] for key in keys),
     ]
 
@@ -3758,7 +3786,6 @@ def _stage_display_status(state: dict[str, Any], index: int) -> str:
             state.get("stage2_attempted")
             and isinstance(quotes, dict)
             and quotes
-            and stage1.get("source") != "STALE_CACHE"
         ):
             return "success"
     return status
@@ -3776,7 +3803,11 @@ def _stage_updated_label(state: dict[str, Any], index: int) -> str:
     local_time = datetime.fromtimestamp(
         float(timestamp), timezone.utc
     ).astimezone(_IST)
-    return f"DB · {local_time.strftime('%d %b %Y · %I:%M %p')} IST"
+    return (
+        "DB · "
+        + local_time.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        + "+05:30"
+    )
 
 
 def _ist_label(value: Any) -> str:
@@ -4037,14 +4068,19 @@ def render_equity_pipeline(
                 prior_state.get("gatekeeper_config") or {}
             )
             state["gatekeeper_settings_version"] = 4
-        if stage0_cache_is_fresh(stage0_snapshot):
-            _set_stage(state, 0, "success", "Stage 0 universe is available from cache.")
-        elif stage0_snapshot or universe:
+        if stage0_snapshot or universe:
             _set_stage(
                 state,
                 0,
-                "refresh_required",
-                "Stage 0 data is stale or only partially available; refresh it.",
+                "success",
+                "Latest persisted Stage 0 universe is available.",
+            )
+        else:
+            _set_stage(
+                state,
+                0,
+                "idle",
+                "Waiting for the scheduled Stage 0 catalog publication.",
             )
         pipeline_state[prefix] = state
     if state.get("stage_timestamp_source") != "TURSO":

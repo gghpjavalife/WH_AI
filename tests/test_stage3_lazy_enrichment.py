@@ -51,19 +51,21 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
             patch.object(stage3, "configured_value", return_value=""),
             patch.object(
                 stage3,
-                "read_stage_cache_many",
-                return_value={
-                    cache_key: {"payload": payload, "fetched_at": now}
-                },
-            ) as read_many,
+                "scan_stage_cache",
+                return_value=[{
+                    "cache_key": cache_key,
+                    "payload": payload,
+                    "fetched_at": now,
+                }],
+            ) as scan,
         ):
             result = stage3.load_cached_stage3_enrichment([listing], "token")
 
         self.assertEqual(result["NSE_EQ|ABC"]["news_and_consensus"]["status"], "OK")
         self.assertEqual(result["NSE_EQ|ABC"]["cache_source"], "TURSO_CACHE")
-        read_many.assert_called_once_with("stock_enrichment", [cache_key])
+        scan.assert_called_once_with("stock_enrichment", "")
 
-    def test_bulk_cache_lookup_excludes_expired_enrichment(self):
+    def test_bulk_cache_lookup_returns_expired_enrichment_with_stale_status(self):
         listing = {
             "instrument_key": "NSE_EQ|ABC",
             "symbol": "ABC",
@@ -76,18 +78,87 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
             patch.object(stage3, "turso_is_configured", return_value=True),
             patch.object(
                 stage3,
-                "read_stage_cache_many",
-                return_value={
-                    cache_key: {
-                        "payload": {"news_and_consensus": {"status": "OLD"}},
-                        "fetched_at": time.time() - stage3.DEFAULT_TTL_SECONDS - 1,
-                    }
-                },
+                "scan_stage_cache",
+                return_value=[{
+                    "cache_key": cache_key,
+                    "payload": {"news_and_consensus": {"status": "OLD"}},
+                    "fetched_at": time.time() - stage3.DEFAULT_TTL_SECONDS - 1,
+                }],
             ),
         ):
             result = stage3.load_cached_stage3_enrichment([listing], "token")
 
-        self.assertEqual(result, {})
+        self.assertEqual(
+            result["NSE_EQ|ABC"]["news_and_consensus"]["status"], "OLD"
+        )
+        self.assertFalse(result["NSE_EQ|ABC"]["cache_fresh"])
+
+    def test_expired_turso_enrichment_is_read_without_live_refresh(self):
+        fetched_at = time.time() - 10 * 24 * 60 * 60
+        payload = {
+            "instrument_key": "NSE_EQ|ABC",
+            "symbol": "ABC",
+            "fetched_at": fetched_at,
+            "derivatives": {"status": "NOT_FNO"},
+            "news_and_consensus": {"status": "PERSISTED"},
+        }
+        with (
+            patch.object(
+                stage3,
+                "read_stage_cache",
+                return_value={"payload": payload, "fetched_at": fetched_at},
+            ),
+            patch.object(
+                stage3,
+                "fetch_single_stock_enrichment",
+                new=AsyncMock(side_effect=AssertionError("reader must not refresh")),
+            ),
+        ):
+            result = stage3.get_stage3_enrichment_cached(
+                instrument_key="NSE_EQ|ABC",
+                symbol="ABC",
+                access_token="token",
+            )
+
+        self.assertEqual(result["cache_source"], "STALE_CACHE")
+        self.assertFalse(result["cache_fresh"])
+        self.assertEqual(result["fetched_at"], fetched_at)
+        self.assertEqual(result["news_and_consensus"]["status"], "PERSISTED")
+
+    def test_scheduled_refresh_respects_rate_limit_cooldown(self):
+        fetched_at = time.time() - 10
+        payload = {
+            "instrument_key": "NSE_EQ|ABC",
+            "symbol": "ABC",
+            "fetched_at": fetched_at,
+            "derivatives": {
+                "status": "RATE_LIMITED",
+                "retry_after_seconds": 60,
+            },
+            "news_and_consensus": {"status": "OK"},
+        }
+        with (
+            patch.object(
+                stage3,
+                "read_stage_cache",
+                return_value={"payload": payload, "fetched_at": fetched_at},
+            ),
+            patch.object(
+                stage3,
+                "fetch_single_stock_enrichment",
+                new=AsyncMock(side_effect=AssertionError("cooldown must be honored")),
+            ),
+        ):
+            result = stage3.get_stage3_enrichment_cached(
+                instrument_key="NSE_EQ|ABC",
+                symbol="ABC",
+                access_token="token",
+                ttl_seconds=0,
+                force_refresh=True,
+            )
+
+        self.assertEqual(result["derivatives"]["status"], "RATE_LIMITED")
+        self.assertEqual(result["cache_source"], "TURSO_CACHE")
 
     def test_bulk_lookup_matches_scheduled_bse_cache_and_configured_token(self):
         listing = {
@@ -109,20 +180,20 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
             ),
             patch.object(
                 stage3,
-                "read_stage_cache_many",
-                return_value={
-                    scheduled_key: {"payload": payload, "fetched_at": now}
-                },
-            ) as read_many,
+                "scan_stage_cache",
+                return_value=[{
+                    "cache_key": scheduled_key,
+                    "payload": payload,
+                    "fetched_at": now,
+                }],
+            ) as scan,
         ):
             result = stage3.load_cached_stage3_enrichment(
                 [listing], "connected-user-token"
             )
 
         assert result["BSE_EQ|ABC"]["news_and_consensus"]["status"] == "OK"
-        requested_keys = read_many.call_args.args[1]
-        assert scheduled_key in requested_keys
-        assert len(requested_keys) == 4
+        scan.assert_called_once_with("stock_enrichment", "")
 
     def test_yahoo_symbol_uses_listing_exchange(self):
         self.assertEqual(stage3._to_yahoo_symbol("reliance", "NSE"), "RELIANCE.NS")
@@ -642,7 +713,7 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
                 ttl_seconds=-1,
             )
 
-    def test_rate_limited_cache_expires_early_to_allow_recovery(self):
+    def test_rate_limited_cache_stays_readable_until_explicit_retry(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             db_path = Path(temporary_directory) / "stage3.sqlite3"
             now = [1_800_000_000.0]
@@ -673,12 +744,20 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
                     db_path, "NSE_EQ|ABC", "ABC", "token"
                 )
                 now[0] += 2
-                retried = stage3.get_stage3_enrichment_cached(
+                stale = stage3.get_stage3_enrichment_cached(
                     db_path, "NSE_EQ|ABC", "ABC", "token"
+                )
+                retried = stage3.get_stage3_enrichment_cached(
+                    db_path,
+                    "NSE_EQ|ABC",
+                    "ABC",
+                    "token",
+                    force_refresh=True,
                 )
 
         self.assertEqual(first["cache_source"], "LIVE_API")
         self.assertEqual(cached["cache_source"], "CACHE")
+        self.assertEqual(stale["cache_source"], "STALE_CACHE")
         self.assertEqual(retried["cache_source"], "LIVE_API")
         self.assertEqual(len(calls), 2)
 

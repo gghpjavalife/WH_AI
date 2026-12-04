@@ -148,7 +148,7 @@ class Stage1LivePulseTests(unittest.TestCase):
                 )
 
         self.assertEqual(first["source"], "LIVE_API")
-        self.assertEqual(second["source"], "SESSION_CACHE")
+        self.assertEqual(second["source"], "CACHE")
         self.assertEqual(other_subset["source"], "LIVE_API")
         self.assertEqual(fetch.await_count, 2)
 
@@ -174,7 +174,7 @@ class Stage1LivePulseTests(unittest.TestCase):
         self.assertEqual(result["source"], "TURSO_CACHE")
         self.assertEqual(result["quotes"]["NSE_EQ|ONE"]["last_price"], 5.0)
 
-    def test_expired_turso_snapshot_returns_immediately_for_background_refresh(self):
+    def test_expired_turso_snapshot_is_returned_without_waiting_for_live_refresh(self):
         snapshot = {
             "payload": {"quotes": {"NSE_EQ|ONE": {"last_price": 5.0}}},
             "fetched_at": stage1.time.time() - stage1.DEFAULT_TTL_SECONDS - 1,
@@ -195,10 +195,34 @@ class Stage1LivePulseTests(unittest.TestCase):
             )
 
         self.assertEqual(result["source"], "STALE_CACHE")
-        self.assertTrue(result["refresh_required"])
+        self.assertFalse(result["refresh_required"])
         self.assertEqual(result["quotes"]["NSE_EQ|ONE"]["last_price"], 5.0)
 
-    def test_closed_market_uses_the_one_hour_snapshot_ttl(self):
+    def test_weekend_snapshot_older_than_a_day_is_returned_with_its_timestamp(self):
+        fetched_at = stage1.time.time() - 3 * 24 * 60 * 60
+        snapshot = {
+            "payload": {"quotes": {"NSE_EQ|ONE": {"last_price": 5.0}}},
+            "fetched_at": fetched_at,
+        }
+        with (
+            patch.object(stage1, "is_indian_market_open", return_value=False),
+            patch.object(stage1, "read_stage_cache", return_value=snapshot),
+            patch.object(
+                stage1,
+                "fetch_live_market_pulse",
+                new=AsyncMock(side_effect=AssertionError("must not refresh a read")),
+            ),
+        ):
+            result = stage1.get_stage1_pulse_cached(
+                instrument_keys=["NSE_EQ|ONE"],
+                access_token="token",
+            )
+
+        self.assertEqual(result["source"], "STALE_CACHE")
+        self.assertEqual(result["fetched_at"], fetched_at)
+        self.assertEqual(result["quotes"]["NSE_EQ|ONE"]["last_price"], 5.0)
+
+    def test_closed_market_returns_stale_snapshot_without_rejecting_it(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             db_path = Path(temporary_directory) / "stage1.sqlite3"
             cache_key, _ = stage1._cache_key(["NSE_EQ|ONE"])
@@ -221,7 +245,7 @@ class Stage1LivePulseTests(unittest.TestCase):
                     db_path, ["NSE_EQ|ONE"], "token"
                 )
 
-        self.assertEqual(result["source"], "CACHE")
+        self.assertEqual(result["source"], "STALE_CACHE")
         self.assertFalse(result["market_open"])
 
     def test_process_lease_coalesces_concurrent_session_refreshes(self):
