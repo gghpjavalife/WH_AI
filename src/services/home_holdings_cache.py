@@ -13,10 +13,6 @@ import pandas as pd
 from core.config import configured_value
 from core.logging import log_failure
 from services.cloud import execute_turso_query, turso_is_configured
-from services.stage2_feature_gatekeeper import (
-    GatekeeperConfig,
-    apply_jev_gatekeeper_rules,
-)
 from services.stage_cache import _timestamp_from_db, read_equity_scanner_meta
 from services.stage3_lazy_enrichment import _cache_key
 
@@ -285,46 +281,28 @@ def load_scanner_features_for_holdings(
 
 
 def apply_live_jev_gatekeeper(feature_row: Mapping[str, Any]) -> dict[str, Any]:
-    """Re-evaluate one cached feature row with the current default Jev rules."""
+    """Return the persisted Stage 2 decision for a cached scanner feature row."""
     payload = feature_row.get("row_payload")
     payload = payload if isinstance(payload, Mapping) else {}
-    quote = payload.get("quote")
-    quote = quote if isinstance(quote, Mapping) else {}
     feature_values = payload.get("features")
     feature_values = feature_values if isinstance(feature_values, Mapping) else {}
-    decision = payload.get("decision")
+    decision = feature_row.get("current_scanner_decision")
+    if not isinstance(decision, Mapping):
+        decision = payload.get("decision")
     decision = decision if isinstance(decision, Mapping) else {}
-    row = {
-        **feature_row,
-        "instrument_key": feature_row.get("instrument_key"),
-        "ltp": feature_row.get("ltp", quote.get("last_price")),
-        "spread_pct": feature_row.get("spread_pct", quote.get("bid_ask_spread_pct")),
-        "volume": feature_row.get("volume", quote.get("volume")),
-        "adx_14": feature_row.get("adx_14", feature_values.get("adx_14")),
-        "choppiness_14": feature_row.get(
-            "choppiness_14", feature_values.get("choppiness_14")
-        ),
-        "history_bars": payload.get("history_bars"),
-        "is_locked": feature_row.get(
-            "is_locked", quote.get("is_circuit_locked")
-        ),
-    }
-    config = {
-        name: getattr(GatekeeperConfig(), name)
-        for name in GatekeeperConfig.__dataclass_fields__
-    }
-    passed = not apply_jev_gatekeeper_rules(
-        pd.DataFrame.from_records([row]), config
-    ).empty
+    passed = decision.get("passed")
+    passed = passed if isinstance(passed, bool) else None
+    reject_reasons = decision.get("reject_reasons")
+    reject_reasons = (
+        [str(reason) for reason in reject_reasons]
+        if isinstance(reject_reasons, (list, tuple))
+        else []
+    )
     return {
         "passed": passed,
-        "signal_tier": decision.get("signal_tier") if passed else "REJECTED",
+        "signal_tier": decision.get("signal_tier"),
         "score": decision.get("score"),
-        "reject_reasons": (
-            []
-            if passed
-            else ["One or more current Jev rules are not satisfied."]
-        ),
+        "reject_reasons": reject_reasons,
         "investment_classification": dict(
             decision.get("investment_classification") or {}
         ),

@@ -145,11 +145,7 @@ def test_scanner_load_consumes_turso_snapshot_without_bootstrap_or_live_quotes()
             "request_stage0_refresh",
             side_effect=AssertionError("scanner load must not refresh market data"),
         ),
-        patch.object(
-            pipeline,
-            "_advance_automatic_stages",
-            side_effect=AssertionError("scanner load must consume the producer cache"),
-        ),
+        patch.object(pipeline, "_advance_automatic_stages") as advance_stages,
     ):
         app.run(timeout=10)
         assert not app.exception
@@ -161,6 +157,7 @@ def test_scanner_load_consumes_turso_snapshot_without_bootstrap_or_live_quotes()
     rows = show_table.call_args.args[0]
     assert [row["ticker"] for row in rows] == ["ABC"]
     assert any("no valid bid/ask spread" in item.value for item in app.warning)
+    advance_stages.assert_called()
 
 
 def test_scanner_reads_only_selected_listing_features():
@@ -673,6 +670,49 @@ def test_stage2_screens_cached_history_then_refreshes_after_background_sync(
     assert stage3.call_count == (2 if synced_count else 1)
     assert state["history_result"] == {"synced": synced_count, "skipped": 0}
     assert state["statuses"][2] == "success"
+
+
+def test_stage4_starts_automatically_once_stage3_is_ready():
+    state = pipeline._new_pipeline_state("signature")
+    state["stage1_result"] = {
+        "quotes": {"NSE_EQ|ABC": {"last_price": 123.0}},
+        "fetched_at": 1234.0,
+    }
+    state["stage3_attempted"] = True
+    state["statuses"][3] = "success"
+    candidates = [{"instrument_key": "NSE_EQ|ABC"}]
+
+    with (
+        patch.object(
+            pipeline, "_stage4_screened_candidates", return_value=candidates
+        ),
+        patch.object(pipeline, "_start_stage4_batch") as start_stage4,
+    ):
+        assert pipeline._advance_automatic_stage4(state, _UNIVERSE, {"macro": {}})
+        assert not pipeline._advance_automatic_stage4(state, _UNIVERSE, {"macro": {}})
+        state["stage1_result"]["fetched_at"] = 1235.0
+        assert pipeline._advance_automatic_stage4(state, _UNIVERSE, {"macro": {}})
+
+    assert start_stage4.call_count == 2
+    start_stage4.assert_called_with(
+        state,
+        _UNIVERSE,
+        {"macro": {}},
+        {"NSE_EQ|ABC": {"last_price": 123.0}},
+        1235.0,
+    )
+
+
+def test_stage4_waits_for_stage3_background_work():
+    state = pipeline._new_pipeline_state("signature")
+    state["stage3_attempted"] = True
+    state["stage3_future"] = Future()
+    state["statuses"][3] = "running"
+
+    with patch.object(pipeline, "_start_stage4_batch") as start_stage4:
+        assert not pipeline._advance_automatic_stage4(state, _UNIVERSE, None)
+
+    start_stage4.assert_not_called()
 
 
 def test_stage_timestamp_comes_only_from_turso_data():
@@ -1360,7 +1400,8 @@ def test_snapshot_hydration_does_not_claim_visible_enrichment_is_running():
 
     assert state["statuses"][3] == "refresh_required"
     assert state["messages"][3] == (
-        "Loaded cached enrichment for 0 of 1 stocks; missing data loads when visible."
+        "Loaded cached enrichment for 0 of 1 Stage 2-passed stocks; "
+        "missing data loads when visible."
     )
 
 

@@ -488,6 +488,68 @@ def _advance_automatic_stages(
     return False
 
 
+def _advance_automatic_stage4(
+    state: dict[str, Any],
+    instruments: list[dict[str, Any]],
+    stage0_snapshot: dict[str, Any] | None,
+) -> bool:
+    stage1_result = state.get("stage1_result")
+    quotes = (
+        stage1_result.get("quotes")
+        if isinstance(stage1_result, dict)
+        and isinstance(stage1_result.get("quotes"), dict)
+        else {}
+    )
+    if (
+        not state.get("stage3_attempted")
+        or state.get("stage3_future") is not None
+        or state["statuses"][3] not in {"success", "refresh_required"}
+        or state["statuses"][4] == "running"
+    ):
+        return False
+    candidates = _stage4_screened_candidates(state, instruments, quotes)
+    if not candidates:
+        return False
+    stage3_results = state.get("stage3_results")
+    stage3_results = stage3_results if isinstance(stage3_results, dict) else {}
+    candidate_keys = {item["instrument_key"] for item in candidates}
+    work_signature = (
+        stage1_result.get("fetched_at")
+        if isinstance(stage1_result, dict)
+        else None,
+        tuple(
+            sorted(
+                json.dumps(item, sort_keys=True, default=str)
+                for item in candidates
+            )
+        ),
+        tuple(
+            sorted(
+                (
+                    key,
+                    result.get("fetched_at"),
+                )
+                for key, result in stage3_results.items()
+                if key in candidate_keys and isinstance(result, dict)
+            )
+        ),
+    )
+    if state.get("stage4_auto_signature") == work_signature:
+        return False
+    state["stage4_auto_signature"] = work_signature
+    _start_stage4_batch(
+        state,
+        instruments,
+        stage0_snapshot,
+        quotes,
+        stage1_result.get("fetched_at")
+        if isinstance(stage1_result, dict)
+        else None,
+    )
+    _consume_stage4_future(state)
+    return True
+
+
 def _stage0_prepare(
     symbols: list[str], *, hydrate_fundamentals: bool = True
 ) -> dict[str, Any]:
@@ -681,6 +743,7 @@ def _new_pipeline_state(signature: str) -> dict[str, Any]:
         "stage4_results": {},
         "stage4_errors": {},
         "stage4_future": None,
+        "stage4_auto_signature": None,
         "visible_stage3_future": None,
         "visible_stage3_symbols": set(),
         "visible_stage3_progress_events": None,
@@ -4776,6 +4839,18 @@ def render_equity_pipeline(
         _consume_stage4_future(state)
 
     market_regime = _nifty_market_regime(stage0_snapshot)
+    if symbols and instruments:
+        _advance_automatic_stages(
+            state,
+            symbols,
+            instruments,
+            market_regime,
+            enrich_rejected=enrich_all_portfolio,
+        )
+
+    if symbols:
+        _advance_automatic_stage4(state, instruments, stage0_snapshot)
+
     if not isinstance(scanner_meta, dict):
         st.info(
             "The producer has not published an equity scanner snapshot yet. "

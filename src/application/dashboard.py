@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, time as datetime_time, timedelta
 from math import isfinite
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
@@ -248,6 +249,9 @@ def _initialize_session() -> None:
         "mutual_fund_error": None, "mutual_fund_updated_at": None,
         "mutual_fund_manual_import": False, "mutual_fund_upload_digest": None,
         "mutual_fund_upload_error": None, "balance": 0.0, "last_sync": None,
+        "broker_refresh_backoff_until": None,
+        "home_broker_auto_refresh": True,
+        "broker_initial_sync_pending": False,
         "last_sync_attempt": None, "sync_failed": False, "broker_data_errors": {},
         "risk_high_water": {}, "risk_alerts": [], "risk_errors": [],
         "alerted_risk_channels": [], "analysis_result": None,
@@ -804,9 +808,13 @@ def _complete_broker_login(
     st.session_state.token = token
     st.session_state.broker_state = adapter
     st.session_state.broker_name = broker_name
-    st.session_state["home_broker_auto_refresh"] = True
+    st.session_state["home_broker_auto_refresh"] = bool(
+        st.session_state.get("home_broker_auto_refresh", True)
+    )
     st.session_state["home_broker_refresh_requested"] = False
-    st.session_state["home_broker_auto_refresh_due"] = True
+    st.session_state["broker_initial_sync_pending"] = True
+    st.session_state["home_broker_auto_refresh_due"] = False
+    st.session_state["broker_refresh_backoff_until"] = None
     st.session_state["broker_sync_in_progress"] = False
     st.session_state.stock_context_cache = {}
     st.session_state.broker_profile_name = ""
@@ -1322,6 +1330,7 @@ def polling_sequence() -> None:
         )
         st.session_state["home_broker_refresh_requested"] = False
         st.session_state["home_broker_auto_refresh_due"] = False
+        st.session_state["broker_initial_sync_pending"] = False
         st.session_state["broker_sync_in_progress"] = True
         data_errors: dict[str, str] = {}
         data_refreshed = False
@@ -1361,6 +1370,8 @@ def polling_sequence() -> None:
                         ValueError,
                         RuntimeError,
                     ) as error:
+                        if isinstance(error, BrokerAPIError):
+                            _record_broker_refresh_backoff(error)
                         diagnostic = log_failure(
                             operations[feed], error, broker=broker_name
                         )
@@ -2662,49 +2673,51 @@ def _render_workspace_account_context(
     scope: str,
     profile_name: str,
 ) -> None:
-    status_column, account_column = st.columns(
-        [2, 3],
-        vertical_alignment="center",
-        gap="small",
-    )
-    with status_column:
+    with st.container(gap="small"):
         last_sync = st.session_state.last_sync
         account_status = f"{st.session_state.broker_name} connected"
-        st.badge(
-            account_status,
-            icon=":material/check_circle:",
-            color="green",
-        )
-        if last_sync:
-            st.markdown(
-                ":gray[Last broker sync:] "
-                '<span style="color:rgba(250,250,250,.6);font-size:.875rem">'
-                f"<strong>{last_sync.strftime('%d %b %Y, %H:%M:%S IST')}</strong>"
-                "</span>",
-                unsafe_allow_html=True,
-            )
-        else:
-            st.caption("Broker data sync pending")
-    with account_column:
-        if profile_name:
-            st.html(
-                signed_in_label_html(profile_name),
-                width="content",
-            )
-        with st.container(
-            horizontal=True,
-            horizontal_alignment="right",
+        status_column, auto_column, refresh_column, disconnect_column = st.columns(
+            [6, 1, 1.3, 0.55],
             vertical_alignment="center",
             gap="small",
-            wrap=True,
-        ):
+        )
+        with status_column:
+            with st.container(
+                horizontal=True,
+                vertical_alignment="center",
+                gap="small",
+            ):
+                st.badge(
+                    account_status,
+                    icon=":material/check_circle:",
+                    color="green",
+                )
+                if profile_name:
+                    st.html(
+                        signed_in_label_html(profile_name),
+                        width="content",
+                    )
+        with auto_column:
+            if scope == "home":
+                st.toggle(
+                    "Auto",
+                    key="home_broker_auto_refresh",
+                    help=(
+                        "Automatically refresh broker cash and holdings every "
+                        "60 seconds."
+                    ),
+                    on_change=_on_home_broker_auto_refresh_changed,
+                )
+        with refresh_column:
             st.button(
-                "Refresh holdings" if scope == "home" else "Refresh",
+                "Refresh",
                 key=f"workspace_refresh_{scope}",
-                icon=":material/refresh:",
+                icon=":material/sync:",
                 help="Refresh cash, positions, equity, and mutual-fund holdings.",
                 on_click=_request_broker_refresh,
+                width="stretch",
             )
+        with disconnect_column:
             st.button(
                 " ",
                 key=f"workspace_disconnect_{scope}",
@@ -2712,36 +2725,31 @@ def _render_workspace_account_context(
                 on_click=_logout,
                 icon=":material/swap_horiz:",
                 help="Disconnect this broker and connect another account.",
+                width="stretch",
             )
+        status_parts = []
+        if last_sync:
+            status_parts.append(
+                f"Last sync: {last_sync.strftime('%d %b %Y, %H:%M IST')}"
+            )
+        else:
+            status_parts.append("Broker data sync pending")
         if scope == "home":
-            if "home_broker_auto_refresh" not in st.session_state:
-                st.session_state["home_broker_auto_refresh"] = bool(
-                    st.session_state.get("token")
-                    and st.session_state.get("broker_state")
-                )
-            controls_column, synced_column = st.columns(
-                [3, 2], vertical_alignment="center", gap="small"
-            )
-            with controls_column:
-                st.toggle(
-                    "Auto-refresh broker cash & holdings (60s)",
-                    key="home_broker_auto_refresh",
-                    on_change=_on_home_broker_auto_refresh_changed,
-                    help=(
-                        "Refreshes this session's broker cash, holdings, and "
-                        "positions every 60 seconds."
-                    ),
-                )
-            with synced_column:
-                last_sync = st.session_state.get("last_sync")
-                if last_sync:
-                    st.caption(f"Broker synced: {last_sync.strftime('%H:%M:%S IST')}")
             _home_broker_auto_refresh_fragment()
+            pause_message = _home_auto_refresh_pause_message()
+            if pause_message:
+                status_parts.append(pause_message)
+        st.caption(" · ".join(status_parts))
     if st.session_state.sync_failed:
-        st.warning(
-            "Some broker data could not be refreshed; showing the last "
-            "successful data."
+        has_locked_error = any(
+            re.search(r"\bHTTP\s+423\b", str(diagnostic), re.IGNORECASE)
+            for diagnostic in st.session_state.broker_data_errors.values()
         )
+        if not has_locked_error:
+            st.warning(
+                "Some broker data could not be refreshed; showing the last "
+                "successful data."
+            )
         with st.expander("Refresh diagnostics"):
             for feed, diagnostic in st.session_state.broker_data_errors.items():
                 st.caption(f"**{feed.replace('_', ' ').title()}:** {diagnostic}")
@@ -3149,19 +3157,124 @@ def _render_portfolio_ai_review() -> None:
         )
 
 def _request_broker_refresh() -> None:
+    st.session_state["broker_refresh_backoff_until"] = None
     st.session_state["home_broker_refresh_requested"] = True
+
+
+def _ist_now(now: datetime | None = None) -> datetime:
+    ist = ZoneInfo("Asia/Kolkata")
+    current = now or datetime.now(ist)
+    if current.tzinfo is None:
+        return current.replace(tzinfo=ist)
+    return current.astimezone(ist)
+
+
+def _is_nightly_settlement_window(now: datetime | None = None) -> bool:
+    local_now = _ist_now(now).time().replace(tzinfo=None)
+    return local_now >= datetime_time(23, 55) or local_now < datetime_time(1, 30)
+
+
+def _nightly_settlement_end(now: datetime | None = None) -> datetime | None:
+    current = _ist_now(now)
+    if not _is_nightly_settlement_window(current):
+        return None
+    end_date = current.date()
+    if current.time().replace(tzinfo=None) >= datetime_time(23, 55):
+        end_date += timedelta(days=1)
+    return datetime.combine(
+        end_date,
+        datetime_time(1, 30),
+        tzinfo=ZoneInfo("Asia/Kolkata"),
+    )
+
+
+def _active_broker_refresh_backoff(
+    now: datetime | None = None,
+) -> datetime | None:
+    state = st.session_state
+    until = state.get("broker_refresh_backoff_until")
+    if not isinstance(until, datetime):
+        if until is not None:
+            state["broker_refresh_backoff_until"] = None
+        return None
+    current = _ist_now(now)
+    until = _ist_now(until)
+    if until <= current:
+        state["broker_refresh_backoff_until"] = None
+        return None
+    return until
+
+
+def _record_broker_refresh_backoff(
+    error: BaseException,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    status = getattr(error, "status_code", None) or getattr(error, "status", None)
+    if status is None:
+        match = re.search(r"\bHTTP\s+(423)\b", str(error), re.IGNORECASE)
+        status = int(match.group(1)) if match else None
+    try:
+        is_locked = int(status) == 423
+    except (TypeError, ValueError):
+        is_locked = False
+    if not is_locked:
+        return False
+    current = _ist_now(now)
+    backoff_until = current + timedelta(seconds=600)
+    settlement_end = _nightly_settlement_end(current)
+    if settlement_end is not None:
+        backoff_until = max(backoff_until, settlement_end)
+    st.session_state["broker_refresh_backoff_until"] = backoff_until
+    st.session_state["home_broker_auto_refresh_due"] = False
+    return True
+
+
+def _home_auto_refresh_pause_message(
+    now: datetime | None = None,
+) -> str | None:
+    state = st.session_state
+    if (
+        not state.get("home_broker_auto_refresh")
+        or not state.get("token")
+        or not state.get("broker_state")
+    ):
+        return None
+    backoff_until = _active_broker_refresh_backoff(now)
+    if backoff_until is not None:
+        if _is_nightly_settlement_window(now):
+            return (
+                "Broker ledger locked (HTTP 423) — auto-refresh paused until "
+                f"{backoff_until.strftime('%H:%M')} IST"
+            )
+        return "Broker ledger locked (HTTP 423) — auto-refresh paused for 10m"
+    if _is_nightly_settlement_window(now):
+        return (
+            "Broker auto-refresh paused during nightly settlement "
+            "(23:55–01:30 IST)"
+        )
+    return None
 
 
 def _should_sync_broker_data() -> bool:
     state = st.session_state
-    requested = state.get("home_broker_refresh_requested") or (
-        state.get("home_broker_auto_refresh")
-        and state.get("home_broker_auto_refresh_due")
+    manual_requested = state.get("home_broker_refresh_requested")
+    automatic_requested = (
+        (
+            state.get("home_broker_auto_refresh")
+            and state.get("home_broker_auto_refresh_due")
+        )
+        or state.get("broker_initial_sync_pending")
+    )
+    automatic_requested = (
+        automatic_requested
+        and not _is_nightly_settlement_window()
+        and _active_broker_refresh_backoff() is None
     )
     return bool(
         state.get("token")
         and state.get("broker_state")
-        and requested
+        and (manual_requested or automatic_requested)
         and not state.get("broker_sync_in_progress")
     )
 
@@ -3173,19 +3286,28 @@ def _on_home_broker_auto_refresh_changed() -> None:
         st.session_state["home_broker_auto_refresh_due"] = False
 
 
-def _mark_home_auto_refresh_due() -> bool:
+def _mark_home_auto_refresh_due(now: datetime | None = None) -> bool:
     state = st.session_state
     if (
         not state.get("home_broker_auto_refresh")
         or not state.get("token")
         or not state.get("broker_state")
         or state.get("broker_sync_in_progress")
-        or state.get("home_broker_auto_refresh_due")
     ):
         return False
+    if (
+        _is_nightly_settlement_window(now)
+        or _active_broker_refresh_backoff(now) is not None
+    ):
+        state["home_broker_auto_refresh_due"] = False
+        return False
+    if state.get("home_broker_auto_refresh_due"):
+        return False
     last_attempt = state.get("last_sync_attempt")
-    now = datetime.now(ZoneInfo(settings.timezone))
-    if last_attempt is None or now - last_attempt >= timedelta(seconds=60):
+    current = _ist_now(now)
+    if last_attempt is None or current - _ist_now(last_attempt) >= timedelta(
+        seconds=60
+    ):
         state["home_broker_auto_refresh_due"] = True
         return True
     return False
@@ -3205,6 +3327,8 @@ def _logout() -> None:
     st.session_state["home_broker_auto_refresh"] = False
     st.session_state["home_broker_refresh_requested"] = False
     st.session_state["home_broker_auto_refresh_due"] = False
+    st.session_state["broker_initial_sync_pending"] = False
+    st.session_state["broker_refresh_backoff_until"] = None
     st.session_state["broker_sync_in_progress"] = False
     active_analysis_job = st.session_state.pop("analysis_job", None)
     if active_analysis_job:

@@ -1,5 +1,7 @@
 import unittest
+from datetime import datetime, timedelta
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from streamlit.testing.v1 import AppTest
 
@@ -24,8 +26,26 @@ _render_workspace_account_context("home", "")
         app.run(timeout=10)
         self.assertFalse(app.exception)
         self.assertIn("home_broker_auto_refresh", {item.key for item in app.toggle})
-        self.assertTrue(app.toggle[0].value)
+        self.assertEqual(
+            app.toggle(key="home_broker_auto_refresh").label,
+            "Auto",
+        )
         self.assertIn("workspace_refresh_home", {item.key for item in app.button})
+        self.assertEqual(
+            next(
+                item.label
+                for item in app.button
+                if item.key == "workspace_refresh_home"
+            ),
+            "Refresh",
+        )
+        self.assertEqual(
+            app.button[-1].key,
+            "workspace_disconnect_home",
+        )
+        self.assertFalse(
+            any("Broker synced:" in item.value for item in app.caption)
+        )
 
     def test_broker_api_sync_requires_manual_request_or_enabled_auto_refresh(self):
         state = {
@@ -36,7 +56,10 @@ _render_workspace_account_context("home", "")
             "home_broker_auto_refresh_due": False,
             "broker_sync_in_progress": False,
         }
-        with patch.object(dashboard.st, "session_state", state):
+        with (
+            patch.object(dashboard.st, "session_state", state),
+            patch.object(dashboard, "_is_nightly_settlement_window", return_value=False),
+        ):
             self.assertFalse(dashboard._should_sync_broker_data())
             state["home_broker_auto_refresh_due"] = True
             self.assertFalse(dashboard._should_sync_broker_data())
@@ -59,11 +82,148 @@ _render_workspace_account_context("home", "")
             "broker_sync_in_progress": False,
             "last_sync_attempt": None,
         }
-        with patch.object(dashboard.st, "session_state", state):
+        with (
+            patch.object(dashboard.st, "session_state", state),
+            patch.object(dashboard, "_is_nightly_settlement_window", return_value=False),
+        ):
             self.assertTrue(dashboard._mark_home_auto_refresh_due())
             self.assertTrue(state["home_broker_auto_refresh_due"])
             self.assertFalse(dashboard._mark_home_auto_refresh_due())
             self.assertTrue(dashboard._should_sync_broker_data())
+
+    def test_auto_refresh_skips_nightly_settlement_but_manual_refresh_is_allowed(self):
+        state = {
+            "token": "session-token",
+            "broker_state": object(),
+            "home_broker_auto_refresh": True,
+            "home_broker_auto_refresh_due": True,
+            "broker_sync_in_progress": False,
+            "last_sync_attempt": None,
+            "home_broker_refresh_requested": False,
+        }
+        late_evening = datetime(2026, 12, 4, 23, 56, tzinfo=ZoneInfo("Asia/Kolkata"))
+        with patch.object(dashboard.st, "session_state", state):
+            self.assertFalse(dashboard._mark_home_auto_refresh_due(late_evening))
+            self.assertFalse(state["home_broker_auto_refresh_due"])
+            self.assertFalse(dashboard._should_sync_broker_data())
+            self.assertEqual(
+                dashboard._home_auto_refresh_pause_message(late_evening),
+                "Broker auto-refresh paused during nightly settlement "
+                "(23:55–01:30 IST)",
+            )
+            dashboard._request_broker_refresh()
+            self.assertTrue(dashboard._should_sync_broker_data())
+
+    def test_http_423_sets_ten_minute_auto_refresh_cooldown(self):
+        now = datetime(2026, 12, 4, 14, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+        state = {
+            "token": "session-token",
+            "broker_state": object(),
+            "home_broker_auto_refresh": True,
+            "home_broker_auto_refresh_due": True,
+            "broker_sync_in_progress": False,
+            "last_sync_attempt": None,
+            "home_broker_refresh_requested": False,
+        }
+        with patch.object(dashboard.st, "session_state", state):
+            self.assertTrue(
+                dashboard._record_broker_refresh_backoff(
+                    dashboard.BrokerAPIError(
+                        "Upstox temporarily locked request (HTTP 423)."
+                    ),
+                    now=now,
+                )
+            )
+            self.assertEqual(
+                state["broker_refresh_backoff_until"],
+                now + timedelta(minutes=10),
+            )
+            self.assertFalse(dashboard._mark_home_auto_refresh_due(now))
+            self.assertFalse(dashboard._should_sync_broker_data())
+            self.assertEqual(
+                dashboard._home_auto_refresh_pause_message(now),
+                "Broker ledger locked (HTTP 423) — auto-refresh paused for 10m",
+            )
+            self.assertTrue(dashboard._mark_home_auto_refresh_due(
+                now + timedelta(minutes=10, seconds=1)
+            ))
+            self.assertIsNone(state["broker_refresh_backoff_until"])
+
+    def test_http_423_during_settlement_pauses_until_0130_ist(self):
+        now = datetime(2026, 12, 5, 0, 48, tzinfo=ZoneInfo("Asia/Kolkata"))
+        state = {
+            "token": "session-token",
+            "broker_state": object(),
+            "home_broker_auto_refresh": True,
+            "home_broker_auto_refresh_due": False,
+            "broker_sync_in_progress": False,
+            "last_sync_attempt": None,
+            "home_broker_refresh_requested": False,
+        }
+        with patch.object(dashboard.st, "session_state", state):
+            self.assertTrue(
+                dashboard._record_broker_refresh_backoff(
+                    dashboard.BrokerAPIError("Cash refresh failed (HTTP 423)."),
+                    now=now,
+                )
+            )
+            resume_at = datetime(
+                2026, 12, 5, 1, 30, tzinfo=ZoneInfo("Asia/Kolkata")
+            )
+            self.assertEqual(state["broker_refresh_backoff_until"], resume_at)
+            self.assertEqual(
+                dashboard._home_auto_refresh_pause_message(now),
+                "Broker ledger locked (HTTP 423) — auto-refresh paused until "
+                "01:30 IST",
+            )
+            self.assertFalse(dashboard._mark_home_auto_refresh_due(
+                datetime(2026, 12, 5, 1, 29, tzinfo=ZoneInfo("Asia/Kolkata"))
+            ))
+            self.assertTrue(dashboard._mark_home_auto_refresh_due(
+                datetime(2026, 12, 5, 1, 31, tzinfo=ZoneInfo("Asia/Kolkata"))
+            ))
+            self.assertIsNone(state["broker_refresh_backoff_until"])
+
+    def test_http_423_just_before_midnight_pauses_until_next_day_0130(self):
+        now = datetime(2026, 12, 4, 23, 56, tzinfo=ZoneInfo("Asia/Kolkata"))
+        state = {"broker_refresh_backoff_until": None}
+        with patch.object(dashboard.st, "session_state", state):
+            self.assertTrue(
+                dashboard._record_broker_refresh_backoff(
+                    dashboard.BrokerAPIError("Cash refresh failed (HTTP 423)."),
+                    now=now,
+                )
+            )
+        self.assertEqual(
+            state["broker_refresh_backoff_until"],
+            datetime(2026, 12, 5, 1, 30, tzinfo=ZoneInfo("Asia/Kolkata")),
+        )
+
+    def test_manual_refresh_clears_423_cooldown(self):
+        state = {
+            "broker_refresh_backoff_until": datetime.now(ZoneInfo("Asia/Kolkata"))
+            + timedelta(minutes=10),
+            "home_broker_refresh_requested": False,
+        }
+        with patch.object(dashboard.st, "session_state", state):
+            dashboard._request_broker_refresh()
+
+        self.assertIsNone(state["broker_refresh_backoff_until"])
+        self.assertTrue(state["home_broker_refresh_requested"])
+
+    def test_auto_refresh_control_is_not_in_user_settings(self):
+        source = """
+import streamlit as st
+from ui.user_settings import _settings_dialog
+_settings_dialog("auto-refresh-test-user")
+"""
+        app = AppTest.from_string(source).run(timeout=10)
+
+        self.assertFalse(app.exception)
+        self.assertNotIn(
+            "settings_home_broker_auto_refresh",
+            {widget.key for widget in app.toggle},
+        )
 
     def test_auto_refresh_control_state_is_isolated_and_disconnect_resets_it(self):
         source = """
@@ -83,6 +243,9 @@ st.write({
         first = AppTest.from_string(source)
         first.session_state["home_broker_auto_refresh"] = True
         first.session_state["token"] = "session-one-token"
+        first.session_state["broker_refresh_backoff_until"] = datetime.now(
+            ZoneInfo("Asia/Kolkata")
+        ) + timedelta(minutes=10)
         with patch.object(dashboard, "_cancel_holding_jobs"), \
                 patch.object(dashboard, "cancel_scanner_jobs"):
             first.run(timeout=10)
@@ -107,6 +270,7 @@ st.write({
         self.assertFalse(first.session_state["home_broker_auto_refresh"])
         self.assertFalse(first.session_state["home_broker_auto_refresh_due"])
         self.assertIsNone(first.session_state["token"])
+        self.assertIsNone(first.session_state["broker_refresh_backoff_until"])
 
     def test_account_switch_enables_auto_refresh_by_default(self):
         app = AppTest.from_string("""
@@ -117,13 +281,50 @@ st.write(st.session_state.get("home_broker_auto_refresh"))
 """)
         app.session_state["home_broker_auto_refresh"] = True
         app.session_state["home_broker_auto_refresh_due"] = True
+        app.session_state["broker_refresh_backoff_until"] = datetime.now(
+            ZoneInfo("Asia/Kolkata")
+        ) + timedelta(minutes=10)
         with patch.object(dashboard, "_cancel_holding_jobs"), \
                 patch.object(dashboard, "cancel_scanner_jobs"):
             app.run(timeout=10)
         self.assertFalse(app.exception)
         self.assertEqual(app.session_state["broker_name"], "Zerodha")
         self.assertTrue(app.session_state["home_broker_auto_refresh"])
-        self.assertTrue(app.session_state["home_broker_auto_refresh_due"])
+        self.assertFalse(app.session_state["home_broker_auto_refresh_due"])
+        self.assertTrue(app.session_state["broker_initial_sync_pending"])
+        self.assertIsNone(app.session_state["broker_refresh_backoff_until"])
+
+    def test_initial_broker_sync_runs_even_when_auto_refresh_is_off(self):
+        state = {
+            "token": "token",
+            "broker_state": object(),
+            "home_broker_auto_refresh": False,
+            "home_broker_auto_refresh_due": False,
+            "broker_initial_sync_pending": True,
+            "home_broker_refresh_requested": False,
+            "broker_sync_in_progress": False,
+        }
+        with (
+            patch.object(dashboard.st, "session_state", state),
+            patch.object(dashboard, "_is_nightly_settlement_window", return_value=False),
+        ):
+            self.assertTrue(dashboard._should_sync_broker_data())
+
+    def test_initial_broker_sync_waits_out_nightly_settlement(self):
+        state = {
+            "token": "token",
+            "broker_state": object(),
+            "home_broker_auto_refresh": False,
+            "home_broker_auto_refresh_due": False,
+            "broker_initial_sync_pending": True,
+            "home_broker_refresh_requested": False,
+            "broker_sync_in_progress": False,
+        }
+        with (
+            patch.object(dashboard.st, "session_state", state),
+            patch.object(dashboard, "_is_nightly_settlement_window", return_value=True),
+        ):
+            self.assertFalse(dashboard._should_sync_broker_data())
 
 
 if __name__ == "__main__":

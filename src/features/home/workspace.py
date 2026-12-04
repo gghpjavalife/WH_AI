@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import datetime
+import sqlite3
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -48,6 +51,148 @@ ALLOCATION_COLORS = {
         "Futures": "#475569",
     },
 }
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def _scanner_quote_updated_at(
+    scanner_features: dict[str, dict[str, Any]],
+) -> datetime | None:
+    timestamps = []
+    for feature in scanner_features.values():
+        if not isinstance(feature, dict):
+            continue
+        payload = feature.get("row_payload")
+        quote = payload.get("quote") if isinstance(payload, dict) else None
+        if not isinstance(quote, dict):
+            continue
+        value = quote.get("timestamp") or quote.get("last_trade_time")
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            if isinstance(value, (int, float)) or (
+                isinstance(value, str) and value.strip().isdigit()
+            ):
+                epoch = float(value)
+                if epoch > 1e12:
+                    epoch /= 1000
+                updated_at = datetime.fromtimestamp(epoch, _IST)
+            elif isinstance(value, str):
+                updated_at = datetime.fromisoformat(
+                    value.strip().replace("Z", "+00:00")
+                )
+                if updated_at.tzinfo is None:
+                    updated_at = updated_at.replace(tzinfo=_IST)
+                updated_at = updated_at.astimezone(_IST)
+            else:
+                continue
+        except (OverflowError, OSError, TypeError, ValueError):
+            continue
+        timestamps.append(updated_at)
+    return max(timestamps) if timestamps else None
+
+
+def _market_data_refresh_label(value: datetime | None) -> str | None:
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=_IST)
+    return value.astimezone(_IST).strftime(
+        "Market data updated · %d %b %Y, %H:%M IST"
+    )
+
+
+def _apply_current_scanner_decisions(
+    scanner_features: dict[str, dict[str, Any]],
+    batch_id: str | None,
+) -> None:
+    if not scanner_features:
+        return
+
+    from features.equities.pipeline import (
+        GatekeeperConfig,
+        _nifty_market_regime,
+        _scanner_snapshot_table_rows,
+    )
+    from services.stage0_bootstrap import read_stage0_cache
+
+    pipeline_states = st.session_state.get("_equity_pipeline_state")
+    pipeline_state = (
+        pipeline_states.get("equities")
+        if isinstance(pipeline_states, dict)
+        else None
+    )
+    pipeline_state = pipeline_state if isinstance(pipeline_state, dict) else {}
+    config_values = pipeline_state.get("gatekeeper_config")
+    config = GatekeeperConfig(
+        **(config_values if isinstance(config_values, dict) else {})
+    )
+    market_regime = pipeline_state.get("market_regime")
+    if not isinstance(market_regime, dict):
+        try:
+            market_regime = _nifty_market_regime(read_stage0_cache())
+        except (OSError, RuntimeError, sqlite3.Error, TimeoutError) as error:
+            log_failure("Home holdings Stage 0 regime read", error)
+            market_regime = _nifty_market_regime(None)
+
+    snapshot_rows = []
+    instruments = []
+    for feature in scanner_features.values():
+        if not isinstance(feature, dict):
+            continue
+        instrument_key = str(feature.get("instrument_key") or "").strip().upper()
+        if not instrument_key:
+            continue
+        payload = feature.get("row_payload")
+        payload = dict(payload) if isinstance(payload, dict) else {}
+        scanner_fields = {
+            field: feature.get(field)
+            for field in (
+                "ltp",
+                "spread_pct",
+                "volume",
+                "turnover_20d",
+                "adx_14",
+                "choppiness_14",
+                "piotroski_f",
+                "altman_z",
+                "promoter_pledge_pct",
+                "horizon_tag",
+                "is_locked",
+            )
+        }
+        scanner_fields["history_bars"] = payload.get("history_bars")
+        payload["scanner_fields"] = scanner_fields
+        exchange = str(feature.get("exchange") or "").strip().upper()
+        instruments.append(
+            {
+                "instrument_key": instrument_key,
+                "symbol": str(feature.get("ticker") or "").strip().upper(),
+                "segment": "BSE_EQ" if exchange == "BSE" else "NSE_EQ",
+            }
+        )
+        snapshot_rows.append(
+            {
+                "instrument_key": instrument_key,
+                "symbol": feature.get("ticker"),
+                "payload": payload,
+            }
+        )
+
+    _, decisions, _, _, _ = _scanner_snapshot_table_rows(
+        {"batch_id": batch_id, "rows": snapshot_rows},
+        instruments,
+        config,
+        market_regime,
+    )
+    for feature in scanner_features.values():
+        if not isinstance(feature, dict):
+            continue
+        instrument_key = str(feature.get("instrument_key") or "").strip().upper()
+        decision = decisions.get(instrument_key)
+        if decision is None:
+            feature.pop("current_scanner_decision", None)
+        else:
+            feature["current_scanner_decision"] = asdict(decision)
 
 
 def build_allocation_chart(
@@ -217,6 +362,7 @@ def _render_home_holdings(
     sync_home_holdings_scanner_cache(equity_holdings, trading_positions)
     scanner_features = st.session_state.get("home_scanner_features", {})
     scanner_features = scanner_features if isinstance(scanner_features, dict) else {}
+    scanner_market_data_at = st.session_state.get("home_scanner_market_data_at")
     scanner_published_at_ist = st.session_state.get(
         "home_scanner_published_at_ist"
     )
@@ -250,6 +396,11 @@ def _render_home_holdings(
                 equity_display = build_equity_holdings_display(
                     equity_holdings, total_investments
                 )
+                refresh_label = _market_data_refresh_label(
+                    scanner_market_data_at
+                )
+                if refresh_label:
+                    st.caption(refresh_label)
                 render_stock_holdings_table(
                     equity_display,
                     key="home_equity_holdings_table",
@@ -383,27 +534,28 @@ def sync_home_holdings_scanner_cache(
     batch_id = str(meta.get("active_batch_id") or "").strip() or None
     previous_keys = st.session_state.get("home_scanner_holding_keys")
     published_at = meta.get("published_at_ist")
-    if published_at and show_status:
-        st.caption(
-            f"Scanner signals synced: {published_at} "
-            "(IST; updates every 30 seconds)"
-        )
-    elif batch_id is None and show_status:
-        st.caption("No database timestamp")
+    st.session_state["home_scanner_published_at_ist"] = published_at
     if (
         st.session_state.get("home_scanner_batch_id") == batch_id
         and previous_keys == holding_keys
     ):
+        scanner_features = st.session_state.get("home_scanner_features", {})
+        if isinstance(scanner_features, dict):
+            st.session_state["home_scanner_market_data_at"] = (
+                _scanner_quote_updated_at(scanner_features)
+            )
+            _apply_current_scanner_decisions(scanner_features, batch_id)
         return
     features = load_scanner_features_for_holdings(
         holdings, active_batch_id=batch_id, broker=broker
     )
     st.session_state["home_scanner_features"] = features
+    st.session_state["home_scanner_market_data_at"] = (
+        _scanner_quote_updated_at(features)
+    )
+    _apply_current_scanner_decisions(features, batch_id)
     st.session_state["home_scanner_holding_keys"] = holding_keys
     st.session_state["home_scanner_batch_id"] = batch_id
-    st.session_state["home_scanner_published_at_ist"] = meta.get(
-        "published_at_ist"
-    )
     st.session_state.pop("home_scanner_read_error", None)
 
 
