@@ -233,6 +233,18 @@ def execute_full_universe_stage1_stage2_job() -> str:
         )
         batch_id = datetime.now(_IST).strftime("%Y%m%d_%H%M%S_%f")
         rows = features.to_dict(orient="records")
+        for row in rows:
+            payload = row.get("row_payload")
+            payload = dict(payload) if isinstance(payload, dict) else {}
+            payload["macro"] = (
+                dict(stage0.get("macro") or {})
+                if isinstance(stage0.get("macro"), dict)
+                else {}
+            )
+            payload["macro_fetched_at"] = stage0.get(
+                "macro_updated_at", stage0.get("updated_at")
+            )
+            row["row_payload"] = payload
         stats = {
             "symbols": len(rows),
             "quotes": len(quotes),
@@ -308,10 +320,15 @@ def execute_priority_stage3_job() -> dict[str, int]:
             )
         )
         completed = errors = 0
+        enrichment_by_key = {
+            key: value
+            for key, value in cached_enrichment.items()
+            if isinstance(value, dict)
+        }
 
-        def enrich(row: dict[str, Any]) -> None:
+        def enrich(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             exchange = str(row.get("exchange") or "NSE").upper()
-            get_stage3_enrichment_cached(
+            result = get_stage3_enrichment_cached(
                 instrument_key=str(row["instrument_key"]),
                 symbol=str(row["ticker"]),
                 access_token=token,
@@ -320,12 +337,13 @@ def execute_priority_stage3_job() -> dict[str, int]:
                 spot_price=_number(row.get("ltp")),
                 is_fno_eligible=_number(row.get("is_fno")) == 1,
             )
+            return str(row["instrument_key"]), result
 
         with ThreadPoolExecutor(max_workers=10, thread_name_prefix="equity-priority-stage3") as pool:
             future_to_row = {pool.submit(enrich, row): row for row in selected}
             for future in as_completed(future_to_row):
                 try:
-                    future.result()
+                    key, enrichment = future.result()
                 except Exception:
                     errors += 1
                     _LOGGER.exception(
@@ -333,7 +351,55 @@ def execute_priority_stage3_job() -> dict[str, int]:
                         future_to_row[future].get("ticker"),
                     )
                 else:
+                    enrichment_by_key[key] = enrichment
                     completed += 1
+        latest_meta = read_equity_scanner_meta(_UNIVERSE_KEY)
+        if (
+            enrichment_by_key
+            and isinstance(latest_meta, dict)
+            and latest_meta.get("active_batch_id") == meta.get("active_batch_id")
+        ):
+            enriched_rows = read_equity_scanner_features(
+                str(meta["active_batch_id"]), _UNIVERSE_KEY
+            )
+            for row in enriched_rows:
+                enrichment = enrichment_by_key.get(str(row.get("instrument_key") or ""))
+                if not isinstance(enrichment, dict):
+                    continue
+                payload = row.get("row_payload")
+                payload = dict(payload) if isinstance(payload, dict) else {}
+                payload["enrichment"] = enrichment
+                row["row_payload"] = payload
+            enriched_batch_id = (
+                datetime.now(_IST).strftime("%Y%m%d_%H%M%S_%f")
+                + "_stage3_"
+                + uuid4().hex[:8]
+            )
+            if not publish_equity_scanner_features(
+                enriched_batch_id,
+                _UNIVERSE_KEY,
+                enriched_rows,
+                time.time(),
+                latest_meta.get("stats")
+                if isinstance(latest_meta.get("stats"), dict)
+                else {},
+            ):
+                raise RuntimeError(
+                    "Stage 3 enrichment was fetched but could not be published "
+                    "in the scanner row payloads."
+                )
+            published_meta = read_equity_scanner_meta(_UNIVERSE_KEY)
+            published_rows = read_equity_scanner_features(
+                enriched_batch_id, _UNIVERSE_KEY
+            )
+            if (
+                not isinstance(published_meta, dict)
+                or published_meta.get("active_batch_id") != enriched_batch_id
+                or len(published_rows) != len(enriched_rows)
+            ):
+                raise RuntimeError(
+                    "The Stage 3-enriched scanner payload batch failed verification."
+                )
         if errors:
             raise RuntimeError(
                 f"Priority Stage 3 failed for {errors} of {len(selected)} selected stocks."

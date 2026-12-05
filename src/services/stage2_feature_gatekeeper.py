@@ -63,6 +63,11 @@ class GatekeeperDecision:
     investment_tag: str = "REJECT"
     is_lender: bool = False
     market_regime_warning: bool = False
+    fund_grade_label: str = "—"
+    gate_why_reason: str = "—"
+    piotroski_f: float | None = None
+    altman_z: float | None = None
+    promoter_pledge_pct: float | None = None
 
 
 @dataclass
@@ -417,6 +422,14 @@ def _investment_decision_fields(classification: Mapping[str, Any]) -> dict[str, 
         "investment_tag": str(classification.get("investment_tag") or "REJECT"),
         "is_lender": bool(classification.get("is_lender")),
         "market_regime_warning": bool(classification.get("market_regime_warning")),
+        "fund_grade_label": fundamental_grade_label(
+            classification.get("piotroski_f"), classification.get("altman_z")
+        ),
+        "piotroski_f": _finite_number(classification.get("piotroski_f")),
+        "altman_z": _finite_number(classification.get("altman_z")),
+        "promoter_pledge_pct": _finite_number(
+            classification.get("promoter_pledge_pct")
+        ),
     }
 
 
@@ -780,7 +793,16 @@ def evaluate_jev_gatekeeper(
     """Apply deterministic microstructure, trend and available-solvency gates."""
     fundamentals = fundamentals or {}
     investment = evaluate_investment_classification(
-        live_quote, tech_features, fundamentals, market_regime
+        live_quote, tech_features, fundamentals
+    )
+    investment["piotroski_f"] = _finite_number(
+        _fundamental_value(fundamentals or {}, "piotroski_f_score")
+    )
+    investment["altman_z"] = _finite_number(
+        _fundamental_value(fundamentals or {}, "altman_z_score")
+    )
+    investment["promoter_pledge_pct"] = _finite_number(
+        _fundamental_value(fundamentals or {}, "promoter_pledge_pct")
     )
     if not live_quote or _finite_number(live_quote.get("last_price")) is None:
         return GatekeeperDecision(
@@ -899,7 +921,34 @@ def evaluate_jev_gatekeeper(
     if relative_volume is not None and relative_volume >= 1.2:
         score += 7.0
     score = min(100.0, round(score, 1))
-    tier = "STRONG_BUY" if score >= 82 else "BUY" if score >= 68 else "WATCH"
+    positive_checks = _positive_indicator_count(tech_features)
+    signal = map_jev_signal(
+        positive_checks,
+        relative_volume,
+        investment.get("investment_tag"),
+        True,
+    )
+    if signal == "REJECTED":
+        reasons = (
+            ["HORIZON_REJECT"]
+            if investment.get("investment_tag") == "REJECT"
+            else [f"POSITIVE_CHECKS<{8}"]
+        )
+        return GatekeeperDecision(
+            instrument_key=instrument_key,
+            symbol=symbol,
+            passed=False,
+            signal_tier="REJECTED",
+            score=score,
+            reject_reasons=reasons,
+            features=dict(tech_features),
+            **_investment_decision_fields(investment),
+        )
+    tier = {
+        "STRONG BUY": "STRONG_BUY",
+        "BUY": "BUY",
+        "WATCH": "WATCH",
+    }[signal]
     return GatekeeperDecision(
         instrument_key=instrument_key,
         symbol=symbol,
@@ -1096,6 +1145,7 @@ def compute_stage2_features(
         )
         history = histories.get(key)
         history_count = 0
+        return_1m_pct = None
         if isinstance(history, pd.DataFrame):
             normalized_history = _history_frame(history)
             quote_for_candle = quotes.get(key)
@@ -1104,6 +1154,26 @@ def compute_stage2_features(
                     normalized_history.copy(), quote_for_candle
                 )
             history_count = len(normalized_history)
+            if history_count >= 22:
+                close_21_bars_ago = _finite_number(
+                    normalized_history["close"].iloc[-22]
+                )
+                current_price = _finite_number(quote.get("last_price"))
+                if current_price is None:
+                    current_price = _finite_number(
+                        normalized_history["close"].iloc[-1]
+                    )
+                if (
+                    current_price is not None
+                    and close_21_bars_ago is not None
+                    and close_21_bars_ago > 0
+                ):
+                    return_1m_pct = (
+                        (current_price - close_21_bars_ago)
+                        / close_21_bars_ago
+                        * 100
+                    )
+                    tech["return_1m_pct"] = return_1m_pct
         passed_indicators = _positive_indicator_count(tech)
         turnover = _finite_number(metrics.get(key, {}).get("avg_20d_turnover")) if isinstance(metrics.get(key), Mapping) else None
         horizon_tag = (
@@ -1114,6 +1184,12 @@ def compute_stage2_features(
             else "LONG-TERM"
             if decision.pass_long
             else "REJECT"
+        )
+        verdict = map_jev_signal(
+            passed_indicators,
+            tech.get("rvol_20"),
+            horizon_tag,
+            decision.passed,
         )
         change_pct = next(
             (
@@ -1155,6 +1231,37 @@ def compute_stage2_features(
             },
             "fundamentals": fundamental,
             "history_bars": history_count,
+            "return_1m_pct": return_1m_pct,
+            "fund_grade_label": fundamental_grade_label(
+                _fundamental_value(fundamental, "piotroski_f_score"),
+                _fundamental_value(fundamental, "altman_z_score"),
+            ),
+            "gate_why_reason": gate_why_reason(
+                {
+                    "ltp": quote.get("last_price"),
+                    "spread_pct": quote.get("bid_ask_spread_pct"),
+                    "volume": quote.get("volume"),
+                    "adx_14": tech.get("adx_14"),
+                    "choppiness_14": tech.get("choppiness_14"),
+                    "piotroski_f": _fundamental_value(
+                        fundamental, "piotroski_f_score"
+                    ),
+                    "altman_z": _fundamental_value(
+                        fundamental, "altman_z_score"
+                    ),
+                    "promoter_pledge_pct": _fundamental_value(
+                        fundamental, "promoter_pledge_pct"
+                    ),
+                    "history_bars": history_count,
+                    "is_locked": quote.get("is_circuit_locked"),
+                    "positive_checks": passed_indicators,
+                    "rel_volume": tech.get("rvol_20"),
+                    "horizon_tag": horizon_tag,
+                },
+                config,
+                verdict,
+                decision.passed,
+            ),
         }
         records.append(
             {
@@ -1185,7 +1292,15 @@ def compute_stage2_features(
                     _fundamental_value(fundamental, "promoter_pledge_pct")
                 ),
                 "positive_checks": passed_indicators,
+                "rel_volume": _finite_number(tech.get("rvol_20")),
                 "horizon_tag": horizon_tag,
+                "return_1m_pct": return_1m_pct,
+                "fund_grade_label": fundamental_grade_label(
+                    _fundamental_value(fundamental, "piotroski_f_score"),
+                    _fundamental_value(fundamental, "altman_z_score"),
+                ),
+                "gate_why_reason": row_payload["gate_why_reason"],
+                "verdict": verdict,
                 "is_locked": quote.get("is_circuit_locked") is True,
                 "history_bars": history_count,
                 "stage2_passed": bool(decision.passed and decision.features),
@@ -1283,8 +1398,244 @@ def score_technical_features(features: Mapping[str, Any] | None) -> float:
     return min(100.0, round(score, 1))
 
 
+def map_jev_signal(
+    positive_checks: Any,
+    relative_volume: Any,
+    horizon_tag: Any,
+    jev_passed: bool,
+) -> str:
+    """Map the final technical and investment gates to one deterministic signal."""
+    try:
+        positives = int(positive_checks)
+    except (TypeError, ValueError, OverflowError):
+        positives = 0
+    volume = _finite_number(relative_volume)
+    horizon = str(horizon_tag or "").strip().upper()
+    if not jev_passed or horizon == "REJECT" or positives < 8:
+        return "REJECTED"
+    if positives >= 15 or (
+        positives >= 14 and volume is not None and volume >= 1.2
+        and horizon == "SHORT + LONG"
+    ):
+        return "STRONG BUY"
+    if positives >= 12:
+        return "BUY"
+    return "WATCH"
+
+
+def fundamental_grade_label(piotroski_f: Any, altman_z: Any) -> str:
+    """Render available fundamental health metrics without treating missing as zero."""
+    f_score = _finite_number(piotroski_f)
+    z_score = _finite_number(altman_z)
+    if f_score is None and z_score is None:
+        return "—"
+    f_label = "F—" if f_score is None else f"F{f_score:g}"
+    z_label = "Z—" if z_score is None else f"Z{z_score:.1f}"
+    return f"{f_label} • {z_label}"
+
+
+def gate_why_reason(
+    row: Mapping[str, Any],
+    config: GatekeeperConfig,
+    verdict: str,
+    jev_passed: bool,
+) -> str:
+    """Return one concise diagnostic for the pre-AI verdict."""
+
+    def number(field: str) -> float | None:
+        return _finite_number(row.get(field))
+
+    horizon = str(row.get("horizon_tag") or row.get("investment_tag") or "").upper()
+    positives = number("positive_checks")
+    if horizon.strip() == "REJECT":
+        return "Horizon REJECT"
+    if positives is not None and positives < 8:
+        return f"Tech < {int(positives)}/22"
+
+    price = number("ltp")
+    if config.enable_min_last_price and (price is None or price < config.min_last_price):
+        return f"Price < ₹{config.min_last_price:g}"
+
+    spread = number("spread_pct")
+    if config.enable_max_spread_pct and not bool(row.get("spread_gate_skipped")):
+        if spread is None or spread < 0:
+            return "Spread unavailable"
+        if spread > config.max_spread_pct:
+            return f"Wide Spread ({spread:.2f}%)"
+
+    volume = number("volume")
+    if config.enable_min_daily_volume and (
+        volume is None or volume < config.min_daily_volume
+    ):
+        return "Low Volume"
+
+    f_score = number("piotroski_f")
+    if (
+        config.enable_min_piotroski_score
+        and f_score is not None
+        and f_score < config.min_piotroski_score
+    ):
+        return f"Weak Fund. (F{f_score:g})"
+
+    z_score = number("altman_z")
+    if (
+        config.enable_min_altman_z_score
+        and z_score is not None
+        and z_score < config.min_altman_z_score
+    ):
+        return f"Weak Fund. (Z{z_score:.1f})"
+
+    pledge = number("promoter_pledge_pct")
+    if (
+        config.enable_max_promoter_pledge_pct
+        and pledge is not None
+        and pledge > config.max_promoter_pledge_pct
+    ):
+        return f"High Pledge ({pledge:.1f}%)"
+
+    adx = number("adx_14")
+    if config.enable_min_adx_trend and (adx is None or adx < config.min_adx_trend):
+        return f"ADX < {config.min_adx_trend:g}"
+    choppiness = number("choppiness_14")
+    if config.enable_max_choppiness_index and (
+        choppiness is None or choppiness > config.max_choppiness_index
+    ):
+        shown = "—" if choppiness is None else f"{choppiness:.1f}"
+        return f"High Chop ({shown})"
+    history = number("history_bars")
+    if history is None or history < config.min_history_bars:
+        return f"History < {config.min_history_bars} bars"
+    if row.get("is_locked") is True or str(row.get("is_locked")).lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return "Circuit Locked"
+
+    rel_volume = number("rel_volume")
+    if (
+        verdict == "BUY"
+        and positives is not None
+        and positives >= 14
+        and horizon.strip() == "SHORT + LONG"
+        and (rel_volume is None or rel_volume < 1.2)
+    ):
+        return (
+            "Low Rel Vol (—)"
+            if rel_volume is None
+            else f"Low Rel Vol ({rel_volume:.2f}x)"
+        )
+    if jev_passed:
+        return "All Gates Passed"
+    return "Gate Failed"
+
+
+def jev_gate_failure_reasons(
+    row: Mapping[str, Any],
+    config: GatekeeperConfig,
+    *,
+    spread_gate_skipped: bool = False,
+) -> list[str]:
+    """Explain failed enabled rules in user-facing language."""
+    reasons: list[str] = []
+
+    def number(name: str) -> float | None:
+        return _finite_number(row.get(name))
+
+    price = number("ltp")
+    if config.enable_min_last_price and (price is None or price < config.min_last_price):
+        reasons.append(f"Last price below Rs {config.min_last_price:g}")
+
+    spread = number("spread_pct")
+    if config.enable_max_spread_pct and not spread_gate_skipped:
+        if spread is None or spread < 0:
+            reasons.append("Bid-ask spread is unavailable")
+        elif spread > config.max_spread_pct:
+            reasons.append(
+                f"Bid-ask spread {spread:.2f}% above {config.max_spread_pct:g}%"
+            )
+
+    volume = number("volume")
+    if config.enable_min_daily_volume and (
+        volume is None or volume < config.min_daily_volume
+    ):
+        shown = "unavailable" if volume is None else f"{volume:,.0f}"
+        reasons.append(
+            f"Daily volume {shown} below {config.min_daily_volume:,.0f}"
+        )
+
+    adx = number("adx_14")
+    if config.enable_min_adx_trend and (
+        adx is None or adx < config.min_adx_trend
+    ):
+        shown = "unavailable" if adx is None else f"{adx:g}"
+        reasons.append(f"ADX {shown} below {config.min_adx_trend:g}")
+
+    choppiness = number("choppiness_14")
+    if config.enable_max_choppiness_index and (
+        choppiness is None or choppiness > config.max_choppiness_index
+    ):
+        shown = "unavailable" if choppiness is None else f"{choppiness:g}"
+        reasons.append(
+            f"Choppiness {shown} above {config.max_choppiness_index:g}"
+        )
+
+    for enabled, field_name, threshold, comparison, label in (
+        (
+            config.enable_min_piotroski_score,
+            "piotroski_f",
+            config.min_piotroski_score,
+            "below",
+            "Piotroski score",
+        ),
+        (
+            config.enable_min_altman_z_score,
+            "altman_z",
+            config.min_altman_z_score,
+            "below",
+            "Altman Z-score",
+        ),
+        (
+            config.enable_max_promoter_pledge_pct,
+            "promoter_pledge_pct",
+            config.max_promoter_pledge_pct,
+            "above",
+            "Promoter pledge",
+        ),
+    ):
+        value = number(field_name)
+        if not enabled or value is None:
+            continue
+        failed = value < threshold if comparison == "below" else value > threshold
+        if failed:
+            suffix = "%" if field_name == "promoter_pledge_pct" else ""
+            reasons.append(f"{label} {value:g}{suffix} {comparison} {threshold:g}{suffix}")
+
+    history_bars = number("history_bars")
+    if history_bars is None or history_bars < config.min_history_bars:
+        shown = "unavailable" if history_bars is None else f"{history_bars:g}"
+        reasons.append(
+            f"History {shown} bars below {config.min_history_bars} required"
+        )
+    locked = row.get("is_locked")
+    if isinstance(locked, str):
+        locked = locked.strip().lower() in {"1", "true", "yes"}
+    elif not isinstance(locked, (bool, np.bool_)):
+        locked = _finite_number(locked) == 1
+    if bool(locked):
+        reasons.append("Circuit-locked listing")
+    horizon = str(row.get("horizon_tag") or row.get("investment_tag") or "").strip()
+    if horizon.upper() == "REJECT":
+        reasons.append(
+            "Horizon REJECT: fundamental checks did not meet either investment horizon"
+        )
+    return reasons
+
+
 def apply_jev_gatekeeper_rules(
-    features_df: pd.DataFrame, jev_config: Mapping[str, Any]
+    features_df: pd.DataFrame,
+    jev_config: Mapping[str, Any],
+    published_at_ist: Any = None,
 ) -> pd.DataFrame:
     """Apply editable scanner thresholds to precomputed columns without I/O."""
     if features_df.empty:
@@ -1332,8 +1683,13 @@ def apply_jev_gatekeeper_rules(
             "max_promoter_pledge_pct",
         ),
     )
+    skip_spread_gate = should_skip_off_market_spread_gate(
+        features_df, published_at_ist
+    )
     for enabled, column, operation, threshold in enabled_rules:
         if not config[enabled]:
+            continue
+        if column == "spread_pct" and skip_spread_gate:
             continue
         values = numeric(column)
         known = np.isfinite(values)
@@ -1348,6 +1704,14 @@ def apply_jev_gatekeeper_rules(
             mask &= ~known | comparison
         else:
             mask &= known & comparison
+    for horizon_column in ("horizon_tag", "investment_tag"):
+        if horizon_column in features_df:
+            mask &= ~features_df[horizon_column].astype(str).str.strip().str.upper().eq(
+                "REJECT"
+            ).to_numpy()
+    if "positive_checks" in features_df:
+        positive = pd.to_numeric(features_df["positive_checks"], errors="coerce")
+        mask &= positive.ge(8).fillna(False).to_numpy()
     history = numeric("history_bars")
     mask &= np.isfinite(history) & (history >= int(config["min_history_bars"]))
     if "is_locked" in features_df:
@@ -1359,4 +1723,68 @@ def apply_jev_gatekeeper_rules(
             )
         ).to_numpy(dtype=bool)
         mask &= ~locked
-    return features_df.loc[mask].copy()
+    result = features_df.loc[mask].copy()
+    result.attrs["spread_gate_skipped"] = skip_spread_gate
+    if not result.empty and "positive_checks" in result:
+        positive = (
+            pd.to_numeric(result["positive_checks"], errors="coerce")
+            .fillna(0)
+        )
+        relative_volume = next(
+            (
+                result[name]
+                for name in ("rel_volume", "rvol_20", "Volume_vs_average")
+                if name in result
+            ),
+            pd.Series(np.nan, index=result.index),
+        )
+        horizon = next(
+            (
+                result[name]
+                for name in ("horizon_tag", "investment_tag")
+                if name in result
+            ),
+            pd.Series("", index=result.index),
+        )
+        result["verdict"] = [
+            map_jev_signal(count, volume, tag, True)
+            for count, volume, tag in zip(
+                positive, relative_volume, horizon
+            )
+        ]
+        result["signal"] = result["verdict"]
+        result["fund_grade_label"] = [
+            fundamental_grade_label(f_score, z_score)
+            for f_score, z_score in zip(
+                result.get("piotroski_f", pd.Series(None, index=result.index)),
+                result.get("altman_z", pd.Series(None, index=result.index)),
+            )
+        ]
+        result["spread_gate_skipped"] = skip_spread_gate
+        result["gate_why_reason"] = [
+            gate_why_reason(
+                row,
+                validated,
+                verdict,
+                True,
+            )
+            for row, verdict in zip(
+                result.to_dict(orient="records"), result["verdict"]
+            )
+        ]
+    return result
+
+
+def should_skip_off_market_spread_gate(
+    features_df: pd.DataFrame, published_at_ist: Any
+) -> bool:
+    """Skip the spread gate when depth is absent across at least 95% of rows."""
+    if not len(features_df):
+        return False
+    spreads = (
+        pd.to_numeric(features_df["spread_pct"], errors="coerce")
+        if "spread_pct" in features_df
+        else pd.Series(np.nan, index=features_df.index)
+    )
+    missing_ratio = float(spreads.isna().mean())
+    return missing_ratio >= 0.95

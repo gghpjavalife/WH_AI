@@ -14,12 +14,10 @@ from uuid import uuid4
 from core.logging import log_failure
 from services.cloud import execute_turso_query, turso_is_configured
 
-StageCache = Literal["universe", "live_pulse", "technical_screen", "stock_enrichment"]
+StageCache = Literal["universe", "stock_enrichment"]
 
 _TABLES: dict[StageCache, str] = {
     "universe": "equity_universe",
-    "live_pulse": "equity_live_pulse",
-    "technical_screen": "equity_technical_screen",
     "stock_enrichment": "equity_stock_enrichment",
 }
 _STAGE_COLUMNS: dict[StageCache, tuple[str, str, str]] = {
@@ -27,16 +25,6 @@ _STAGE_COLUMNS: dict[StageCache, tuple[str, str, str]] = {
         "selection_key",
         "universe_snapshot_json",
         "updated_at",
-    ),
-    "live_pulse": (
-        "instrument_set_key",
-        "quote_snapshot_json",
-        "fetched_at",
-    ),
-    "technical_screen": (
-        "decision_key",
-        "technical_decision_json",
-        "computed_at",
     ),
     "stock_enrichment": (
         "enrichment_key",
@@ -65,11 +53,6 @@ _AUXILIARY_TABLES = {
         "CREATE TABLE IF NOT EXISTS equity_ai_theses ("
         "thesis_key TEXT PRIMARY KEY, instrument_key TEXT NOT NULL, "
         "thesis_json TEXT NOT NULL, created_at REAL NOT NULL)"
-    ),
-    "scanner_snapshots": (
-        "CREATE TABLE IF NOT EXISTS equity_scanner_batches ("
-        "batch_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, "
-        "row_count INTEGER NOT NULL, status TEXT NOT NULL)"
     ),
     "scanner_features": (
         "CREATE TABLE IF NOT EXISTS equity_scanner_meta ("
@@ -116,7 +99,6 @@ _AUXILIARY_COLUMNS = {
         "thesis_json": "TEXT NOT NULL DEFAULT '{}'",
         "created_at": "REAL NOT NULL DEFAULT 0",
     },
-    "scanner_snapshots": {},
     "scanner_features": {
         "published_at_ist": "TEXT NOT NULL DEFAULT ''",
     },
@@ -237,17 +219,6 @@ def _ensure_table(stage: StageCache) -> None:
     with _TABLE_LOCK:
         if table in _READY_TABLES:
             return
-        legacy_table = f"{table}_cache"
-        legacy_columns = {
-            str(column["name"])
-            for column in execute_turso_query(f"PRAGMA table_info({legacy_table})")
-        }
-        _drop_readable_timestamp_column(
-            legacy_table, "fetched_at_readable", legacy_columns
-        )
-        _format_existing_numeric_timestamps(
-            legacy_table, ("fetched_at",), legacy_columns
-        )
         execute_turso_query(
             f"CREATE TABLE IF NOT EXISTS {table} ("
             f"{key_column} TEXT PRIMARY KEY, "
@@ -309,7 +280,6 @@ def _ensure_auxiliary_table(name: str) -> None:
             "history": "daily_equity_history",
             "leases": "equity_pipeline_leases",
             "theses": "equity_ai_theses",
-            "scanner_snapshots": "equity_scanner_batches",
             "scanner_features": "equity_scanner_meta",
             "pipeline_jobs": "pipeline_jobs",
         }[name]
@@ -326,7 +296,6 @@ def _ensure_auxiliary_table(name: str) -> None:
             "history": ("updated_at_readable",),
             "leases": ("expires_at_readable",),
             "theses": ("created_at_readable",),
-            "scanner_snapshots": (),
             "scanner_features": (),
             "pipeline_jobs": (),
         }[name]
@@ -344,7 +313,6 @@ def _ensure_auxiliary_table(name: str) -> None:
                 "history": ("updated_at",),
                 "leases": ("expires_at",),
                 "theses": ("created_at",),
-                "scanner_snapshots": (),
                 "scanner_features": (),
                 "pipeline_jobs": (),
             }[name],
@@ -360,7 +328,6 @@ def _ensure_auxiliary_table(name: str) -> None:
             "history": "instrument_key",
             "leases": "lease_key",
             "theses": "thesis_key",
-            "scanner_snapshots": "batch_id",
             "scanner_features": "universe_key",
             "pipeline_jobs": "job_key",
         }[name]
@@ -368,23 +335,6 @@ def _ensure_auxiliary_table(name: str) -> None:
             f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_{key_column} "
             f"ON {table}({key_column})"
         )
-        if name == "scanner_snapshots":
-            execute_turso_query(
-                "CREATE TABLE IF NOT EXISTS equity_scanner_active ("
-                "singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1), "
-                "batch_id TEXT NOT NULL, published_at TEXT NOT NULL)"
-            )
-            execute_turso_query(
-                "CREATE TABLE IF NOT EXISTS equity_scanner_rows ("
-                "batch_id TEXT NOT NULL, instrument_key TEXT NOT NULL, "
-                "symbol TEXT NOT NULL, exchange TEXT NOT NULL, "
-                "payload_json TEXT NOT NULL, "
-                "PRIMARY KEY(batch_id, instrument_key))"
-            )
-            execute_turso_query(
-                "CREATE INDEX IF NOT EXISTS idx_equity_scanner_rows_batch "
-                "ON equity_scanner_rows(batch_id)"
-            )
         if name == "scanner_features":
             execute_turso_query(
                 "CREATE TABLE IF NOT EXISTS equity_scanner_features ("
@@ -394,73 +344,26 @@ def _ensure_auxiliary_table(name: str) -> None:
                 "ltp REAL, change_pct REAL, spread_pct REAL, volume REAL, "
                 "turnover_20d REAL, adx_14 REAL, choppiness_14 REAL, "
                 "piotroski_f REAL, altman_z REAL, promoter_pledge_pct REAL, "
-                "positive_checks INTEGER, horizon_tag TEXT, "
+                "positive_checks INTEGER, horizon_tag TEXT, return_1m_pct REAL, "
                 "is_locked INTEGER NOT NULL DEFAULT 0, "
                 "row_payload_json TEXT NOT NULL, updated_at TEXT NOT NULL, "
                 "PRIMARY KEY(batch_id, instrument_key))"
             )
+            feature_columns = execute_turso_query(
+                "PRAGMA table_info(equity_scanner_features)"
+            )
+            if "return_1m_pct" not in {
+                str(column["name"]) for column in feature_columns
+            }:
+                execute_turso_query(
+                    "ALTER TABLE equity_scanner_features "
+                    "ADD COLUMN return_1m_pct REAL"
+                )
             execute_turso_query(
                 "CREATE INDEX IF NOT EXISTS idx_equity_scanner_features_batch "
                 "ON equity_scanner_features(batch_id, universe_key)"
             )
         _READY_TABLES.add(name)
-
-
-def _read_legacy_payload(stage: StageCache, cache_key: str) -> dict[str, Any] | None:
-    legacy_table = f"{_TABLES[stage]}_cache"
-    exists = execute_turso_query(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (legacy_table,),
-    )
-    if not exists:
-        return None
-    rows = execute_turso_query(
-        f"SELECT payload_json, fetched_at FROM {legacy_table} WHERE cache_key = ?",
-        (cache_key,),
-    )
-    if not rows:
-        return None
-    payload = json.loads(rows[0]["payload_json"])
-    if not isinstance(payload, dict):
-        return None
-    return {
-        "payload": payload,
-        "fetched_at": _timestamp_from_db(rows[0]["fetched_at"]),
-    }
-
-
-def _read_legacy_payloads(
-    stage: StageCache, cache_keys: list[str]
-) -> dict[str, dict[str, Any]]:
-    if not cache_keys:
-        return {}
-    legacy_table = f"{_TABLES[stage]}_cache"
-    exists = execute_turso_query(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (legacy_table,),
-    )
-    if not exists:
-        return {}
-    output = {}
-    for start in range(0, len(cache_keys), 100):
-        batch = cache_keys[start : start + 100]
-        rows = execute_turso_query(
-            f"SELECT cache_key, payload_json, fetched_at FROM {legacy_table} "
-            f"WHERE cache_key IN ({','.join('?' for _ in batch)})",
-            tuple(batch),
-        )
-        for row in rows:
-            try:
-                payload = json.loads(row["payload_json"])
-                fetched_at = _timestamp_from_db(row["fetched_at"])
-            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-                continue
-            if isinstance(payload, dict):
-                output[str(row["cache_key"])] = {
-                    "payload": payload,
-                    "fetched_at": fetched_at,
-                }
-    return output
 
 
 def _turso_call(operation: str, callback: Any, fallback: Any) -> Any:
@@ -483,13 +386,7 @@ def read_fundamental_record(symbol: str) -> dict[str, Any] | None:
             (symbol,),
         )
         if not rows:
-            legacy = _read_legacy_payload("universe", f"fundamentals:{symbol}")
-            if legacy is None:
-                return None
-            payload = legacy["payload"]
-            payload["updated_at"] = legacy["fetched_at"]
-            upsert_fundamental_record(payload)
-            return payload
+            return None
         row = rows[0]
         data = json.loads(row["data_json"]) if row.get("data_json") else None
         return {
@@ -556,29 +453,6 @@ def read_fundamental_records() -> list[dict[str, Any]]:
                     "lease_owner": row.get("lease_owner"),
                 }
             )
-        legacy_exists = execute_turso_query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name = 'equity_universe_cache'"
-        )
-        if legacy_exists:
-            legacy_rows = execute_turso_query(
-                "SELECT cache_key, payload_json, fetched_at FROM equity_universe_cache "
-                "WHERE cache_key LIKE ?",
-                ("fundamentals:%",),
-            )
-            known = {record["symbol"] for record in output}
-            for row in legacy_rows:
-                try:
-                    payload = json.loads(row["payload_json"])
-                    symbol = str(payload["symbol"])
-                    if symbol in known:
-                        continue
-                    payload["updated_at"] = _timestamp_from_db(row["fetched_at"])
-                    upsert_fundamental_record(payload)
-                    output.append(payload)
-                    known.add(symbol)
-                except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-                    continue
         return output
 
     return _turso_call("Turso fundamentals scan", read, [])
@@ -638,14 +512,7 @@ def read_daily_equity_history(instrument_key: str) -> dict[str, Any] | None:
             (instrument_key,),
         )
         if not rows:
-            legacy = _read_legacy_payload(
-                "technical_screen", f"history:{instrument_key}"
-            )
-            if legacy is None:
-                return None
-            payload = legacy["payload"]
-            upsert_daily_equity_history(instrument_key, payload)
-            return payload
+            return None
         row = rows[0]
         return {
             "candles": json.loads(row["candles_json"]),
@@ -707,26 +574,7 @@ def read_daily_equity_histories(instrument_keys: list[str]) -> dict[str, dict[st
             for row in rows
         }
 
-    records = _turso_call("Turso daily history batch read", read, {})
-    missing = [
-        instrument_key
-        for instrument_key in instrument_keys
-        if instrument_key not in records
-    ]
-    if missing and turso_is_configured():
-        try:
-            legacy_records = _read_legacy_payloads(
-                "technical_screen",
-                [f"history:{instrument_key}" for instrument_key in missing],
-            )
-        except Exception as error:
-            log_failure("Turso legacy daily history batch read", error)
-            legacy_records = {}
-        for instrument_key in missing:
-            legacy = legacy_records.get(f"history:{instrument_key}")
-            if legacy is not None:
-                records[instrument_key] = legacy["payload"]
-    return records
+    return _turso_call("Turso daily history batch read", read, {})
 
 
 def read_daily_equity_history_states(
@@ -756,27 +604,6 @@ def read_daily_equity_history_states(
                     "bar_count": int(row.get("bar_count") or 0),
                 }
 
-        missing = [key for key in keys if key not in records]
-        if missing:
-            legacy = _read_legacy_payloads(
-                "technical_screen",
-                [f"history:{key}" for key in missing],
-            )
-            for key in missing:
-                payload = legacy.get(f"history:{key}", {}).get("payload")
-                if not isinstance(payload, dict):
-                    continue
-                candles = payload.get("candles")
-                candles = candles if isinstance(candles, list) else []
-                last_synced_date = payload.get("last_synced_date") or (
-                    candles[-1].get("trade_date")
-                    if candles and isinstance(candles[-1], dict)
-                    else None
-                )
-                records[key] = {
-                    "last_synced_date": last_synced_date,
-                    "bar_count": int(payload.get("bar_count") or len(candles)),
-                }
         return records
 
     records = _turso_call("Turso daily history checkpoint read", read, None)
@@ -866,17 +693,7 @@ def read_ai_thesis(cache_key: str) -> dict[str, Any] | None:
             (cache_key,),
         )
         if not rows:
-            legacy = _read_legacy_payload(
-                "technical_screen", f"ai_thesis:{cache_key}"
-            )
-            if legacy is None:
-                return None
-            thesis = dict(legacy["payload"])
-            instrument_key = str(thesis.pop("instrument_key", "UNKNOWN"))
-            upsert_ai_thesis(
-                cache_key, instrument_key, thesis, legacy["fetched_at"]
-            )
-            return {"payload": thesis, "created_at": legacy["fetched_at"]}
+            return None
         return {
             "payload": json.loads(rows[0]["thesis_json"]),
             "created_at": _timestamp_from_db(rows[0]["created_at"]),
@@ -928,17 +745,7 @@ def read_stage_cache(stage: StageCache, cache_key: str) -> dict[str, Any] | None
         log_failure("Turso stage cache read", error)
         return None
     if not rows:
-        try:
-            legacy = _read_legacy_payload(stage, cache_key)
-        except Exception as error:
-            log_failure("Turso legacy stage cache migration", error)
-            return None
-        if legacy is None:
-            return None
-        write_stage_cache(
-            stage, cache_key, legacy["payload"], legacy["fetched_at"]
-        )
-        return legacy
+        return None
     row = rows[0]
     try:
         payload = json.loads(row["payload_json"])
@@ -1076,151 +883,118 @@ def publish_equity_scanner_snapshot(
     rows: list[Mapping[str, Any]],
     published_at: float,
 ) -> bool:
-    """Persist a complete scanner batch, then atomically switch its active pointer."""
+    """Adapt producer snapshots to the active scanner feature tables."""
     if not turso_is_configured():
         return False
-    normalized_rows: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
+    feature_rows: list[dict[str, Any]] = []
     for row in rows:
         instrument_key = str(row.get("instrument_key") or "").strip().upper()
         symbol = str(row.get("symbol") or "").strip().upper()
         exchange = str(row.get("exchange") or "").strip().upper()
         if not instrument_key or not symbol or exchange not in {"NSE", "BSE"}:
             raise ValueError("Scanner snapshot rows require a key, symbol, and exchange.")
-        if instrument_key in seen_keys:
-            continue
-        seen_keys.add(instrument_key)
         payload = _json_safe(row.get("payload") or {})
         if not isinstance(payload, dict):
             raise ValueError("Scanner snapshot payloads must be JSON objects.")
-        normalized_rows.append(
+        scan = payload.get("scan")
+        scan = scan if isinstance(scan, Mapping) else {}
+        instrument = payload.get("instrument")
+        instrument = instrument if isinstance(instrument, Mapping) else {}
+        quote = payload.get("quote")
+        quote = quote if isinstance(quote, Mapping) else {}
+        technical = payload.get("features")
+        technical = technical if isinstance(technical, Mapping) else {}
+        decision = payload.get("decision")
+        decision = decision if isinstance(decision, Mapping) else {}
+        fundamentals = payload.get("fundamentals")
+        fundamentals = fundamentals if isinstance(fundamentals, Mapping) else {}
+        feature_rows.append(
             {
                 "instrument_key": instrument_key,
-                "symbol": symbol,
+                "ticker": symbol,
                 "exchange": exchange,
-                "payload": payload,
+                "sector": instrument.get("sector") or fundamentals.get("sector"),
+                "is_fno": payload.get("is_fno", instrument.get("is_fno")),
+                "ltp": quote.get("last_price", scan.get("LTP")),
+                "change_pct": quote.get("change_pct", scan.get("Change_pct")),
+                "spread_pct": quote.get(
+                    "bid_ask_spread_pct", scan.get("Spread_pct")
+                ),
+                "volume": quote.get("volume", scan.get("Volume")),
+                "adx_14": technical.get("adx_14"),
+                "choppiness_14": technical.get("choppiness_14"),
+                "piotroski_f": fundamentals.get("piotroski_f_score"),
+                "altman_z": fundamentals.get("altman_z_score"),
+                "promoter_pledge_pct": fundamentals.get("promoter_pledge_pct"),
+                "positive_checks": scan.get("Positive_signals"),
+                "horizon_tag": decision.get("horizon_tag")
+                or scan.get("Investment_tag"),
+                "return_1m_pct": technical.get("return_1m_pct"),
+                "is_locked": quote.get("is_circuit_locked"),
+                "row_payload": payload,
             }
         )
-
-    def write() -> bool:
-        _ensure_auxiliary_table("scanner_snapshots")
-        created_at = _timestamp_for_db(published_at)
-        execute_turso_query(
-            "INSERT INTO equity_scanner_batches(batch_id, created_at, row_count, status) "
-            "VALUES(?, ?, ?, 'BUILDING') ON CONFLICT(batch_id) DO UPDATE SET "
-            "created_at = excluded.created_at, row_count = excluded.row_count, "
-            "status = 'BUILDING'",
-            (batch_id, created_at, len(normalized_rows)),
-        )
-        execute_turso_query(
-            "DELETE FROM equity_scanner_rows WHERE batch_id = ?", (batch_id,)
-        )
-        for start in range(0, len(normalized_rows), 500):
-            batch = normalized_rows[start : start + 500]
-            execute_turso_query(
-                "INSERT INTO equity_scanner_rows("
-                "batch_id, instrument_key, symbol, exchange, payload_json) "
-                "SELECT ?, json_extract(value, '$.instrument_key'), "
-                "json_extract(value, '$.symbol'), json_extract(value, '$.exchange'), "
-                "json_extract(value, '$.payload') FROM json_each(?)",
-                (
-                    batch_id,
-                    json.dumps(batch, separators=(",", ":"), allow_nan=False),
-                ),
-            )
-        execute_turso_query(
-            "UPDATE equity_scanner_batches SET status = 'PUBLISHED' "
-            "WHERE batch_id = ?",
-            (batch_id,),
-        )
-        # Readers see either the old complete batch or this complete batch.
-        execute_turso_query(
-            "INSERT INTO equity_scanner_active(singleton_id, batch_id, published_at) "
-            "VALUES(1, ?, ?) ON CONFLICT(singleton_id) DO UPDATE SET "
-            "batch_id = excluded.batch_id, published_at = excluded.published_at",
-            (batch_id, created_at),
-        )
-        execute_turso_query(
-            "DELETE FROM equity_scanner_rows WHERE batch_id NOT IN ("
-            "SELECT batch_id FROM equity_scanner_batches "
-            "WHERE status = 'PUBLISHED' ORDER BY created_at DESC LIMIT 2)"
-        )
-        execute_turso_query(
-            "DELETE FROM equity_scanner_batches WHERE batch_id NOT IN ("
-            "SELECT batch_id FROM equity_scanner_batches "
-            "WHERE status = 'PUBLISHED' ORDER BY created_at DESC LIMIT 2)"
-        )
-        return True
-
-    return bool(_turso_call("Turso equity scanner snapshot publication", write, False))
+    return publish_equity_scanner_features(
+        batch_id, "ALL_NSE_BSE", feature_rows, published_at
+    )
 
 
 def read_equity_scanner_snapshot() -> dict[str, Any] | None:
-    """Return the active producer-published listing set without provider requests."""
-    if not turso_is_configured():
+    """Adapt the active feature batch to the scanner's snapshot interface."""
+    meta = read_equity_scanner_meta("ALL_NSE_BSE")
+    if not isinstance(meta, dict):
         return None
-
-    def read() -> dict[str, Any] | None:
-        _ensure_auxiliary_table("scanner_snapshots")
-        active = execute_turso_query(
-            "SELECT a.batch_id, a.published_at, b.row_count "
-            "FROM equity_scanner_active a JOIN equity_scanner_batches b "
-            "ON b.batch_id = a.batch_id WHERE a.singleton_id = 1"
+    batch_id = str(meta.get("active_batch_id") or "")
+    if not batch_id:
+        return None
+    feature_rows = read_equity_scanner_features(batch_id, "ALL_NSE_BSE")
+    expected_count = int(meta.get("total_symbols") or 0)
+    if len(feature_rows) != expected_count:
+        return None
+    rows = []
+    for record in feature_rows:
+        payload = record.get("row_payload")
+        if not isinstance(payload, dict):
+            continue
+        payload = dict(payload)
+        payload.setdefault(
+            "scanner_fields",
+            {
+                field: record.get(field)
+                for field in (
+                    "ltp",
+                    "spread_pct",
+                    "volume",
+                    "turnover_20d",
+                    "adx_14",
+                    "choppiness_14",
+                    "piotroski_f",
+                    "altman_z",
+                    "promoter_pledge_pct",
+                    "horizon_tag",
+                    "return_1m_pct",
+                    "is_fno",
+                    "is_locked",
+                    "stage2_passed",
+                )
+            },
         )
-        if not active:
-            return None
-
-        def batch_rows(batch_id: str) -> list[dict[str, Any]]:
-            stored_rows = execute_turso_query(
-                "SELECT instrument_key, symbol, exchange, payload_json "
-                "FROM equity_scanner_rows WHERE batch_id = ? "
-                "ORDER BY exchange, symbol, instrument_key",
-                (batch_id,),
-            )
-            output = []
-            for row in stored_rows:
-                payload = json.loads(row["payload_json"])
-                if isinstance(payload, dict):
-                    output.append(
-                        {
-                            "instrument_key": str(row["instrument_key"]),
-                            "symbol": str(row["symbol"]),
-                            "exchange": str(row["exchange"]),
-                            "payload": payload,
-                        }
-                    )
-            return output
-
-        selected = active[0]
-        batch_id = str(selected["batch_id"])
-        expected_count = int(selected["row_count"])
-        output = batch_rows(batch_id)
-        if len(output) != expected_count:
-            previous = execute_turso_query(
-                "SELECT batch_id, created_at, row_count "
-                "FROM equity_scanner_batches WHERE status = 'PUBLISHED' "
-                "AND batch_id != ? ORDER BY created_at DESC LIMIT 1",
-                (batch_id,),
-            )
-            if not previous:
-                return None
-            selected = previous[0]
-            batch_id = str(selected["batch_id"])
-            expected_count = int(selected["row_count"])
-            output = batch_rows(batch_id)
-            if len(output) != expected_count:
-                return None
-            published_at = selected["created_at"]
-        else:
-            published_at = selected["published_at"]
-        return {
-            "batch_id": batch_id,
-            "published_at": _timestamp_from_db(published_at),
-            "row_count": expected_count,
-            "rows": output,
-        }
-
-    return _turso_call("Turso equity scanner snapshot read", read, None)
+        rows.append(
+            {
+                "instrument_key": str(record["instrument_key"]),
+                "symbol": str(record["ticker"]),
+                "exchange": str(record.get("exchange") or ""),
+                "payload": payload,
+            }
+        )
+    if len(rows) != expected_count:
+        return None
+    return {
+        "batch_id": batch_id,
+        "published_at": meta.get("published_at"),
+        "row_count": expected_count,
+        "rows": rows,
+    }
 
 
 _SCANNER_FEATURE_COLUMNS = (
@@ -1243,6 +1017,7 @@ _SCANNER_FEATURE_COLUMNS = (
     "promoter_pledge_pct",
     "positive_checks",
     "horizon_tag",
+    "return_1m_pct",
     "is_locked",
     "row_payload_json",
     "updated_at",
@@ -1496,6 +1271,117 @@ def read_equity_scanner_features(
         return rows
 
     return _turso_call("Turso scanner features read", read, [])
+
+
+def read_equity_scanner_features_with_enrichment(
+    batch_id: str,
+    universe_key: str,
+    instrument_keys: Sequence[str],
+    enrichment_cache_candidates: Sequence[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Read scanner rows and cached Stage 3 payloads with one joined query."""
+    keys = list(
+        dict.fromkeys(
+            str(key).strip().upper().replace(":", "|")
+            for key in instrument_keys
+            if str(key).strip()
+        )
+    )
+    if not batch_id or not keys:
+        return []
+    candidates = [
+        {
+            "instrument_key": str(instrument_key).strip().upper().replace(":", "|"),
+            "cache_key": str(cache_key).strip(),
+        }
+        for instrument_key, cache_key in enrichment_cache_candidates
+        if str(instrument_key).strip() and str(cache_key).strip()
+    ]
+    candidates_json = json.dumps(candidates, separators=(",", ":"))
+    keys_json = json.dumps(keys, separators=(",", ":"))
+    if not turso_is_configured():
+        return read_equity_scanner_features(batch_id, universe_key, keys)
+
+    def read() -> list[dict[str, Any]]:
+        _ensure_auxiliary_table("scanner_features")
+        _ensure_table("stock_enrichment")
+        records = execute_turso_query(
+            "SELECT f.*, e.enrichment_json AS joined_enrichment_json, "
+            "e.fetched_at AS joined_enrichment_fetched_at "
+            "FROM equity_scanner_features AS f "
+            "LEFT JOIN json_each(?) AS cache_candidates "
+            "ON json_extract(cache_candidates.value, '$.instrument_key') = "
+            "f.instrument_key "
+            "LEFT JOIN equity_stock_enrichment AS e "
+            "ON e.enrichment_key = json_extract(cache_candidates.value, '$.cache_key') "
+            "WHERE f.batch_id = ? AND f.universe_key = ? "
+            "AND f.instrument_key IN (SELECT value FROM json_each(?)) "
+            "ORDER BY f.ticker, f.instrument_key, e.fetched_at DESC",
+            (candidates_json, batch_id, universe_key, keys_json),
+        )
+        by_key: dict[str, dict[str, Any]] = {}
+        enrichment_times: dict[str, float] = {}
+        for source in records:
+            row = dict(source)
+            key = str(row.get("instrument_key") or "").strip().upper().replace(":", "|")
+            if not key:
+                continue
+            if key not in by_key:
+                payload_text = row.pop("row_payload_json", None)
+                try:
+                    payload = json.loads(payload_text or "{}")
+                except (TypeError, json.JSONDecodeError) as error:
+                    raise ValueError(
+                        "Scanner feature row payload JSON is invalid."
+                    ) from error
+                if not isinstance(payload, dict):
+                    raise ValueError("Scanner feature row payload must be an object.")
+                row["row_payload"] = payload
+                row["updated_at_epoch"] = _timestamp_from_db(row.get("updated_at"))
+                by_key[key] = row
+            enrichment_text = row.get("joined_enrichment_json")
+            fetched_at = row.get("joined_enrichment_fetched_at")
+            if enrichment_text is None or fetched_at is None:
+                continue
+            try:
+                enrichment = json.loads(enrichment_text)
+                fetched_epoch = _timestamp_from_db(fetched_at)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if (
+                not isinstance(enrichment, dict)
+                or fetched_epoch <= enrichment_times.get(key, 0)
+            ):
+                continue
+            payload = by_key[key]["row_payload"]
+            existing = payload.get("enrichment")
+            try:
+                existing_time = (
+                    _timestamp_from_db(existing["fetched_at"])
+                    if isinstance(existing, dict)
+                    and existing.get("fetched_at") is not None
+                    else 0
+                )
+            except ValueError:
+                existing_time = 0
+            if fetched_epoch <= existing_time:
+                continue
+            enrichment_times[key] = fetched_epoch
+            payload["enrichment"] = {
+                **enrichment,
+                "fetched_at": fetched_epoch,
+                "cache_source": "TURSO_CACHE",
+            }
+            by_key[key]["row_payload"] = payload
+        for row in by_key.values():
+            row["row_payload_json"] = json.dumps(
+                row["row_payload"], separators=(",", ":")
+            )
+            row.pop("joined_enrichment_json", None)
+            row.pop("joined_enrichment_fetched_at", None)
+        return list(by_key.values())
+
+    return _turso_call("Turso scanner feature and enrichment join read", read, [])
 
 
 def acquire_pipeline_job(

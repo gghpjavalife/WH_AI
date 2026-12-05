@@ -1,4 +1,4 @@
-"""Batched Upstox live quotes with a shared Turso snapshot cache."""
+"""Batched Upstox quotes with cache hydration from scanner feature batches."""
 
 from __future__ import annotations
 
@@ -22,9 +22,9 @@ from core.config import settings
 from services.cloud import turso_is_configured
 from services.stage_cache import (
     acquire_pipeline_lease,
-    read_stage_cache,
+    read_equity_scanner_features,
+    read_equity_scanner_meta,
     release_pipeline_lease,
-    write_stage_cache,
 )
 from services.stage0_bootstrap import STAGE0_DB_PATH
 
@@ -311,15 +311,37 @@ def _cache_key(instrument_keys: Sequence[str]) -> tuple[str, list[str]]:
 
 
 def _read_snapshot(
-    db_path: str | Path, cache_key: str
+    db_path: str | Path, cache_key: str, instrument_keys: Sequence[str]
 ) -> dict[str, Any] | None:
-    cached = read_stage_cache("live_pulse", cache_key)
-    if cached is not None:
-        quotes = cached["payload"].get("quotes")
-        if isinstance(quotes, dict):
-            return {"fetched_at": float(cached["fetched_at"]), "quotes": quotes}
+    stored_snapshot = None
+    if turso_is_configured():
+        meta = read_equity_scanner_meta()
+        if isinstance(meta, dict) and meta.get("active_batch_id"):
+            records = read_equity_scanner_features(
+                str(meta["active_batch_id"]), instrument_keys=list(instrument_keys)
+            )
+            quotes = {}
+            for record in records:
+                payload = record.get("row_payload")
+                quote = payload.get("quote") if isinstance(payload, dict) else None
+                if isinstance(quote, dict):
+                    quotes[str(record["instrument_key"])] = quote
+            if quotes:
+                stored_snapshot = {
+                    "fetched_at": float(meta["published_at"]),
+                    "quotes": quotes,
+                    "source": "TURSO_CACHE",
+                }
     with _memory_snapshots_lock:
-        return _memory_snapshots.get(cache_key)
+        memory_snapshot = _memory_snapshots.get(cache_key)
+    if stored_snapshot is None:
+        return memory_snapshot
+    if (
+        memory_snapshot is None
+        or stored_snapshot["fetched_at"] >= memory_snapshot["fetched_at"]
+    ):
+        return stored_snapshot
+    return memory_snapshot
 
 
 def _snapshot_is_fresh(snapshot: Mapping[str, Any] | None, ttl: int) -> bool:
@@ -371,7 +393,6 @@ def _write_snapshot(
     snapshot = {"fetched_at": fetched_at, "quotes": dict(quotes)}
     with _memory_snapshots_lock:
         _memory_snapshots[cache_key] = snapshot
-    write_stage_cache("live_pulse", cache_key, {"quotes": dict(quotes)}, fetched_at)
 
 
 def _session_state(
@@ -400,7 +421,7 @@ def get_stage1_pulse_cached(
     stale_while_revalidate: bool = False,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Return the latest persisted pulse, or force a producer-side refresh."""
+    """Return cached scanner quotes, or force a producer-side refresh."""
     if ttl_seconds < 0:
         raise ValueError("Cache TTL must be nonnegative.")
     cache_key, keys = _cache_key(instrument_keys)
@@ -416,35 +437,16 @@ def get_stage1_pulse_cached(
             "quotes": {},
         }
 
-    turso_snapshot = read_stage_cache("live_pulse", cache_key)
-    if not force_refresh and turso_snapshot is not None:
-        fetched_at = float(turso_snapshot["fetched_at"])
-        quotes = turso_snapshot["payload"].get("quotes")
-        if _snapshot_is_not_future(
-            {"fetched_at": fetched_at}
-        ) and isinstance(quotes, dict):
-            snapshot = {"fetched_at": fetched_at, "quotes": quotes}
-            if state is not None:
-                state[session_key] = snapshot
-            return {
-                "source": (
-                    "TURSO_CACHE"
-                    if _snapshot_is_fresh({"fetched_at": fetched_at}, ttl_seconds)
-                    else "STALE_CACHE"
-                ),
-                "fetched_at": fetched_at,
-                "market_open": market_open,
-                "quotes": quotes,
-                "refresh_required": False,
-            }
-
-    cached = _read_snapshot(db_path, cache_key)
+    cached = _read_snapshot(db_path, cache_key, keys)
     if not force_refresh and _snapshot_is_not_future(cached):
         if state is not None:
-            state[session_key] = cached
+            state[session_key] = {
+                "fetched_at": cached["fetched_at"],
+                "quotes": cached["quotes"],
+            }
         return {
             "source": (
-                "CACHE"
+                cached.get("source", "CACHE")
                 if _snapshot_is_fresh(cached, ttl_seconds)
                 else "STALE_CACHE"
             ),
@@ -458,13 +460,16 @@ def get_stage1_pulse_cached(
     if owner is None:
         deadline = time.monotonic() + LEASE_WAIT_SECONDS
         while time.monotonic() < deadline:
-            cached = _read_snapshot(db_path, cache_key)
+            cached = _read_snapshot(db_path, cache_key, keys)
             if not force_refresh and _snapshot_is_not_future(cached):
                 if state is not None and cached is not None:
-                    state[session_key] = cached
+                    state[session_key] = {
+                        "fetched_at": cached["fetched_at"],
+                        "quotes": cached["quotes"],
+                    }
                 return {
                     "source": (
-                        "CACHE"
+                        cached.get("source", "CACHE")
                         if _snapshot_is_fresh(cached, ttl_seconds)
                         else "STALE_CACHE"
                     ),

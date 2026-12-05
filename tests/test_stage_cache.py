@@ -30,20 +30,14 @@ class StageCacheTests(unittest.TestCase):
 
         expected_tables = {
             "universe": "equity_universe",
-            "live_pulse": "equity_live_pulse",
-            "technical_screen": "equity_technical_screen",
             "stock_enrichment": "equity_stock_enrichment",
         }
         expected_columns = {
             "universe": "universe_snapshot_json",
-            "live_pulse": "quote_snapshot_json",
-            "technical_screen": "technical_decision_json",
             "stock_enrichment": "enrichment_json",
         }
         expected_keys = {
             "universe": "selection_key",
-            "live_pulse": "instrument_set_key",
-            "technical_screen": "decision_key",
             "stock_enrichment": "enrichment_key",
         }
         with (
@@ -190,6 +184,11 @@ class StageCacheTests(unittest.TestCase):
         self.assertIn("CREATE TABLE IF NOT EXISTS equity_scanner_features", schema)
         self.assertIn("PRIMARY KEY(batch_id, instrument_key)", schema)
         self.assertIn("row_payload_json TEXT NOT NULL", schema)
+        self.assertIn("return_1m_pct REAL", schema)
+        self.assertIn(
+            "ALTER TABLE equity_scanner_features ADD COLUMN return_1m_pct REAL",
+            schema,
+        )
         self.assertNotIn("DROP COLUMN published_at_ist", schema)
 
     def test_global_upstox_options_slot_retries_until_lease_expires(self):
@@ -210,23 +209,11 @@ class StageCacheTests(unittest.TestCase):
             "rate_limit:upstox_options",
         )
 
-    def test_batch_history_read_uses_one_legacy_lookup_for_missing_keys(self):
+    def test_batch_history_read_uses_only_the_active_history_table(self):
         statements = []
 
         def execute(statement, arguments=()):
             statements.append((statement, arguments))
-            if "FROM daily_equity_history WHERE instrument_key IN" in statement:
-                return []
-            if "sqlite_master" in statement and "equity_technical_screen_cache" in arguments:
-                return [{"name": "equity_technical_screen_cache"}]
-            if "FROM equity_technical_screen_cache" in statement:
-                return [
-                    {
-                        "cache_key": "history:NSE_EQ|ABC",
-                        "payload_json": '{"candles":[{"close":10}]}',
-                        "fetched_at": 123.0,
-                    }
-                ]
             return []
 
         with (
@@ -238,14 +225,12 @@ class StageCacheTests(unittest.TestCase):
                 ["NSE_EQ|ABC", "NSE_EQ|DEF", "BSE_EQ|GHI"]
             )
 
-        self.assertEqual(histories["NSE_EQ|ABC"]["candles"], [{"close": 10}])
-        legacy_reads = [
-            statement
-            for statement, _ in statements
-            if "FROM equity_technical_screen_cache" in statement
-        ]
-        self.assertEqual(len(legacy_reads), 1)
-        self.assertIn("cache_key IN (?,?,?)", legacy_reads[0])
+        self.assertEqual(histories, {})
+        self.assertEqual(len(statements), 1)
+        self.assertIn(
+            "FROM daily_equity_history WHERE instrument_key IN",
+            statements[0][0],
+        )
 
     def test_batch_history_checkpoint_read_avoids_candle_payloads(self):
         statements = []
@@ -258,19 +243,6 @@ class StageCacheTests(unittest.TestCase):
                         "instrument_key": "NSE_EQ|ABC",
                         "last_synced_date": "2026-12-02",
                         "bar_count": "260",
-                    }
-                ]
-            if "sqlite_master" in statement and "equity_technical_screen_cache" in arguments:
-                return [{"name": "equity_technical_screen_cache"}]
-            if "FROM equity_technical_screen_cache" in statement:
-                return [
-                    {
-                        "cache_key": "history:NSE_EQ|DEF",
-                        "payload_json": (
-                            '{"candles":[{"trade_date":"2026-12-01"}],'
-                            '"last_synced_date":"2026-12-02"}'
-                        ),
-                        "fetched_at": 123.0,
                     }
                 ]
             return []
@@ -288,10 +260,7 @@ class StageCacheTests(unittest.TestCase):
             states["NSE_EQ|ABC"],
             {"last_synced_date": "2026-12-02", "bar_count": 260},
         )
-        self.assertEqual(
-            states["NSE_EQ|DEF"],
-            {"last_synced_date": "2026-12-02", "bar_count": 1},
-        )
+        self.assertNotIn("NSE_EQ|DEF", states)
         checkpoint_queries = [
             statement
             for statement, _ in statements

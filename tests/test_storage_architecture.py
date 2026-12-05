@@ -185,6 +185,40 @@ class StorageArchitectureTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     provider.delete_collection(invalid)
 
+    def test_browser_storage_bridge_ignores_duplicate_response_without_rerun(self):
+        request_id = "already-processed"
+        session = {
+            "_local_storage_queue": [
+                {
+                    "request_id": request_id,
+                    "action": "get",
+                    "collection": "user_settings",
+                    "key": "owner",
+                    "value": None,
+                }
+            ],
+            "_local_storage_active": {
+                "request_id": request_id,
+                "action": "get",
+                "collection": "user_settings",
+                "key": "owner",
+                "value": None,
+            },
+            "_local_storage_last_processed_request_id": request_id,
+        }
+        with (
+            patch("storage.indexeddb_provider._state", return_value=session),
+            patch(
+                "storage.indexeddb_provider._storage_component",
+                return_value={"request_id": request_id, "value": {"theme": "dark"}},
+            ),
+            patch("storage.indexeddb_provider.st.rerun") as rerun,
+        ):
+            process_browser_storage_bridge()
+
+        rerun.assert_not_called()
+        self.assertEqual(len(session["_local_storage_queue"]), 1)
+
     def test_browser_delete_collection_is_a_queue_ordering_barrier(self):
         session = {}
         provider = IndexedDBStorageProvider()

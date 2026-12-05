@@ -42,6 +42,30 @@ class AppSessionRerunTests(unittest.TestCase):
                 self.assertTrue(future.cancelled())
                 self.assertNotIn("_market_scan_jobs", app.session_state)
 
+    def test_disconnected_home_renders_no_other_workspace_or_timer(self):
+        app = AppTest.from_string(
+            "from application import dashboard\n"
+            "dashboard._initialize_session()\n"
+            "dashboard._show_login()\n"
+        )
+        with (
+            patch.object(dashboard, "_render_broker_connection"),
+            patch.object(dashboard, "_render_portfolio_ai_review"),
+            patch.object(dashboard, "_render_asset_workspace") as render_asset,
+            patch.object(dashboard, "render_market_scanner") as render_scanner,
+            patch.object(dashboard, "render_cart_workspace") as render_cart,
+            patch.object(dashboard, "render_footer"),
+            patch.object(dashboard.st, "fragment") as fragment,
+        ):
+            app.run(timeout=10)
+
+        self.assertFalse(app.exception)
+        self.assertEqual(app.segmented_control[0].value, "Home")
+        render_asset.assert_not_called()
+        render_scanner.assert_not_called()
+        render_cart.assert_not_called()
+        fragment.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -184,6 +184,25 @@ def test_payload_includes_compact_final_screened_candidate_cohort():
     assert "screened_candidates" in context.model_dump_json(exclude_none=True)
 
 
+def test_payload_passes_missing_stage3_database_warning_to_gemini_context():
+    warning = (
+        "Stage 3 data is not enriched in DB yet; do not infer options, analyst "
+        "consensus, or recent headlines."
+    )
+    context = build_governed_ai_payload(
+        instrument_key=KEY,
+        symbol="RELIANCE",
+        exchange="NSE",
+        stage0_macro={},
+        stage1_quote={"last_price": 2500, "timestamp": NOW},
+        stage2_decision={"passed": True, "features": {"rsi_14": 56}},
+        data_gap_warnings=[warning],
+        now_epoch=NOW,
+    )
+
+    assert warning in context.missing_data_caveats
+
+
 def test_firewall_rejects_mismatched_instrument_and_caveats_stale_enrichment():
     with pytest.raises(JevFirewallError, match="valid equity instrument key"):
         build_governed_ai_payload(
@@ -365,3 +384,74 @@ def test_concurrent_cached_requests_share_one_generation(tmp_path):
     assert calls == 1
     assert {result["cache_source"] for result in results} == {"LIVE_LLM", "CACHE"}
     assert not db_path.exists()
+
+
+def test_batch_runner_deduplicates_and_limits_work_to_30_stock_chunks_and_three_workers():
+    base = _context()
+    contexts = [
+        base.model_copy(
+            update={
+                "instrument_key": f"NSE_EQ|STOCK{index}",
+                "symbol": f"STOCK{index}",
+            }
+        )
+        for index in range(61)
+    ]
+    contexts.append(contexts[0])
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    progress = []
+
+    def generate(context, **_kwargs):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.005)
+        with lock:
+            active -= 1
+        return {
+            "cache_source": "CACHE",
+            "thesis": {
+                "symbol": context.symbol,
+                "confidence_score": 0.8,
+            },
+        }
+
+    with patch.object(
+        stage4, "generate_governed_ai_thesis_cached", side_effect=generate
+    ):
+        results, errors = stage4.run_batch_ai_thesis_for_passed_stocks(
+            contexts,
+            "test-key",
+            progress_callback=progress.append,
+        )
+
+    assert len(results) == 61
+    assert errors == {}
+    assert max_active <= 3
+    assert {event["chunk"] for event in progress} == {1, 2, 3}
+    assert progress[-1]["completed"] == 61
+
+
+def test_batch_runner_honors_numeric_retry_after_for_rate_limits():
+    context = _context()
+    rate_limit = RuntimeError("429 rate limit")
+    rate_limit.response = type("Response", (), {"headers": {"Retry-After": "7"}})()
+    generate = patch.object(
+        stage4,
+        "generate_governed_ai_thesis_cached",
+        side_effect=[
+            rate_limit,
+            {"cache_source": "CACHE", "thesis": {"symbol": context.symbol}},
+        ],
+    )
+    with generate, patch.object(stage4.time, "sleep") as sleep:
+        results, errors = stage4.run_batch_ai_thesis_for_passed_stocks(
+            [context], "test-key"
+        )
+
+    assert errors == {}
+    assert context.instrument_key in results
+    sleep.assert_called_once_with(7.0)

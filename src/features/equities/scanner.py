@@ -37,7 +37,6 @@ from services.stage4_ai_thesis import (
     build_governed_ai_payload,
     generate_governed_ai_thesis_cached,
 )
-from services.stage3_lazy_enrichment import get_stage3_enrichment_cached
 from services.stage0_history_sync import (
     HistorySyncError,
     sync_daily_history_sync,
@@ -423,6 +422,7 @@ RESULTS_PAGE_SIZE = 10
 _SIGNAL_RANK = {
     "STRONG BUY": 0,
     "BUY": 1,
+    "WATCH": 2,
     "HOLD": 2,
     "SELL": 3,
     "STRONG SELL": 4,
@@ -673,25 +673,78 @@ def build_scan_table_payload(
     for row in rows:
         symbol = str(row["Ticker"])
         source_label = labels.get(symbol, symbol)
-        display_ticker = symbol
+        display_ticker = re.sub(r"\.(?:NS|BO)$", "", symbol, flags=re.IGNORECASE)
         cart_label = source_label
+        exchange = str(row.get("Exchange") or "").strip().upper()
         listing = re.fullmatch(r"\s*(.*?)\s*·\s*(.*?)\s*\((NSE|BSE)\)\s*", source_label, re.IGNORECASE)
         if listing:
             base_ticker, company, exchange = listing.groups()
             suffix = ".NS" if exchange.upper() == "NSE" else ".BO"
             base_ticker = base_ticker.strip().upper().removesuffix(".NS").removesuffix(".BO")
             display_ticker = base_ticker
-            if not display_ticker.upper().endswith(suffix):
-                display_ticker += suffix
+            cart_ticker = f"{base_ticker}{suffix}"
             cart_label = f"{base_ticker} · {company.strip()} ({exchange.upper()})"
+        else:
+            instrument_key = str(row.get("Instrument_key") or "").upper()
+            if not exchange:
+                exchange = (
+                    "BSE"
+                    if symbol.upper().endswith(".BO")
+                    or instrument_key.startswith("BSE_EQ|")
+                    else "NSE"
+                    if symbol.upper().endswith(".NS")
+                    or instrument_key.startswith("NSE_EQ|")
+                    else ""
+                )
+            cart_ticker = (
+                f"{display_ticker}{'.BO' if exchange == 'BSE' else '.NS'}"
+                if exchange in {"NSE", "BSE"}
+                else symbol
+            )
         currency = row.get("currency")
         if not isinstance(currency, str) or not currency.strip():
             if symbol.upper().endswith((".NS", ".BO")) or re.search(
                 r"\((?:NSE|BSE)\)\s*$", source_label, re.IGNORECASE
-            ):
+            ) or exchange in {"NSE", "BSE"}:
                 currency = "INR"
             else:
                 currency = None
+        fund_f = _num(row, "Piotroski_F")
+        fund_z = _num(row, "Altman_Z")
+        if fund_f is None and fund_z is None:
+            fund_tone = "neu"
+        elif (fund_f is not None and fund_f < 4) or (
+            fund_z is not None and fund_z < 1.81
+        ):
+            fund_tone = "neg"
+        elif fund_f is not None and fund_z is not None and fund_f >= 6 and fund_z >= 2.6:
+            fund_tone = "pos"
+        else:
+            fund_tone = "warn"
+        fund_grade = row.get("Fund_grade")
+        if not fund_grade:
+            fund_grade = (
+                "—"
+                if fund_f is None and fund_z is None
+                else f"{'—' if fund_f is None else f'F{fund_f:g}'} • "
+                f"{'—' if fund_z is None else f'Z{fund_z:.1f}'}"
+            )
+        rsi_value = _num(row, "RSI_14")
+        rsi_tone = (
+            "pos"
+            if rsi_value is not None and 50 <= rsi_value <= 70
+            else "neg"
+            if rsi_value is not None and (rsi_value > 75 or rsi_value < 35)
+            else "warn"
+            if rsi_value is not None
+            else "neu"
+        )
+        raw_fno = row.get("Is_FNO")
+        is_fno = (
+            raw_fno is True
+            or raw_fno == 1
+            or str(raw_fno or "").strip().lower() in {"1", "true", "yes"}
+        )
         checks = []
         structured = row.get("Indicator_checks")
         if structured is None:
@@ -726,17 +779,37 @@ def build_scan_table_payload(
         payload.append(
             {
                 "ticker": symbol,
-                "cartTicker": display_ticker,
+                "instrument_key": str(row.get("Instrument_key") or ""),
+                "cartTicker": cart_ticker,
                 "label": cart_label,
                 "displayTicker": display_ticker,
+                "stockTicker": display_ticker,
+                "exchange": exchange,
+                "is_fno": is_fno,
                 "ai_confidence": _num(row, "AI_confidence"),
+                "ai_tier": (
+                    "HIGH"
+                    if _num(row, "AI_confidence") is not None
+                    and _num(row, "AI_confidence") >= 80
+                    else "MOD"
+                    if _num(row, "AI_confidence") is not None
+                    and _num(row, "AI_confidence") >= 55
+                    else "LOW"
+                    if _num(row, "AI_confidence") is not None
+                    else None
+                ),
                 "currency": currency.strip().upper() if isinstance(currency, str) else None,
                 "price": _num(row, "Price"),
                 "chg": _num(row, "Daily_change_%"),
                 "rsi": _num(row, "RSI_14"),
-                "rsiTone": _TONE_CLASS.get(_tone(row, "RSI_14"), "neu"),
+                "rsiTone": rsi_tone,
                 "signal": str(row["Recommendation"]),
                 "investment_tag": str(row.get("Investment_tag") or "REJECT"),
+                "fund_grade": str(fund_grade),
+                "fund_f": fund_f,
+                "fund_z": fund_z,
+                "fund_tone": fund_tone,
+                "gate_why": str(row.get("Gate_why") or row.get("Reason") or "—"),
                 "score": int(row.get("Signal_score", 0) or 0),
                 "pos": int(row.get("Positive_signals", 0) or 0),
                 "total": int(row.get("Total_signals", 0) or 0),
@@ -1095,10 +1168,8 @@ def _collect_scan_job(prefix: str, scope: str) -> bool:
     return True
 
 
-@st.fragment(run_every=1)
-def _scan_job_status(prefix: str, scope: str) -> None:
-    if _collect_scan_job(prefix, scope):
-        st.rerun()
+def _render_scan_job_status(prefix: str, scope: str) -> None:
+    _collect_scan_job(prefix, scope)
     job = st.session_state.get("_market_scan_jobs", {}).get(prefix)
     if not job:
         return
@@ -1111,6 +1182,10 @@ def _scan_job_status(prefix: str, scope: str) -> None:
     else:
         st.progress(done / total if total else 0.0,
                     text=f"Updating local market context: {done:,} of {total:,} stock(s)…")
+
+
+def _scan_job_status(prefix: str, scope: str) -> None:
+    _render_scan_job_status(prefix, scope)
 
 
 def _scan_stocks(
@@ -1689,36 +1764,18 @@ def _render_scanner(
                     if isinstance(context_keys, dict)
                     else None
                 )
-                instrument_key = (
-                    identity[1]
-                    if isinstance(identity, tuple)
-                    and len(identity) == 3
-                    and isinstance(identity[1], str)
-                    else ""
-                )
-                exchange = "BSE" if ticker.endswith(".BO") else "NSE"
-                broker_name = str(st.session_state.get("broker_name") or "")
-                token = (
-                    st.session_state.get("token")
-                    if broker_name.casefold() == "upstox"
-                    else configured_value("UPSTOX_ANALYTICS_TOKEN", "")
-                )
-                try:
-                    enrichment = get_stage3_enrichment_cached(
-                        instrument_key=instrument_key,
-                        symbol=ticker,
-                        access_token=token if isinstance(token, str) else "",
-                        exchange=exchange,
-                        spot_price=_num(row, "Price"),
-                    )
-                except (
-                    OSError,
-                    RuntimeError,
-                    sqlite3.Error,
-                    TimeoutError,
-                    ValueError,
-                ) as error:
-                    enrichment = {"error": str(error)}
+                enrichment = row.get("Stage3_enrichment")
+                if not isinstance(enrichment, dict):
+                    enrichment = {
+                        "status": "Not enriched in DB yet.",
+                        "derivatives": {
+                            "status": "Not enriched in DB yet.",
+                        },
+                        "news_and_consensus": {
+                            "status": "Not enriched in DB yet.",
+                        },
+                        "fetched_at": None,
+                    }
                 state = st.session_state.setdefault("_stage3_stock_enrichment", {})
                 if isinstance(state, dict):
                     state[ticker] = enrichment
@@ -1824,6 +1881,15 @@ def _render_scanner(
                                         selected_ticker
                                     ),
                                     allow_stale_quote=True,
+                                    data_gap_warnings=(
+                                        [
+                                            "Stage 3 data is not enriched in DB yet; "
+                                            "do not infer options, analyst consensus, "
+                                            "or recent headlines."
+                                        ]
+                                        if not selected_enrichment.get("fetched_at")
+                                        else None
+                                    ),
                                 )
                                 api_key = str(
                                     configured_value("GEMINI_API_KEY", "") or ""

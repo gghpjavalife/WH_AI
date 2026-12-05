@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import math
 from pathlib import Path
@@ -190,6 +192,7 @@ def build_governed_ai_payload(
     max_enrichment_age_seconds: int | None = None,
     screened_candidates: list[Mapping[str, Any]] | None = None,
     allow_stale_quote: bool = False,
+    data_gap_warnings: Sequence[str] | None = None,
 ) -> GovernedStockContext:
     """Reject unsafe inputs and build a compact, caveat-aware AI context."""
     now = time.time() if now_epoch is None else float(now_epoch)
@@ -284,6 +287,12 @@ def build_governed_ai_payload(
         caveats.append("STAGE3_ENRICHMENT_UNAVAILABLE")
     elif enrichment_age is None:
         caveats.append("STAGE3_ENRICHMENT_TIMESTAMP_UNAVAILABLE")
+    if data_gap_warnings:
+        caveats.extend(
+            warning.strip()
+            for warning in data_gap_warnings
+            if isinstance(warning, str) and warning.strip()
+        )
 
     derivatives = _mapping(enrichment.get("derivatives"))
     if derivatives.get("status") != "OK":
@@ -705,3 +714,132 @@ def generate_governed_ai_thesis_cached(
         return {"cache_source": "LIVE_LLM", "created_at": created_at, "thesis": thesis}
     finally:
         _release_lease(db_path, cache_key, owner)
+
+
+def _retry_after_seconds(error: BaseException, attempt: int) -> float:
+    retry_after = None
+    current: BaseException | None = error
+    while current is not None:
+        response = getattr(current, "response", None)
+        headers = getattr(response, "headers", None)
+        if isinstance(headers, Mapping):
+            retry_after = next(
+                (
+                    value
+                    for key, value in headers.items()
+                    if str(key).casefold() == "retry-after"
+                ),
+                None,
+            )
+        if retry_after is not None:
+            break
+        current = current.__cause__ or current.__context__
+    try:
+        delay = float(retry_after)
+    except (TypeError, ValueError, OverflowError):
+        try:
+            retry_at = parsedate_to_datetime(str(retry_after))
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            delay = retry_at.timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            delay = min(30.0, 2.0**attempt)
+    return max(0.0, min(delay, 120.0))
+
+
+def run_batch_ai_thesis_for_passed_stocks(
+    governed_contexts: list[GovernedStockContext],
+    api_key: str,
+    *,
+    model_name: str = DEFAULT_MODEL,
+    chunk_size: int = 30,
+    max_concurrency: int = 3,
+    progress_callback: Any = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Run cached, bounded-concurrency thesis evaluation for passed stocks."""
+    if not 1 <= chunk_size <= 30:
+        raise ValueError("AI thesis chunk size must be between 1 and 30.")
+    if not 1 <= max_concurrency <= 3:
+        raise ValueError("AI thesis concurrency must be between 1 and 3.")
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ValueError("A Gemini API key is required.")
+    if not model_name.strip():
+        raise ValueError("A Gemini model name is required.")
+
+    ordered = list(
+        {
+            context.instrument_key: context
+            for context in governed_contexts
+        }.values()
+    )
+    total = len(ordered)
+    results: dict[str, dict[str, Any]] = {}
+    errors: dict[str, str] = {}
+    chunks = [
+        ordered[start : start + chunk_size]
+        for start in range(0, total, chunk_size)
+    ]
+    completed = 0
+
+    def evaluate(context: GovernedStockContext) -> dict[str, Any]:
+        for attempt in range(4):
+            try:
+                return generate_governed_ai_thesis_cached(
+                    context,
+                    api_key=api_key,
+                    model_name=model_name,
+                )
+            except RuntimeError as error:
+                if attempt == 3 or not any(
+                    marker in str(error).casefold()
+                    for marker in ("429", "rate limit", "resource exhausted")
+                ):
+                    raise
+                time.sleep(_retry_after_seconds(error, attempt))
+        raise RuntimeError("AI thesis retry loop ended unexpectedly.")
+
+    for chunk_number, chunk in enumerate(chunks, start=1):
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "completed": completed,
+                    "total": total,
+                    "chunk": chunk_number,
+                    "chunks": len(chunks),
+                    "current": "",
+                }
+            )
+        with ThreadPoolExecutor(
+            max_workers=max_concurrency,
+            thread_name_prefix="governed-ai-thesis",
+        ) as executor:
+            futures = {executor.submit(evaluate, context): context for context in chunk}
+            for future in as_completed(futures):
+                context = futures[future]
+                key = context.instrument_key
+                try:
+                    results[key] = future.result()
+                except (
+                    JevFirewallError,
+                    OSError,
+                    RuntimeError,
+                    TimeoutError,
+                    ValueError,
+                ) as error:
+                    errors[key] = f"{context.symbol}: {error}"
+                completed += 1
+                if progress_callback is not None:
+                    progress_callback(
+                        {
+                            "completed": completed,
+                            "total": total,
+                            "chunk": chunk_number,
+                            "chunks": len(chunks),
+                            "current": context.symbol,
+                            "result_key": key if key in results else None,
+                            "result": results.get(key),
+                            "error_key": key if key in errors else None,
+                            "error": errors.get(key),
+                        }
+                    )
+    return results, errors

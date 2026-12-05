@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from features.equities.scan_table import (
-    _COMPONENT_JS, _DETAIL_JS, _TABLE_JS, _add_rows_to_cart,
+    _COMPONENT_JS, _DETAIL_JS, _TABLE_JS, _add_instrument_keys_to_cart,
+    _add_rows_to_cart,
     render_cart_stock_details, render_scan_table, show_scan_table,
 )
 
@@ -70,12 +71,115 @@ class ContextTableFilterTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return html
 
-    def test_default_scanner_signal_follows_stock(self):
+    def test_default_page_size_is_ten_and_allowed_sizes_are_selectable(self):
+        html = render_scan_table([row("ABC", [])], {"pageSize": 10})
+
+        self.assertIn('id="size" aria-label="Records per page"', html)
+        for size in (10, 25, 50, 100):
+            self.assertIn(f'<option value="{size}">{size}</option>', html)
+        self.assertIn("size:CFG.pageSize||10", html)
+
+    def test_default_scanner_columns_present_the_pre_ai_decision_guide(self):
         self.run_table([row("ABC", [])], {}, r"""
-            assert.deepStrictEqual(COLS.slice(0,2).map(c=>c[0]),['stock','signal']);
-            assert.ok($('head').innerHTML.indexOf('>Stock') < $('head').innerHTML.indexOf('>Signal'));
-            assert.ok($('head').innerHTML.indexOf('>Signal') < $('head').innerHTML.indexOf('>Price'));
+            assert.deepStrictEqual(COLS.map(c=>c[0]),[
+             'stock','signal','investment_tag','strength','fund_grade','price',
+             'chg','m1','vol','rsi','gate_why','ai_confidence']);
+            assert.deepStrictEqual(COLS.map(c=>c[1]),[
+             'STOCK','VERDICT','HORIZON','TECH SCORE','FUND. GRADE','PRICE',
+             '1D %','1M %','REL VOL','RSI 14','GATE WHY','AI THESIS']);
         """)
+
+    def test_pre_ai_quick_filter_presets_use_passed_stocks_and_expected_rules(self):
+        data = [
+            row("A", [], signal="BUY", vol=1.0, investment_tag="LONG-TERM", fund_f=7),
+            row("B", [], signal="WATCH", vol=1.8, investment_tag="SHORT-TERM", fund_f=4),
+            row("C", [], signal="STRONG BUY", vol=1.3, investment_tag="SHORT + LONG", fund_f=8),
+            {**row("D", [], signal="STRONG BUY", vol=2.0, investment_tag="LONG-TERM", fund_f=9), "pass": False},
+        ]
+        self.run_table(data, {
+            "showPresets": True,
+            "defaultSort": {"key": "stock", "dir": 1},
+        }, r"""
+            const clickPreset=key=>$('presetBar').onclick({target:{
+             closest:selector=>selector==='[data-preset]'?{dataset:{preset:key}}:null}});
+            assert.strictEqual(st.preset,'passed');
+            assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['A','B','C']);
+            assert.ok($('presetBar').innerHTML.includes('All Passed'));
+            assert.ok($('presetBar').innerHTML.includes('Ready for AI (STRONG BUY + BUY)'));
+            assert.ok($('presetBar').innerHTML.includes('High-Volume Breakouts'));
+            assert.ok($('presetBar').innerHTML.includes('Long-Term Compounders'));
+            clickPreset('ready-ai');
+            assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['A','C']);
+            clickPreset('volume');
+            assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['B']);
+            clickPreset('compounders');
+            assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['A','C']);
+            clickPreset('passed');
+            assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['A','B','C']);
+        """)
+
+    def test_null_spread_rows_remain_visible_and_filtered_keys_are_emitted(self):
+        data = [
+            row(
+                "A",
+                [],
+                instrument_key="NSE_EQ|A",
+                signal="BUY",
+                spread_pct=None,
+            ),
+            row(
+                "B",
+                [],
+                instrument_key="NSE_EQ|B",
+                signal="WATCH",
+                spread_pct=None,
+            ),
+        ]
+        self.run_table(
+            data,
+            {
+                "signals": ["BUY", "WATCH"],
+                "showPresets": True,
+                "emitFilteredRows": True,
+            },
+            r"""
+                assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['A','B']);
+                assert.ok(!$('body').innerHTML.includes('No stocks match these filters.'));
+                const emitted=()=>global.calls
+                  .filter(([name])=>name==='filtered_rows')
+                  .map(([,value])=>JSON.parse(value));
+                assert.deepStrictEqual(emitted().at(-1),['NSE_EQ|A','NSE_EQ|B']);
+                $('presetBar').onclick({target:{
+                  closest:selector=>selector==='[data-preset]'?
+                    {dataset:{preset:'ready-ai'}}:null}});
+                assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['A']);
+                assert.deepStrictEqual(emitted().at(-1),['NSE_EQ|A']);
+                $('presetBar').onclick({target:{
+                  closest:selector=>selector==='[data-preset]'?
+                    {dataset:{preset:'passed'}}:null}});
+                $('filt').onchange({target:{dataset:{f:'sig'},value:'WATCH'}});
+                assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['B']);
+                assert.deepStrictEqual(emitted().at(-1),['NSE_EQ|B']);
+            """,
+        )
+
+    def test_horizon_display_preserves_fundamental_horizon_when_jev_gated(self):
+        self.run_table(
+            [
+                row("A", [], signal="REJECTED", investment_tag="LONG-TERM"),
+                row("B", [], signal="WATCH", investment_tag="SHORT-TERM"),
+                row("C", [], signal="REJECTED", investment_tag="REJECT"),
+                row("D", [], signal="BUY", investment_tag="SHORT-TERM"),
+            ],
+            {},
+            r"""
+            const body=$('body').innerHTML;
+            assert.ok(body.includes('<td class="investment-horizon neu" title="Jev gate rejected this stock; the fundamental horizon is shown for context.">3Y+</td>'));
+            assert.ok(body.includes('<td class="investment-horizon neu" title="">3–12M</td>'));
+            assert.ok(body.includes('<td class="investment-horizon neg" title="Fundamental investment horizon is REJECT.">REJECT</td>'));
+            assert.ok(body.includes('<td class="investment-horizon pos" title="">3–12M</td>'));
+            """,
+        )
 
     def test_table_formats_iso_dates_and_timestamps_for_display(self):
         data = row(
@@ -118,17 +222,15 @@ class ContextTableFilterTests(unittest.TestCase):
             {
                 "columns": [
                     ["stock", "Stock", 0],
-                    ["investment_tag", "Investment horizon", 0],
+                    ["investment_tag", "HORIZON", 0],
                     ["signal", "Signal", 0],
                 ]
             },
             r"""
-            assert.ok($('head').innerHTML.includes('Investment horizon'));
+            assert.ok($('head').innerHTML.includes('HORIZON'));
             assert.ok($('filt').innerHTML.includes('data-f="investment"'));
             assert.ok($('filt').innerHTML.includes('3–12M'));
             assert.ok($('filt').innerHTML.includes('3Y+'));
-            assert.ok($('body').innerHTML.includes('3–12M / 3Y+') ||
-                      $('body').innerHTML.includes('3–12M / 3Y+'));
             assert.deepStrictEqual(
              new Set(VIEW.rows.map(r=>r.investment_tag)),
              new Set(['SHORT-TERM','LONG-TERM','SHORT + LONG','REJECT']));
@@ -139,7 +241,8 @@ class ContextTableFilterTests(unittest.TestCase):
             assert.strictEqual(VIEW.rows.length,4);
             """,
         )
-        self.assertIn('aria-label="Investment horizon"', html)
+        self.assertIn("3–12M • 3Y+", html)
+        self.assertIn('aria-label="Horizon"', html)
 
     def test_allocation_is_neutral_while_returns_remain_directional(self):
         self.run_table(
@@ -406,13 +509,13 @@ class ContextTableFilterTests(unittest.TestCase):
     def test_signal_is_plain_colored_text_without_pill_or_button(self):
         html = self.run_table(
             [row("A", [], signal="STRONG BUY"), row("B", [], signal="BUY"),
-             row("C", [], signal="HOLD"), row("D", [], signal="SELL"),
+             row("C", [], signal="WATCH"), row("D", [], signal="SELL"),
              row("E", [], signal="STRONG SELL"), row("F", [], signal="NOT RATED"),
              row("G", [], signal="REJECTED")],
-            {"signals": ["STRONG BUY", "BUY", "HOLD", "SELL", "STRONG SELL",
+            {"signals": ["STRONG BUY", "BUY", "WATCH", "SELL", "STRONG SELL",
                          "NOT RATED", "REJECTED"]},
             r"""
-            for(const [cls,label] of [['SB','STRONG BUY'],['B','BUY'],['H','HOLD'],
+            for(const [cls,label] of [['SB','STRONG BUY'],['B','BUY'],['W','WATCH'],
                                       ['S','SELL'],['SS','STRONG SELL'],['NR','NOT RATED'],
                                       ['RJ','REJECTED']])
              assert.ok($('body').innerHTML.includes(`<span class="signal-value ${cls}">${label}</span>`));
@@ -421,8 +524,9 @@ class ContextTableFilterTests(unittest.TestCase):
             """,
         )
         self.assertIn('.signal-value.SB,.signal-value.B{color:var(--pos);}', html)
+        self.assertIn('.signal-value.W{color:#EAB308;}', html)
         self.assertIn('.signal-value.S,.signal-value.SS,.signal-value.RJ{color:var(--neg);}', html)
-        self.assertIn('.signal-value.H{color:var(--fg);}', html)
+        self.assertIn('.signal-value.H{color:var(--muted);}', html)
 
     def test_concise_headers_and_ambiguous_provider_metrics(self):
         html = self.run_table(
@@ -606,6 +710,28 @@ class TableMountTests(unittest.TestCase):
             self.assertEqual(_add_rows_to_cart(rows, [0]), (0, 1))
             self.assertEqual(state["stock_cart"][0]["quantity"], -6)
             self.assertEqual(state["stock_cart"][0]["signal"], "SELL")
+
+    def test_selected_ai_shortlist_instrument_keys_are_added_to_checkout_cart(self):
+        state = {}
+        payload = [
+            {
+                **row("ABC", []),
+                "instrument_key": "NSE_EQ|ABC",
+                "cartTicker": "ABC.NS",
+            },
+            {
+                **row("DEF", []),
+                "instrument_key": "NSE_EQ|DEF",
+                "cartTicker": "DEF.NS",
+            },
+        ]
+        with patch("features.equities.scan_table.st.session_state", state):
+            self.assertEqual(
+                _add_instrument_keys_to_cart(payload, {"NSE_EQ|DEF"}),
+                (1, 0),
+            )
+
+        self.assertEqual([item["id"] for item in state["stock_cart"]], ["DEF"])
 
     def test_component_cart_callback_reads_trigger(self):
         state = {"holdings:one": {"add_to_cart": [0]}}

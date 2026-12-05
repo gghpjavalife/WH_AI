@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import time
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -11,6 +13,9 @@ from services.stage2_feature_gatekeeper import (
     GatekeeperConfig,
     apply_jev_gatekeeper_rules,
     compute_stage2_features,
+    fundamental_grade_label,
+    gate_why_reason,
+    map_jev_signal,
 )
 
 
@@ -34,6 +39,43 @@ def test_missing_history_is_an_empty_unknown_frame():
     assert {"open", "high", "low", "close", "volume"}.issubset(frame.columns)
 
 
+def test_scanner_feature_read_left_joins_stage3_cache_in_one_query(monkeypatch):
+    row_payload = {
+        "instrument": {"instrument_key": "NSE_EQ|ABC"},
+        "quote": {"last_price": 123.0},
+    }
+    joined_enrichment = {
+        "derivatives": {"status": "OK", "pcr_oi": 1.2},
+        "news_and_consensus": {"status": "OK", "analyst_count": 4},
+    }
+    query_row = {
+        "instrument_key": "NSE_EQ|ABC",
+        "ticker": "ABC",
+        "updated_at": "2026-12-05 10:00:00+05:30",
+        "row_payload_json": json.dumps(row_payload),
+        "joined_enrichment_json": json.dumps(joined_enrichment),
+        "joined_enrichment_fetched_at": "2026-12-05 10:01:00+05:30",
+    }
+    monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: True)
+    with (
+        patch.object(stage_cache, "_ensure_auxiliary_table"),
+        patch.object(stage_cache, "_ensure_table"),
+        patch.object(stage_cache, "execute_turso_query", return_value=[query_row]) as query,
+    ):
+        rows = stage_cache.read_equity_scanner_features_with_enrichment(
+            "batch-1",
+            "ALL_NSE_BSE",
+            ["NSE_EQ|ABC"],
+            [("NSE_EQ|ABC", "stage3-cache-key")],
+        )
+
+    assert query.call_count == 1
+    sql = query.call_args.args[0]
+    assert "LEFT JOIN equity_stock_enrichment" in sql
+    assert rows[0]["row_payload"]["enrichment"]["derivatives"]["pcr_oi"] == 1.2
+    assert rows[0]["row_payload"]["enrichment"]["cache_source"] == "TURSO_CACHE"
+
+
 def test_priority_stage3_includes_turso_string_encoded_fno_flags(monkeypatch):
     rows = [
         {
@@ -47,12 +89,16 @@ def test_priority_stage3_includes_turso_string_encoded_fno_flags(monkeypatch):
         }
     ]
     calls = []
+    published_batch_ids = []
     monkeypatch.setattr(pipeline_jobs, "_job", lambda _key, operation: operation())
     monkeypatch.setattr(pipeline_jobs, "_access_token", lambda: "token")
     monkeypatch.setattr(
         pipeline_jobs,
         "read_equity_scanner_meta",
-        lambda _universe: {"active_batch_id": "batch"},
+        lambda _universe: {
+            "active_batch_id": published_batch_ids[-1] if published_batch_ids else "batch",
+            "stats": {},
+        },
     )
     monkeypatch.setattr(
         pipeline_jobs,
@@ -63,13 +109,23 @@ def test_priority_stage3_includes_turso_string_encoded_fno_flags(monkeypatch):
     monkeypatch.setattr(
         pipeline_jobs,
         "get_stage3_enrichment_cached",
-        lambda **kwargs: calls.append(kwargs),
+        lambda **kwargs: calls.append(kwargs)
+        or {"derivatives": {"status": "OK"}, "news_and_consensus": {"status": "OK"}},
+    )
+    published = []
+    monkeypatch.setattr(
+        pipeline_jobs,
+        "publish_equity_scanner_features",
+        lambda *args: published.append(args)
+        or published_batch_ids.append(args[0])
+        or True,
     )
 
     result = pipeline_jobs.execute_priority_stage3_job()
 
     assert result == {"selected": 1, "completed": 1, "errors": 0}
     assert calls[0]["is_fno_eligible"] is True
+    assert published[0][2][0]["row_payload"]["enrichment"]["derivatives"]["status"] == "OK"
 
 
 def test_priority_stage3_refreshes_only_expired_enrichment_candidates(monkeypatch):
@@ -88,12 +144,16 @@ def test_priority_stage3_refreshes_only_expired_enrichment_candidates(monkeypatc
         },
     ]
     calls = []
+    published_batch_ids = []
     monkeypatch.setattr(pipeline_jobs, "_job", lambda _key, operation: operation())
     monkeypatch.setattr(pipeline_jobs, "_access_token", lambda: "token")
     monkeypatch.setattr(
         pipeline_jobs,
         "read_equity_scanner_meta",
-        lambda _universe: {"active_batch_id": "batch"},
+        lambda _universe: {
+            "active_batch_id": published_batch_ids[-1] if published_batch_ids else "batch",
+            "stats": {},
+        },
     )
     monkeypatch.setattr(
         pipeline_jobs,
@@ -117,7 +177,12 @@ def test_priority_stage3_refreshes_only_expired_enrichment_candidates(monkeypatc
     monkeypatch.setattr(
         pipeline_jobs,
         "get_stage3_enrichment_cached",
-        lambda **kwargs: calls.append(kwargs),
+        lambda **kwargs: calls.append(kwargs) or {"derivatives": {"status": "OK"}},
+    )
+    monkeypatch.setattr(
+        pipeline_jobs,
+        "publish_equity_scanner_features",
+        lambda *args: published_batch_ids.append(args[0]) or True,
     )
 
     result = pipeline_jobs.execute_priority_stage3_job()
@@ -167,6 +232,125 @@ def test_compute_stage2_features_keeps_full_universe_and_unknown_fundamentals():
     assert features["piotroski_f"].isna().all()
     assert features["altman_z"].isna().all()
     assert features["row_payload"].map(lambda payload: "features" in payload).all()
+
+
+def test_one_month_return_uses_close_21_bars_ago_with_22_bars():
+    history = _history().iloc[:22].copy()
+    history.index = pd.date_range("2025-01-01", periods=22, freq="B")
+    key = "NSE_EQ|ABC"
+    quote = {
+        "last_price": 122.0,
+        "volume": 100_000,
+        "bid_ask_spread_pct": 0.1,
+        "timestamp": history.index[-1].strftime("%Y-%m-%dT12:00:00+05:30"),
+    }
+
+    result = compute_stage2_features(
+        [{"instrument_key": key, "symbol": "ABC", "segment": "NSE_EQ"}],
+        {key: quote},
+        {key: history},
+    ).iloc[0]
+
+    expected = (122.0 - float(history.iloc[-22]["close"])) / float(
+        history.iloc[-22]["close"]
+    ) * 100
+    assert result["return_1m_pct"] == expected
+    assert result["row_payload"]["return_1m_pct"] == expected
+
+
+def test_signal_mapping_uses_positive_checks_horizon_and_jev_gates():
+    assert map_jev_signal(15, 0.5, "LONG-TERM", True) == "STRONG BUY"
+    assert map_jev_signal(14, 1.19, "SHORT + LONG", True) == "BUY"
+    assert map_jev_signal(14, 1.2, "SHORT + LONG", True) == "STRONG BUY"
+    assert map_jev_signal(12, 0.5, "SHORT-TERM", True) == "BUY"
+    assert map_jev_signal(11, 0.5, "SHORT-TERM", True) == "WATCH"
+    assert map_jev_signal(8, 0.5, "LONG-TERM", True) == "WATCH"
+    assert map_jev_signal(7, 2.0, "SHORT + LONG", True) == "REJECTED"
+    assert map_jev_signal(22, 2.0, "REJECT", True) == "REJECTED"
+    assert map_jev_signal(22, 2.0, "SHORT + LONG", False) == "REJECTED"
+
+
+def test_fundamental_grade_is_null_safe_and_gate_why_is_specific():
+    assert fundamental_grade_label(None, None) == "—"
+    assert fundamental_grade_label(7, 4.2) == "F7 • Z4.2"
+    assert fundamental_grade_label(None, 2.64) == "F— • Z2.6"
+
+    config = GatekeeperConfig()
+    assert gate_why_reason(
+        {"horizon_tag": "REJECT"}, config, "REJECTED", False
+    ) == "Horizon REJECT"
+    assert gate_why_reason(
+        {"positive_checks": 7, "horizon_tag": "SHORT-TERM"},
+        config,
+        "REJECTED",
+        False,
+    ) == "Tech < 7/22"
+    assert gate_why_reason(
+        {
+            "ltp": 25,
+            "spread_pct": 0.2,
+            "volume": 60_000,
+            "adx_14": 20,
+            "choppiness_14": 55,
+            "piotroski_f": 7,
+            "altman_z": 4.2,
+            "history_bars": 60,
+            "positive_checks": 14,
+            "rel_volume": 0.45,
+            "horizon_tag": "SHORT + LONG",
+        },
+        config,
+        "BUY",
+        True,
+    ) == "Low Rel Vol (0.45x)"
+    assert gate_why_reason(
+        {
+            "ltp": 25,
+            "spread_pct": 0.2,
+            "volume": 60_000,
+            "adx_14": 20,
+            "choppiness_14": 55,
+            "piotroski_f": 3,
+            "altman_z": 4.2,
+            "history_bars": 60,
+            "positive_checks": 12,
+            "horizon_tag": "SHORT-TERM",
+        },
+        config,
+        "REJECTED",
+        False,
+    ) == "Weak Fund. (F3)"
+
+
+def test_jev_rules_reject_hard_horizon_and_low_positive_check_rows():
+    frame = pd.DataFrame(
+        {
+            "instrument_key": ["NSE_EQ|LOW", "NSE_EQ|HORIZON", "NSE_EQ|PASS"],
+            "ltp": [25.0, 25.0, 25.0],
+            "spread_pct": [0.2, 0.2, 0.2],
+            "volume": [60_000, 60_000, 60_000],
+            "adx_14": [20.0, 20.0, 20.0],
+            "choppiness_14": [55.0, 55.0, 55.0],
+            "history_bars": [60, 60, 60],
+            "positive_checks": [7, 15, 15],
+            "rel_volume": [2.0, 2.0, 2.0],
+            "horizon_tag": ["SHORT + LONG", "REJECT", "SHORT + LONG"],
+            "piotroski_f": [None, None, 7],
+            "altman_z": [None, None, 4.2],
+        }
+    )
+    config = {
+        name: False if name.startswith("enable_") else getattr(GatekeeperConfig(), name)
+        for name in GatekeeperConfig.__dataclass_fields__
+    }
+
+    result = apply_jev_gatekeeper_rules(frame, config)
+
+    assert result["instrument_key"].tolist() == ["NSE_EQ|PASS"]
+    assert result["signal"].tolist() == ["STRONG BUY"]
+    assert result["verdict"].tolist() == ["STRONG BUY"]
+    assert result["fund_grade_label"].tolist() == ["F7 • Z4.2"]
+    assert result["gate_why_reason"].tolist() == ["All Gates Passed"]
 
 
 def test_jev_rule_application_is_vectorized_and_leaves_missing_fundamentals_unknown():
@@ -220,6 +404,93 @@ def test_jev_rules_parse_turso_lock_flags_and_reject_invalid_spreads():
     assert filtered["instrument_key"].tolist() == ["NSE_EQ|OPEN"]
 
 
+def test_missing_spread_gate_is_skipped_when_at_least_95_percent_are_null():
+    frame = pd.DataFrame(
+        {
+            "instrument_key": [f"NSE_EQ|S{index}" for index in range(20)],
+            "ltp": [25.0] * 20,
+            "spread_pct": [0.2] + [None] * 19,
+            "volume": [60_000] * 20,
+            "adx_14": [20.0] * 20,
+            "choppiness_14": [55.0] * 20,
+            "history_bars": [100] * 20,
+            "is_locked": [False] * 20,
+        }
+    )
+    config = {
+        name: False if name.startswith("enable_") else getattr(GatekeeperConfig(), name)
+        for name in GatekeeperConfig.__dataclass_fields__
+    }
+    config["enable_max_spread_pct"] = True
+
+    at_market_hours = apply_jev_gatekeeper_rules(
+        frame, config, "2026-03-16T08:30:00+05:30"
+    )
+    after_market_hours = apply_jev_gatekeeper_rules(
+        frame, config, "2026-03-16T10:00:00+05:30"
+    )
+
+    expected = frame["instrument_key"].tolist()
+    assert at_market_hours["instrument_key"].tolist() == expected
+    assert after_market_hours["instrument_key"].tolist() == expected
+    assert at_market_hours.attrs["spread_gate_skipped"] is True
+    assert after_market_hours.attrs["spread_gate_skipped"] is True
+
+
+def test_missing_spread_gate_is_skipped_for_2791_null_spread_rows_when_enabled():
+    row_count = 2791
+    frame = pd.DataFrame(
+        {
+            "instrument_key": [f"NSE_EQ|S{index}" for index in range(row_count)],
+            "ltp": [25.0] * row_count,
+            "spread_pct": [None] * row_count,
+            "volume": [60_000] * row_count,
+            "adx_14": [20.0] * row_count,
+            "choppiness_14": [55.0] * row_count,
+            "positive_checks": [15] * row_count,
+            "horizon_tag": ["SHORT + LONG"] * row_count,
+            "history_bars": [100] * row_count,
+            "is_locked": [False] * row_count,
+        }
+    )
+    config = {
+        name: False if name.startswith("enable_") else getattr(GatekeeperConfig(), name)
+        for name in GatekeeperConfig.__dataclass_fields__
+    }
+    config["enable_max_spread_pct"] = True
+
+    filtered = apply_jev_gatekeeper_rules(frame, config)
+
+    assert len(filtered) == row_count
+    assert filtered["instrument_key"].tolist() == frame["instrument_key"].tolist()
+    assert filtered.attrs["spread_gate_skipped"] is True
+
+
+def test_missing_spread_gate_is_not_skipped_below_95_percent():
+    frame = pd.DataFrame(
+        {
+            "instrument_key": [f"NSE_EQ|S{index}" for index in range(20)],
+            "ltp": [25.0] * 20,
+            "spread_pct": [0.2, 0.3] + [None] * 18,
+            "volume": [60_000] * 20,
+            "adx_14": [20.0] * 20,
+            "choppiness_14": [55.0] * 20,
+            "history_bars": [100] * 20,
+            "is_locked": [False] * 20,
+        }
+    )
+    config = {
+        name: False if name.startswith("enable_") else getattr(GatekeeperConfig(), name)
+        for name in GatekeeperConfig.__dataclass_fields__
+    }
+    config["enable_max_spread_pct"] = True
+
+    filtered = apply_jev_gatekeeper_rules(frame, config)
+
+    assert filtered["instrument_key"].tolist() == ["NSE_EQ|S0", "NSE_EQ|S1"]
+    assert filtered.attrs["spread_gate_skipped"] is False
+
+
 def test_scanner_feature_snapshots_keep_two_batches_in_memory(monkeypatch):
     monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: False)
     stage_cache._MEMORY_SCANNER_FEATURES.clear()
@@ -227,6 +498,7 @@ def test_scanner_feature_snapshots_keep_two_batches_in_memory(monkeypatch):
         "instrument_key": "NSE_EQ|ABC",
         "ticker": "ABC",
         "exchange": "NSE",
+        "return_1m_pct": 12.5,
         "row_payload": {"features": {"adx_14": 20}},
     }
     for batch_id, published_at in (
@@ -245,6 +517,9 @@ def test_scanner_feature_snapshots_keep_two_batches_in_memory(monkeypatch):
     assert stage_cache.read_equity_scanner_features(meta["active_batch_id"])[0][
         "row_payload"
     ] == row["row_payload"]
+    assert stage_cache.read_equity_scanner_features(meta["active_batch_id"])[0][
+        "return_1m_pct"
+    ] == 12.5
     assert stage_cache.read_equity_scanner_features(
         meta["active_batch_id"], instrument_keys=["NSE_EQ|OTHER"]
     ) == []

@@ -13,14 +13,18 @@ class Stage1LivePulseTests(unittest.TestCase):
     def setUp(self):
         stage1._memory_snapshots.clear()
         stage1._lease_locks.clear()
-        self.turso_read = patch.object(stage1, "read_stage_cache", return_value=None)
-        self.turso_write = patch.object(stage1, "write_stage_cache")
+        self.meta_read = patch.object(
+            stage1, "read_equity_scanner_meta", return_value=None
+        )
+        self.features_read = patch.object(
+            stage1, "read_equity_scanner_features", return_value=[]
+        )
         self.turso_config = patch.object(stage1, "turso_is_configured", return_value=False)
-        self.turso_read.start()
-        self.turso_write.start()
+        self.meta_read.start()
+        self.features_read.start()
         self.turso_config.start()
-        self.addCleanup(self.turso_read.stop)
-        self.addCleanup(self.turso_write.stop)
+        self.addCleanup(self.meta_read.stop)
+        self.addCleanup(self.features_read.stop)
         self.addCleanup(self.turso_config.stop)
 
     def test_chunks_deduplicate_and_respect_the_batch_limit(self):
@@ -153,13 +157,25 @@ class Stage1LivePulseTests(unittest.TestCase):
         self.assertEqual(fetch.await_count, 2)
 
     def test_turso_snapshot_prevents_live_quote_refresh(self):
-        snapshot = {
-            "payload": {"quotes": {"NSE_EQ|ONE": {"last_price": 5.0}}},
-            "fetched_at": stage1.time.time(),
-        }
+        fetched_at = stage1.time.time()
         with (
             patch.object(stage1, "is_indian_market_open", return_value=True),
-            patch.object(stage1, "read_stage_cache", return_value=snapshot),
+            patch.object(stage1, "turso_is_configured", return_value=True),
+            patch.object(
+                stage1,
+                "read_equity_scanner_meta",
+                return_value={"active_batch_id": "batch", "published_at": fetched_at},
+            ),
+            patch.object(
+                stage1,
+                "read_equity_scanner_features",
+                return_value=[
+                    {
+                        "instrument_key": "NSE_EQ|ONE",
+                        "row_payload": {"quote": {"last_price": 5.0}},
+                    }
+                ],
+            ),
             patch.object(
                 stage1,
                 "fetch_live_market_pulse",
@@ -175,13 +191,25 @@ class Stage1LivePulseTests(unittest.TestCase):
         self.assertEqual(result["quotes"]["NSE_EQ|ONE"]["last_price"], 5.0)
 
     def test_expired_turso_snapshot_is_returned_without_waiting_for_live_refresh(self):
-        snapshot = {
-            "payload": {"quotes": {"NSE_EQ|ONE": {"last_price": 5.0}}},
-            "fetched_at": stage1.time.time() - stage1.DEFAULT_TTL_SECONDS - 1,
-        }
+        fetched_at = stage1.time.time() - stage1.DEFAULT_TTL_SECONDS - 1
         with (
             patch.object(stage1, "is_indian_market_open", return_value=True),
-            patch.object(stage1, "read_stage_cache", return_value=snapshot),
+            patch.object(stage1, "turso_is_configured", return_value=True),
+            patch.object(
+                stage1,
+                "read_equity_scanner_meta",
+                return_value={"active_batch_id": "batch", "published_at": fetched_at},
+            ),
+            patch.object(
+                stage1,
+                "read_equity_scanner_features",
+                return_value=[
+                    {
+                        "instrument_key": "NSE_EQ|ONE",
+                        "row_payload": {"quote": {"last_price": 5.0}},
+                    }
+                ],
+            ),
             patch.object(
                 stage1,
                 "fetch_live_market_pulse",
@@ -200,13 +228,24 @@ class Stage1LivePulseTests(unittest.TestCase):
 
     def test_weekend_snapshot_older_than_a_day_is_returned_with_its_timestamp(self):
         fetched_at = stage1.time.time() - 3 * 24 * 60 * 60
-        snapshot = {
-            "payload": {"quotes": {"NSE_EQ|ONE": {"last_price": 5.0}}},
-            "fetched_at": fetched_at,
-        }
         with (
             patch.object(stage1, "is_indian_market_open", return_value=False),
-            patch.object(stage1, "read_stage_cache", return_value=snapshot),
+            patch.object(stage1, "turso_is_configured", return_value=True),
+            patch.object(
+                stage1,
+                "read_equity_scanner_meta",
+                return_value={"active_batch_id": "batch", "published_at": fetched_at},
+            ),
+            patch.object(
+                stage1,
+                "read_equity_scanner_features",
+                return_value=[
+                    {
+                        "instrument_key": "NSE_EQ|ONE",
+                        "row_payload": {"quote": {"last_price": 5.0}},
+                    }
+                ],
+            ),
             patch.object(
                 stage1,
                 "fetch_live_market_pulse",

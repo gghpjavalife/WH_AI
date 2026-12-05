@@ -8,9 +8,60 @@ from streamlit.testing.v1 import AppTest
 from streamlit.testing.v1 import AppTest
 
 from application import dashboard
+from features.home import workspace as home_workspace
 
 
 class HomeBrokerRefreshTests(unittest.TestCase):
+    def test_home_fragment_polling_requires_connected_broker_and_market_hours(self):
+        state = {"token": None, "broker_state": None}
+        with (
+            patch.object(home_workspace.st, "session_state", state),
+            patch.object(
+                home_workspace.st,
+                "fragment",
+                side_effect=lambda **_kwargs: lambda function: function,
+            ) as fragment,
+        ):
+            self.assertIsNone(
+                home_workspace._home_fragment_interval(
+                    datetime(2026, 12, 4, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+                )
+            )
+            home_workspace._render_home_fragment(lambda: None, "30s")
+        fragment.assert_called_once_with(run_every=None)
+
+        state.update(token="token", broker_state=object())
+        with patch.object(home_workspace.st, "session_state", state):
+            self.assertEqual(
+                home_workspace._home_fragment_interval(
+                    datetime(2026, 12, 4, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+                ),
+                "30s",
+            )
+            for timestamp in (
+                datetime(2026, 12, 5, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata")),
+                datetime(2026, 12, 4, 9, 14, tzinfo=ZoneInfo("Asia/Kolkata")),
+                datetime(2026, 12, 4, 15, 31, tzinfo=ZoneInfo("Asia/Kolkata")),
+            ):
+                self.assertIsNone(home_workspace._home_fragment_interval(timestamp))
+
+    def test_indexeddb_user_settings_hydration_runs_once_per_session(self):
+        state = {"idb_hydrated": False}
+        with (
+            patch.object(dashboard.st, "session_state", state),
+            patch.object(dashboard, "_tenant_identifier", return_value="user-1"),
+            patch.object(dashboard, "get_storage_provider") as provider,
+            patch.object(dashboard, "load_user_settings", return_value={"theme": "dark"}) as load,
+            patch.object(dashboard, "apply_settings_to_session") as apply,
+        ):
+            provider.return_value.get_or_create_device_id.return_value = "device-1"
+            dashboard._load_user_settings_for_user()
+            dashboard._load_user_settings_for_user()
+
+        load.assert_called_once_with("user-1")
+        apply.assert_called_once_with({"theme": "dark"})
+        self.assertTrue(state["idb_hydrated"])
+
     def test_home_refresh_control_renders_without_connected_account(self):
         app = AppTest.from_string("""
 import streamlit as st

@@ -65,6 +65,31 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
         self.assertEqual(result["NSE_EQ|ABC"]["cache_source"], "TURSO_CACHE")
         scan.assert_called_once_with("stock_enrichment", "")
 
+    def test_targeted_cache_loader_chunks_queries_to_250_keys(self):
+        listings = [
+            {
+                "instrument_key": f"NSE_EQ|S{index}",
+                "symbol": f"S{index}",
+                "exchange": "NSE",
+            }
+            for index in range(520)
+        ]
+        with (
+            patch.object(stage3, "turso_is_configured", return_value=True),
+            patch.object(stage3, "configured_value", return_value=""),
+            patch.object(stage3, "read_stage_cache_many", return_value={}) as read_many,
+        ):
+            result = stage3.load_cached_stage3_enrichment_for_listings(
+                listings, "token", batch_size=250
+            )
+
+        assert result == {}
+        assert [len(call.args[1]) for call in read_many.call_args_list] == [
+            250,
+            250,
+            20,
+        ]
+
     def test_bulk_cache_lookup_returns_expired_enrichment_with_stale_status(self):
         listing = {
             "instrument_key": "NSE_EQ|ABC",

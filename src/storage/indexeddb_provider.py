@@ -157,7 +157,12 @@ def process_browser_storage_bridge() -> None:
         return
     if response.get("request_id") != active.get("request_id"):
         return
+    if session.get("_local_storage_last_processed_request_id") == active.get(
+        "request_id"
+    ):
+        return
 
+    session["_local_storage_last_processed_request_id"] = active["request_id"]
     if response.get("error"):
         message = str(response["error"])
         session.setdefault("_local_storage_failures", {})[
@@ -193,10 +198,14 @@ def process_browser_storage_bridge() -> None:
             ] = message
             session["_local_storage_error"] = message
 
-    if queue and queue[0].get("request_id") == active.get("request_id"):
+    queue_changed = bool(
+        queue and queue[0].get("request_id") == active.get("request_id")
+    )
+    if queue_changed:
         queue.pop(0)
-    session.pop("_local_storage_active", None)
-    st.rerun()
+    active_changed = session.pop("_local_storage_active", None) is not None
+    if queue_changed or active_changed:
+        st.rerun()
 
 
 def has_pending_browser_write(collection: str) -> bool:
