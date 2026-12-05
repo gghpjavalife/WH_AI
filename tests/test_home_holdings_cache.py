@@ -44,6 +44,57 @@ class HomeHoldingsCacheTests(unittest.TestCase):
         }
         self.assertEqual(self._load_with_rows(derivative, rows, "Upstox"), {})
 
+    def test_home_recalculates_holdings_with_off_market_spread_autoskip(self):
+        from features.home import workspace
+        from features.equities import pipeline
+        from services.stage2_feature_gatekeeper import GatekeeperConfig
+
+        config = {
+            name: False if name.startswith("enable_") else getattr(GatekeeperConfig(), name)
+            for name in GatekeeperConfig.__dataclass_fields__
+        }
+        config["enable_max_spread_pct"] = True
+        feature = {
+            "instrument_key": "NSE_EQ|ABC",
+            "ticker": "ABC",
+            "exchange": "NSE",
+            "ltp": 100.0,
+            "spread_pct": None,
+            "horizon_tag": "SHORT + LONG",
+            "row_payload": {
+                "instrument": {"symbol": "ABC", "segment": "NSE_EQ"},
+                "quote": {
+                    "last_price": 100.0,
+                    "volume": 100_000,
+                    "bid_ask_spread_pct": None,
+                },
+                "features": {"adx_14": 25.0, "choppiness_14": 50.0},
+                "fundamentals": {},
+                "history_bars": 260,
+            },
+        }
+        state = {
+            "_equity_pipeline_state": {
+                "equities": {"gatekeeper_config": config, "market_regime": {}}
+            }
+        }
+        features = {"NSE:ABC": feature}
+
+        with (
+            patch.object(workspace.st, "session_state", state),
+            patch.object(pipeline, "_positive_indicator_count", return_value=15),
+        ):
+            workspace._apply_current_scanner_decisions(features, "batch-1")
+
+        self.assertTrue(
+            feature["current_scanner_decision"]["passed"],
+            feature["current_scanner_decision"],
+        )
+        self.assertIn(
+            feature["current_scanner_decision"]["signal_tier"],
+            {"STRONG_BUY", "BUY"},
+        )
+
     def test_other_brokers_prefer_isin_then_fall_back_to_exchange_ticker(self):
         holding = {
             "ISIN": "INE001",
@@ -267,8 +318,13 @@ class HomeHoldingsCacheTests(unittest.TestCase):
             workspace._apply_current_scanner_decisions(features, "batch-1")
 
         result = home_holdings_cache.apply_live_jev_gatekeeper(feature)
-        self.assertTrue(result["passed"])
-        self.assertEqual(result["signal_tier"], "BUY")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["signal_tier"], "REJECTED")
+        self.assertNotIn("PENNY_PRICE<20.0", result["reject_reasons"])
+        self.assertIn(
+            "Positive checks 4/22 below the minimum of 8",
+            result["reject_reasons"],
+        )
         self.assertEqual(
             feature["row_payload"]["decision"]["signal_tier"], "REJECTED"
         )
@@ -323,6 +379,11 @@ class HomeHoldingsCacheTests(unittest.TestCase):
             with patch.object(
                 workspace, "read_equity_scanner_meta", return_value=updated_meta
             ):
+                self.assertEqual(
+                    state["home_scanner_published_at_ist"],
+                    "2026-12-03 14:15:00.000+05:30",
+                )
+                state["home_scanner_cache_initialized"] = False
                 workspace.sync_home_holdings_scanner_cache(
                     holdings, pd.DataFrame()
                 )
@@ -336,6 +397,7 @@ class HomeHoldingsCacheTests(unittest.TestCase):
             with patch.object(
                 workspace, "read_equity_scanner_meta", return_value=changed_meta
             ):
+                state["home_scanner_cache_initialized"] = False
                 workspace.sync_home_holdings_scanner_cache(
                     holdings, pd.DataFrame()
                 )

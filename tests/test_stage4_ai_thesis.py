@@ -14,6 +14,7 @@ from services.stage4_ai_thesis import (
     JevFirewallError,
     TradeSignalResponse,
     build_governed_ai_payload,
+    call_gemini_portfolio_thesis,
     call_gemini_structured_thesis,
     generate_governed_ai_thesis_cached,
     sanitize_trade_signal,
@@ -332,6 +333,73 @@ def test_gemini_response_schema_uses_supported_schema_fields():
         "SELL",
     ]
     assert "additionalProperties" not in str(serialized)
+
+
+def test_portfolio_gemini_call_is_single_and_uses_deterministic_concentration():
+    response_text = (
+        '{"portfolio_health_summary":"Diversified portfolio.",'
+        '"top3_concentration_pct":99,'
+        '"sector_exposure":[{"sector":"Incorrect","weight_pct":100}],'
+        '"cash_deployment_guidance":"Deploy cautiously.",'
+        '"action_plan":[{"symbol":"ABC","action":"HOLD",'
+        '"confidence_pct":82,"target_price":130,"trailing_stop":110,'
+        '"rationale":"Cached technicals are constructive."}]}'
+    )
+    calls = []
+
+    def generate_content(self, **kwargs):
+        calls.append(kwargs)
+        return type("Response", (), {"text": response_text})()
+
+    client = type(
+        "Client",
+        (),
+        {
+            "models": type(
+                "Models",
+                (),
+                {"generate_content": generate_content},
+            )(),
+        },
+    )()
+    fake_types = type(
+        "Types",
+        (),
+        {
+            "GenerateContentConfig": lambda **kwargs: kwargs,
+            "Schema": lambda **kwargs: kwargs,
+            "Type": type(
+                "Type",
+                (),
+                {
+                    "STRING": "STRING",
+                    "NUMBER": "NUMBER",
+                    "ARRAY": "ARRAY",
+                    "OBJECT": "OBJECT",
+                },
+            ),
+        },
+    )
+    payload = {
+        "holdings": [{"symbol": "ABC"}],
+        "portfolio_metrics": {
+            "top3_concentration_pct": 24.8,
+            "sector_exposure": [{"sector": "Technology", "weight_pct": 24.8}],
+        },
+    }
+    with (
+        patch.object(stage4, "genai", type("Genai", (), {"Client": lambda **_: client})),
+        patch.object(stage4, "types", fake_types),
+    ):
+        result = call_gemini_portfolio_thesis(payload, "test-key")
+
+    assert len(calls) == 1
+    assert calls[0]["model"] == DEFAULT_MODEL
+    assert result["top3_concentration_pct"] == 24.8
+    assert result["sector_exposure"] == [
+        {"sector": "Technology", "weight_pct": 24.8}
+    ]
+    assert result["action_plan"][0]["action"] == "HOLD"
 
 
 def test_cached_entrypoint_reuses_context_model_and_account_scoped_result(tmp_path):

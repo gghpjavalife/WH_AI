@@ -32,6 +32,7 @@ from services.home_holdings_cache import (
     apply_live_jev_gatekeeper,
     holding_cache_key,
 )
+from features.home.equity_portfolio import holding_research_metrics
 
 _HOLDINGS_EXECUTOR = ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="holdings-research"
@@ -401,6 +402,7 @@ def _build_holding_scan_row(
     item.update(
         {
             "ticker": qualified_ticker,
+            "displayTicker": qualified_ticker,
             "quantity": _number(holding.get("Qty")),
             "average": _number(holding.get("Avg_Price")),
             "investment": _number(holding.get("Investment")),
@@ -831,6 +833,252 @@ def _holding_table_columns(layout: str) -> list[list[object]]:
     return layouts.get(layout, equity_columns)
 
 
+def _home_equity_columns() -> list[list[object]]:
+    return [
+        ["stock", "TICKER", 0],
+        ["signal", "ACTION", 0],
+        ["weight_pct", "WEIGHT %", 1, "percent"],
+        ["pnl", "P&L", 1, "currency-change"],
+        ["returnPct", "RETURN %", 1, "percent"],
+        ["chg", "1D %", 1, "percent"],
+        ["m1", "1M %", 1, "percent"],
+        ["m3", "3M %", 1, "percent"],
+        ["price", "LTP", 1, "currency"],
+        ["average", "AVG COST", 1, "currency"],
+        ["holdingValue", "MKT VALUE", 1, "currency"],
+        ["investment_tag", "HORIZON", 0],
+        ["strength", "TECH SCORE", 0],
+        ["gate_why", "GATE WHY", 0],
+        ["ai_review", "AI REVIEW", 0],
+    ]
+
+
+def _set_home_holding_tabs(
+    row: dict[str, Any],
+    holding: pd.Series,
+    feature: dict[str, Any] | None,
+    total_portfolio_value: float,
+    ai_review: dict[str, Any] | None,
+) -> None:
+    metrics = holding_research_metrics(
+        holding.to_dict(), feature, total_portfolio_value, ai_review
+    )
+    row.update(
+        {
+            "signal": metrics["action"],
+            "weight_pct": metrics["weight_pct"],
+            "pnl": metrics["pnl"],
+            "returnPct": metrics["return_pct"],
+            "chg": metrics["daily_change_pct"],
+            "m1": metrics["return_1m_pct"],
+            "m3": metrics["return_3m_pct"],
+            "price": metrics["ltp"],
+            "average": metrics["avg_cost"],
+            "holdingValue": metrics["market_value"],
+            "investment": metrics["invested_value"],
+            "allocationPct": metrics["weight_pct"],
+            "quantity": metrics["qty"],
+            "holding_quantity": metrics["qty"],
+            "cartSignal": "SELL" if metrics["action"] == "TRIM / EXIT" else "BUY",
+            "cartQuantity": (
+                -min(
+                    abs(metrics["qty"]),
+                    max(1, int(abs(metrics["qty"]) * 0.25)),
+                )
+                if metrics["action"] == "TRIM / EXIT" and metrics["qty"]
+                else metrics["qty"]
+            ),
+            "investment_tag": metrics["horizon"],
+            "pos": metrics["positive_checks"],
+            "total": 22,
+            "gate_why": metrics["gate_why"],
+            "ai_review": metrics["ai_review"],
+            "is_fno": metrics["is_fno"],
+            "ticker": str(row.get("ticker") or "").upper(),
+            "stockTicker": _ticker_value(holding.get("Ticker")).removesuffix(".NS")
+            .removesuffix(".BO")
+            .removesuffix("-EQ"),
+        }
+    )
+    indicator = row.setdefault("ind", {})
+
+    def add_metric(key: str, label: str, value: Any, suffix: str = "") -> str:
+        if value is None:
+            rendered = "—"
+        elif label in {
+            "Invested Value",
+            "Market Value",
+            "Unrealized P&L",
+            "ATR Trailing Stop",
+        }:
+            try:
+                rendered = f"₹{float(value):,.2f}"
+            except (TypeError, ValueError, OverflowError):
+                rendered = str(value)
+        elif label in {"Portfolio Weight %", "1D %", "1M %", "3M %"}:
+            try:
+                rendered = f"{float(value):+.2f}{suffix}"
+            except (TypeError, ValueError, OverflowError):
+                rendered = f"{value}{suffix}"
+        else:
+            rendered = f"{value}{suffix}"
+        indicator[key] = [rendered, "unknown" if value is None else "neu"]
+        return key
+
+    position_keys = [
+        add_metric("home_qty", "Qty", metrics["qty"]),
+        add_metric("home_invested", "Invested Value", metrics["invested_value"], ""),
+        add_metric("home_market_value", "Market Value", metrics["market_value"], ""),
+        add_metric("home_weight", "Portfolio Weight %", metrics["weight_pct"], "%"),
+        add_metric("home_pnl", "Unrealized P&L", metrics["pnl"], ""),
+        add_metric("home_1d", "1D %", metrics["daily_change_pct"], "%"),
+        add_metric("home_1m", "1M %", metrics["return_1m_pct"], "%"),
+        add_metric("home_3m", "3M %", metrics["return_3m_pct"], "%"),
+        add_metric("home_atr_stop", "ATR Trailing Stop", metrics["atr_trailing_stop"], ""),
+    ]
+    gate_keys = [
+        add_metric(
+            "home_tech_score",
+            "TECH SCORE (X/22)",
+            f"{metrics['positive_checks']}/22"
+            if metrics["positive_checks"] is not None
+            else None,
+        ),
+        add_metric("home_gate_why", "GATE WHY", metrics["gate_why"]),
+    ]
+    for index, check in enumerate(metrics["indicator_checks"]):
+        key = f"home_indicator_{index}"
+        status = str(check.get("status") or "Unavailable")
+        tone = "pos" if status == "Positive" else "neg" if status == "Negative" else (
+            "unknown" if status == "Unavailable" else "neu"
+        )
+        indicator[key] = [
+            f"{check.get('value', '—')} · {status}",
+            tone,
+        ]
+        gate_keys.append(key)
+
+    fundamentals = metrics["fundamentals"]
+    fundamental_values = fundamentals.get("values")
+    if isinstance(fundamental_values, dict):
+        fundamentals = {**fundamentals, **fundamental_values}
+    fundamental_keys = []
+    for key, label, aliases, suffix in (
+        ("home_piotroski", "Piotroski F-Score", ("piotroski_f", "piotroski_f_score"), ""),
+        ("home_altman", "Altman Z-Score", ("altman_z", "altman_z_score"), ""),
+        ("home_roe", "ROE", ("roe", "return_on_equity"), "%"),
+        ("home_roce", "ROCE", ("roce", "return_on_capital_employed"), "%"),
+        ("home_pledge", "Promoter Pledging %", ("promoter_pledge_pct",), "%"),
+    ):
+        value = _first_non_null(fundamentals, *aliases)
+        if value is None and key == "home_piotroski":
+            value = (feature or {}).get("piotroski_f")
+        elif value is None and key == "home_altman":
+            value = (feature or {}).get("altman_z")
+        elif value is None and key == "home_pledge":
+            value = (feature or {}).get("promoter_pledge_pct")
+        fundamental_keys.append(add_metric(key, label, value, suffix))
+
+    enrichment = metrics["stage3_enrichment"]
+    options_news_items = []
+    if enrichment is None:
+        key = add_metric(
+            "home_enrichment_missing",
+            "Options & News",
+            "Not enriched in DB yet",
+        )
+        options_news_items.append([key, "Options & News"])
+    else:
+        derivatives = enrichment.get("derivatives")
+        derivatives = derivatives if isinstance(derivatives, dict) else {}
+        if not metrics["is_fno"]:
+            derivatives = {}
+        news = enrichment.get("news_and_consensus")
+        news = news if isinstance(news, dict) else {}
+        for key, label, source, aliases in (
+            (
+                "home_pcr",
+                "PCR",
+                derivatives,
+                ("pcr", "pcr_oi", "pcr_volume", "put_call_ratio"),
+            ),
+            ("home_max_pain", "Max Pain", derivatives, ("max_pain",)),
+            (
+                "home_atm_iv",
+                "ATM IV",
+                derivatives,
+                ("atm_iv", "atm_iv_pct", "atm_implied_volatility"),
+            ),
+            (
+                "home_consensus",
+                "Analyst consensus",
+                news,
+                ("analyst_consensus", "consensus", "consensus_label"),
+            ),
+        ):
+            options_news_items.append(
+                [add_metric(key, label, _first_non_null(source, *aliases)), label]
+            )
+        headlines = news.get("recent_headlines", news.get("headlines", []))
+        if isinstance(headlines, list) and headlines:
+            for index, article in enumerate(headlines[:7]):
+                title = article.get("title") if isinstance(article, dict) else article
+                if not title:
+                    continue
+                options_news_items.append(
+                    [
+                        add_metric(
+                            f"home_headline_{index}",
+                            "7-day headline",
+                            title,
+                        ),
+                        f"Headline {index + 1}",
+                    ]
+                )
+        else:
+            options_news_items.append(
+                [
+                    add_metric(
+                    "home_headlines_missing",
+                    "7-day headlines",
+                    "Not enriched in DB yet",
+                    ),
+                    "7-day headlines",
+                ]
+            )
+    row["homeTabs"] = [
+        {
+            "title": "Position & Risk",
+            "items": list(zip(position_keys, (
+                "Qty", "Invested Value", "Market Value", "Portfolio Weight %",
+                "Unrealized P&L", "1D %", "1M %", "ATR Trailing Stop",
+            ))),
+        },
+        {
+            "title": "Technicals & Gate",
+            "items": list(zip(gate_keys, (
+                ["TECH SCORE (X/22)", "GATE WHY"]
+                + [str(item.get("name") or "Indicator") for item in metrics["indicator_checks"]]
+            ))),
+        },
+        {
+            "title": "Fundamentals",
+            "items": list(zip(fundamental_keys, (
+                "Piotroski F-Score", "Altman Z-Score", "ROE", "ROCE",
+                "Promoter Pledging %",
+            ))),
+        },
+        {
+            "title": "Options & News",
+            "items": options_news_items,
+        },
+    ]
+
+
+def _first_non_null(values: dict[str, Any], *keys: str) -> Any:
+    return next((values[key] for key in keys if values.get(key) is not None), None)
+
+
 def _refresh_holdings_research(tickers: set[str]) -> None:
     _cancel_holding_jobs()
     st.session_state["stock_context_cache"] = {}
@@ -860,21 +1108,26 @@ def render_stock_holdings_table(
         cache = {}
         st.session_state.stock_research_cache = cache
     from features.equities.scan_table import show_scan_table
-    from features.equities.scanner import _load_indian_equity_master
-
     payload = []
     config: dict[str, object] = {}
+    home_db_only = layout == "home_equity" and scanner_features is not None
     context_cache = st.session_state.setdefault("stock_context_cache", {})
     if not isinstance(context_cache, dict):
         context_cache = {}
         st.session_state["stock_context_cache"] = context_cache
-    _collect_holding_jobs()
+    if not home_db_only:
+        _collect_holding_jobs()
     jobs = st.session_state.setdefault("holding_research_jobs", {})
     connected = bool(st.session_state.get("token") and st.session_state.get("broker_state"))
     session_scanner_hydration = scanner_features is not None and connected
     broker = str(st.session_state.get("broker_name") or "")
     analytics_available = bool(str(configured_value("UPSTOX_ANALYTICS_TOKEN", "") or "").strip()) if connected else False
-    company_names = _listed_company_names(_load_indian_equity_master())
+    if home_db_only:
+        company_names = {}
+    else:
+        from features.equities.scanner import _load_indian_equity_master
+
+        company_names = _listed_company_names(_load_indian_equity_master())
     scanner_features = scanner_features if isinstance(scanner_features, dict) else {}
     scanner_rows_by_index: dict[Any, dict[str, Any]] = {}
     for index, holding in display.iterrows():
@@ -883,7 +1136,7 @@ def render_stock_holdings_table(
         )
         if isinstance(feature, dict):
             scanner_rows_by_index[index] = feature
-    missing = {
+    missing = set() if home_db_only else {
         _ticker_value(holding.get("Ticker"))
         for index, holding in display.iterrows()
         if _ticker_value(holding.get("Ticker"))
@@ -901,7 +1154,7 @@ def render_stock_holdings_table(
         if job_key not in jobs:
             jobs[job_key] = _HOLDINGS_EXECUTOR.submit(_analyze_selected_stock, ticker)
 
-    identities = {
+    identities = set() if home_db_only else {
         identity for _, holding in display.iterrows()
         if connected
         and holding_cache_key(holding.to_dict(), broker) not in scanner_features
@@ -921,7 +1174,7 @@ def render_stock_holdings_table(
             jobs[job_key] = _HOLDINGS_EXECUTOR.submit(
                 load_holding_context, identity, analytics_available=analytics_available
             )
-    if jobs:
+    if jobs and not home_db_only:
         pending_research = sum(1 for kind, _ in jobs if kind == "research")
         if pending_research:
             st.caption(
@@ -954,6 +1207,82 @@ def render_stock_holdings_table(
         company_name = company_names.get(
             (raw_ticker.removesuffix(".NS").removesuffix(".BO"), exchange)
         )
+        if home_db_only:
+            current_hash = st.session_state.get(
+                "home_portfolio_ai_current_hash"
+            )
+            ai_state = st.session_state.get(
+                "home_portfolio_ai_theses", {}
+            )
+            ai_state = (
+                ai_state.get(current_hash)
+                if isinstance(ai_state, dict)
+                else None
+            )
+            ai_actions = (
+                ai_state.get("thesis", {}).get("action_plan", [])
+                if isinstance(ai_state, dict)
+                and isinstance(ai_state.get("thesis"), dict)
+                else []
+            )
+            symbol = raw_ticker.removesuffix(".NS").removesuffix(".BO").removesuffix("-EQ")
+            ai_review = next(
+                (
+                    item
+                    for item in ai_actions
+                    if isinstance(item, dict)
+                    and str(item.get("symbol") or "").upper() == symbol.upper()
+                ),
+                None,
+            )
+            symbol_base = (
+                raw_ticker.removesuffix(".NS")
+                .removesuffix(".BO")
+                .removesuffix("-EQ")
+            )
+            suffix = ".BO" if exchange == "BSE" else ".NS"
+            qualified_ticker = (
+                raw_ticker
+                if raw_ticker.endswith(suffix)
+                else symbol_base + suffix
+            )
+            row = {
+                "ticker": qualified_ticker,
+                "cartTicker": qualified_ticker,
+                "stockTicker": symbol_base,
+                "label": (
+                    f"{_text(holding.get('Company'), symbol_base)} ({exchange})"
+                ),
+                "exchange": exchange,
+                "instrument_key": _text(holding.get("Instrument_Key")).upper(),
+                "currency": "INR",
+                "reason": research.get("reason", "Using the active cached scanner row."),
+                "ind": {},
+                "checks": [],
+                "extraGroups": [],
+                "extraSections": [],
+            }
+            _set_home_holding_tabs(
+                row,
+                holding,
+                feature_row,
+                float(st.session_state.get("home_total_portfolio_value", 0.0)),
+                ai_review,
+            )
+            payload.append(row)
+            config = {
+                "signals": [
+                    "ADD / STRONG BUY",
+                    "BUY",
+                    "WATCH",
+                    "TRIM / EXIT",
+                    "NOT RATED",
+                ],
+                "info": {},
+                "checkInfo": {},
+                "rawCols": [],
+            }
+            continue
         row, row_config = _build_holding_scan_row(
             holding, research, company_name=company_name
         )
@@ -975,12 +1304,33 @@ def render_stock_holdings_table(
     if not payload:
         st.info("No holdings with a mapped stock ticker are available for research.")
         return
-    config["columns"] = _holding_table_columns(layout)
+    config["columns"] = (
+        _home_equity_columns()
+        if home_db_only
+        else _holding_table_columns(layout)
+    )
+    config["homeEquity"] = home_db_only
     config["tableKey"] = key
     config["showColumnFilters"] = True
+    if home_db_only:
+        config["signals"] = [
+            "ADD / STRONG BUY",
+            "BUY",
+            "WATCH",
+            "TRIM / EXIT",
+            "NOT RATED",
+        ]
     tickers = {
         _ticker_value(value)
         for value in display.get("Ticker", pd.Series(dtype=str))
         if _ticker_value(value)
     }
-    show_scan_table(payload, config, on_refresh=lambda: _refresh_holdings_research(tickers))
+    show_scan_table(
+        payload,
+        config,
+        on_refresh=(
+            None
+            if home_db_only
+            else lambda: _refresh_holdings_research(tickers)
+        ),
+    )

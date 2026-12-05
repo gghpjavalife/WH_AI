@@ -233,9 +233,22 @@ def execute_full_universe_stage1_stage2_job() -> str:
         )
         batch_id = datetime.now(_IST).strftime("%Y%m%d_%H%M%S_%f")
         rows = features.to_dict(orient="records")
+        listings = [
+            {
+                "instrument_key": str(row["instrument_key"]),
+                "symbol": str(row.get("ticker") or ""),
+                "exchange": str(row.get("exchange") or "NSE").upper(),
+            }
+            for row in rows
+            if row.get("instrument_key") and row.get("ticker")
+        ]
+        cached_enrichment = load_cached_stage3_enrichment(listings, token)
         for row in rows:
             payload = row.get("row_payload")
             payload = dict(payload) if isinstance(payload, dict) else {}
+            enrichment = cached_enrichment.get(str(row.get("instrument_key") or ""))
+            if isinstance(enrichment, dict):
+                payload["enrichment"] = enrichment
             payload["macro"] = (
                 dict(stage0.get("macro") or {})
                 if isinstance(stage0.get("macro"), dict)

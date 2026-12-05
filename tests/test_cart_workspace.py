@@ -110,12 +110,11 @@ class CartWorkspaceTests(unittest.TestCase):
         with patch("features.cart.workspace.ROW_COMPONENT"):
             app.run()
         self.assertFalse(app.exception)
-        self.assertTrue(app.tabs[-1].label.endswith("Cart (1)"))
-        self.assertFalse(any("Cart" == x.value for x in app.subheader))
+        self.assertTrue(app.segmented_control[0].options[-1].endswith("Cart (1)"))
         app.session_state["stock_cart"] = []
         app.run()
         self.assertFalse(app.exception)
-        self.assertTrue(app.tabs[-1].label.endswith("Cart (0)"))
+        self.assertTrue(app.segmented_control[0].options[-1].endswith("Cart (0)"))
         self.assertTrue(any("empty" in info.value for info in app.info))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required")

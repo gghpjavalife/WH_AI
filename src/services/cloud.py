@@ -66,6 +66,16 @@ def _hrana_value(value: Any) -> dict[str, Any]:
     raise TypeError(f"Unsupported Turso bind argument: {type(value).__name__}.")
 
 
+def _turso_post(*args: Any, **kwargs: Any) -> requests.Response:
+    for attempt in range(2):
+        try:
+            return requests.post(*args, **kwargs)
+        except requests.exceptions.ReadTimeout:
+            if attempt:
+                raise
+    raise RuntimeError("Turso request retry loop ended unexpectedly.")
+
+
 def execute_turso_query(
     sql_statement: str, arguments: Sequence[Any] = ()
 ) -> list[dict[str, Any]]:
@@ -81,7 +91,7 @@ def execute_turso_query(
             "Configure TURSO_PRIMARY_DB_URL before using Turso storage."
         )
     encoded_arguments = [_hrana_value(value) for value in arguments]
-    response = requests.post(
+    response = _turso_post(
         _turso_endpoint(),
         headers={
             "Authorization": f"Bearer {token}",
@@ -98,7 +108,7 @@ def execute_turso_query(
         },
         timeout=(
             settings.http_connect_timeout_seconds,
-            settings.database_timeout_seconds,
+            30.0,
         ),
     )
     response.raise_for_status()

@@ -174,14 +174,16 @@ Stage 2 technical features and Jev decisions, and prioritized Stage 3 context.
 Stage 2 evaluates every NSE and BSE listing independently; duplicate issuer
 listings are not dropped from the scanner snapshot. Missing quotes, history,
 fundamentals, and F&O eligibility remain unknown. Known non-F&O listings are
-tagged in Stage 0 and skip future option-chain requests. Visible table pages
-load any missing Stage 3 context asynchronously, prioritizing the current
-page. Browser-side sorting and Jev filtering operate on the full snapshot;
-the first 50 visible rows hydrate from Turso first, then remaining filtered
-rows are cache-only hydrated in 250-listing chunks without blocking filters or
-pagination. Only visible cache misses can trigger live Stage 3 providers. The
-table continues to show rejected or incomplete listings with their
-missing data explicit. Expanding a stock row shows its information in category panels:
+tagged in Stage 0 and skip future option-chain requests. Stage 3 summaries are
+embedded in the scanner feature payload by producer jobs, so the table reads
+only `equity_scanner_features` and does not join the enrichment table. Scanner
+feature reads are ordered by instrument key and paginated in 1,000-row chunks.
+Turso HTTP reads use a 30-second read timeout and retry one `ReadTimeout`.
+Missing secondary enrichment is requested only for incomplete entries during
+the explicit AI Thesis action; a timed-out lookup falls back to the embedded
+snapshot without interrupting the table. The table continues to show rejected
+or incomplete listings with their missing data explicit. Expanding a stock row
+shows its information in category panels:
 company/listing, live quote, all 22 technical indicators with explanations,
 Jev rules and decision, investment classification, fundamentals, options,
 analyst outlook, news, market
@@ -196,6 +198,10 @@ comparison. Results form a confidence-ranked shortlist with entry/stop/target
 levels and thesis summaries; selected or high-confidence BUY picks can be added
 directly to the checkout cart. Automatic pipeline work is keyed to the
 selected universe and is not restarted on ordinary Streamlit reruns.
+Loaded feature rows, embedded enrichment, Jev settings, table filters, sorting,
+pagination, selections, and generated theses are retained in Streamlit session
+state when switching workspaces. The loaded feature snapshot is reused until
+the published batch changes or the user explicitly refreshes it.
 
 The Modal function `refresh_equity_scanner` runs on weekdays at 6:00 PM IST.
 Deploy it with `uv sync --extra modal-worker` and
@@ -276,11 +282,12 @@ retried explicitly.
 
 ## Stage 3 filtered-stock enrichment
 
-The scheduled producer prepares Stage 3 context, while the interactive scanner
-first reads cache entries for its visible 50-row page and only sends missing
-visible rows to external providers. Remaining filtered rows are read from
-Turso only, in chunks of at most 250 keys. Portfolio enrichment retains its
-full selected-holdings workflow. Provider work uses ten concurrent stocks for
+The scheduled producer prepares Stage 3 context and embeds cached enrichment
+summaries into the published scanner feature rows. The interactive scanner
+does not join scanner features to enrichment records. Missing Stage 3 cache
+entries are looked up only when requested for AI thesis generation; a timed-out
+secondary lookup leaves the embedded feature data available. Portfolio
+enrichment retains its full selected-holdings workflow. Provider work uses ten concurrent stocks for
 independent calls, while Upstox options requests are paced at no more than two
 per second within this process. HTTP 429 and 5xx responses receive
 bounded retries; `Retry-After` is honored for waits of up to ten seconds, and

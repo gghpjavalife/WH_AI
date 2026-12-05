@@ -77,17 +77,26 @@ class ContextTableFilterTests(unittest.TestCase):
         self.assertIn('id="size" aria-label="Records per page"', html)
         for size in (10, 25, 50, 100):
             self.assertIn(f'<option value="{size}">{size}</option>', html)
-        self.assertIn("size:CFG.pageSize||10", html)
+        self.assertIn("size:initialState.size||CFG.pageSize||10", html)
 
     def test_default_scanner_columns_present_the_pre_ai_decision_guide(self):
         self.run_table([row("ABC", [])], {}, r"""
             assert.deepStrictEqual(COLS.map(c=>c[0]),[
              'stock','signal','investment_tag','strength','fund_grade','price',
-             'chg','m1','vol','rsi','gate_why','ai_confidence']);
+             'chg','m1','m3','vol','rsi','gate_why','ai_confidence']);
             assert.deepStrictEqual(COLS.map(c=>c[1]),[
              'STOCK','VERDICT','HORIZON','TECH SCORE','FUND. GRADE','PRICE',
-             '1D %','1M %','REL VOL','RSI 14','GATE WHY','AI THESIS']);
+             '1D %','1M %','3M %','REL VOL','RSI 14','GATE WHY','AI THESIS']);
         """)
+
+    def test_weight_cell_renderer_does_not_read_value_before_initialization(self):
+        self.run_table(
+            [row("ABC", [], weight_pct=12.3)],
+            {"columns": [["weight_pct", "WEIGHT %", 1, "percent"]]},
+            r"""
+                assert.ok($('body').innerHTML.includes('12.3%'));
+            """,
+        )
 
     def test_pre_ai_quick_filter_presets_use_passed_stocks_and_expected_rules(self):
         data = [
@@ -116,6 +125,30 @@ class ContextTableFilterTests(unittest.TestCase):
             assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['A','C']);
             clickPreset('passed');
             assert.deepStrictEqual(VIEW.rows.map(r=>r.ticker),['A','B','C']);
+        """)
+
+    def test_scanner_table_emits_persistent_filters_sort_page_and_selection(self):
+        rows = [
+            row("A", [], instrument_key="NSE_EQ|A", price=1),
+            row("B", [], instrument_key="NSE_EQ|B", price=2),
+        ]
+        self.run_table(rows, {"showPresets": True}, r"""
+            $('presetBar').onclick({target:{closest:selector=>
+            selector==='[data-preset]'?{dataset:{preset:'ready-ai'}}:null}});
+            $('filt').oninput({target:{dataset:{range:'price',bound:'min'},value:'1'}});
+            sort('price');
+            $('size').onchange({target:{value:'1'}});
+            $('next').onclick();
+            $('body').onchange({target:{closest:selector=>
+            selector==='[data-row-select]'?{dataset:{rowSelect:'1'},checked:true}:null}});
+            const state=JSON.parse(calls.filter(([name])=>name==='persisted_state').at(-1)[1]);
+            assert.strictEqual(state.preset,'ready-ai');
+            assert.strictEqual(state.key,'price');
+            assert.strictEqual(state.dir,-1);
+            assert.strictEqual(state.page,2);
+            assert.strictEqual(state.size,1);
+            assert.deepStrictEqual(state.ranges,{price:{min:'1',max:''}});
+            assert.deepStrictEqual(state.selectedKeys,['NSE_EQ|B']);
         """)
 
     def test_null_spread_rows_remain_visible_and_filtered_keys_are_emitted(self):
@@ -447,7 +480,9 @@ class ContextTableFilterTests(unittest.TestCase):
             assert.strictEqual(st.selected.size,2);
             sort('price');assert.strictEqual(st.selected.size,2);
             $('addToCart').onclick();
-            assert.deepStrictEqual(calls,[['add_to_cart',[0,2]]]);
+            assert.deepStrictEqual(
+             calls.filter(([name])=>name==='add_to_cart'),
+             [['add_to_cart',[0,2]]]);
             select(0,false);
             assert.strictEqual($('addToCart').hidden,false);
             """,
@@ -592,24 +627,24 @@ class ContextTableFilterTests(unittest.TestCase):
         first.querySelector('#body').onchange({target:{closest:s=>s==='[data-row-select]'?
          {dataset:{rowSelect:'0'},checked:true}:null}});
         first.querySelector('#addToCart').onclick();
-        assert.deepStrictEqual(calls[0],['add_to_cart',[0]]);
+        assert.deepStrictEqual(calls.find(([name])=>name==='add_to_cart'),['add_to_cart',[0]]);
         second.querySelector('#addToCart').onclick();
         assert.strictEqual(second.querySelector('#cartWarning').hidden,false);
         first.querySelector('#filt').oninput({target:{dataset:{extra:'0',bound:'min'},value:'2'}});
         assert.ok(first.querySelector('#count').textContent.includes('of 1'));
         assert.ok(second.querySelector('#count').textContent.includes('of 2'));
         first.querySelector('#refresh').onclick();
-        assert.strictEqual(calls[1][0],'refresh');
+        assert.strictEqual(calls.find(([name])=>name==='refresh')[0],'refresh');
         cleanup();mount(first);
         assert.ok(first.querySelector('#count').textContent.includes('of 1'));
         data.payload.push({...data.payload[1],ticker:'C',label:'C',raw:[3]});
         componentRender({parentElement:first,data,setTriggerValue:(...x)=>fresh.push(x)});
         first.querySelector('#addToCart').onclick();
-        assert.strictEqual(first.querySelector('#cartWarning').hidden,false);
+        assert.strictEqual(first.querySelector('#cartWarning').hidden,true);
         assert.ok(first.querySelector('#count').textContent.includes('of 2'));
         assert.ok(second.querySelector('#count').textContent.includes('of 2'));
         first.querySelector('#refresh').onclick();
-        assert.strictEqual(fresh[0][0],'refresh');
+        assert.strictEqual(fresh.find(([name])=>name==='refresh')[0],'refresh');
         """
         result = subprocess.run([NODE, "-", json.dumps(data)], input=program,
                                 text=True, encoding="utf-8", capture_output=True)
@@ -694,6 +729,7 @@ class TableMountTests(unittest.TestCase):
             self.assertTrue(callable(component.call_args.kwargs["on_refresh_change"]))
             self.assertTrue(callable(component.call_args.kwargs["on_add_to_cart_change"]))
             self.assertTrue(callable(component.call_args.kwargs["on_select_stock_change"]))
+            self.assertTrue(callable(component.call_args.kwargs["on_persisted_state_change"]))
 
     def test_cart_add_preserves_existing_edits_and_holding_quantity(self):
         state = {"stock_cart_review": True}
@@ -710,6 +746,30 @@ class TableMountTests(unittest.TestCase):
             self.assertEqual(_add_rows_to_cart(rows, [0]), (0, 1))
             self.assertEqual(state["stock_cart"][0]["quantity"], -6)
             self.assertEqual(state["stock_cart"][0]["signal"], "SELL")
+
+    def test_cart_add_uses_bounded_home_rebalance_quantity(self):
+        state = {}
+        rows = [
+            row(
+                "ABC.NS",
+                [],
+                quantity=10,
+                cartSignal="SELL",
+                cartQuantity=-2.5,
+            ),
+            row(
+                "XYZ.NS",
+                [],
+                quantity=2,
+                cartSignal="SELL",
+                cartQuantity=-3,
+            ),
+        ]
+        with patch("features.equities.scan_table.st.session_state", state):
+            self.assertEqual(_add_rows_to_cart(rows, [0, 1]), (1, 1))
+
+        self.assertEqual(state["stock_cart"][0]["signal"], "SELL")
+        self.assertEqual(state["stock_cart"][0]["quantity"], -2.5)
 
     def test_selected_ai_shortlist_instrument_keys_are_added_to_checkout_cart(self):
         state = {}

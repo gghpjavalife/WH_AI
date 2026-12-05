@@ -151,6 +151,12 @@ tr.detail td{padding:0;background:var(--soft);}
 .group[open]>summary{margin-bottom:.55rem;}
 .group-rating{display:inline;font-size:.78rem;letter-spacing:normal;text-transform:none;
  margin-left:.5rem;font-weight:600;}
+.home-detail-tabs{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.75rem;
+ border-bottom:1px solid var(--line);padding-bottom:.55rem;}
+.home-detail-tab{cursor:pointer;padding:.35rem .75rem;border-radius:999px;
+ border:1px solid var(--line);background:transparent;color:var(--fg);font:inherit;}
+.home-detail-tab[aria-selected="true"]{border-color:var(--gold);
+ background:rgba(201,162,39,.18);color:var(--gold);font-weight:700;}
 .subgroup+.subgroup{margin-top:.8rem;border-top:1px solid var(--line);padding-top:.6rem;}
 .subgroup-title{margin:0 0 .4rem;color:var(--muted);font-size:.77rem;font-weight:700;}
 .coverage{margin:.35rem 0;color:var(--muted);font-size:.8rem;}
@@ -236,11 +242,12 @@ tr.detail td{padding:0;background:var(--soft);}
 let DATA=inputData.payload, CFG=inputData.config;
 const $=id=>parentElement.querySelector('#'+id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const RANK={'STRONG BUY':4,'BUY':3,'WATCH':2,'HOLD':2,'SELL':1,'STRONG SELL':0,'NOT RATED':-1,'REJECTED':-2};
-const PILL={'STRONG BUY':'SB','BUY':'B','WATCH':'W','HOLD':'H','SELL':'S','STRONG SELL':'SS','NOT RATED':'NR','REJECTED':'RJ'};
-const st={f:{q:'',pmin:'',pmax:'',chg:'',rmin:'',rmax:'',sig:'',investment:'',m1:'',vol:'',str:'',fund:'',gate:'',pass:''},ranges:Object.create(null),extra:Object.create(null),key:CFG.defaultSort?.key||'signal',dir:CFG.defaultSort?.dir??-1,page:1,size:CFG.pageSize||10,open:new Set(),panelOpen:new Set(),selected:new Set(),preset:CFG.showPresets?'passed':''};
+const RANK={'ADD / STRONG BUY':5,'STRONG BUY':4,'BUY':3,'WATCH':2,'HOLD':2,'SELL':1,'STRONG SELL':0,'NOT RATED':-1,'REJECTED':-2,'TRIM / EXIT':-2};
+const PILL={'ADD / STRONG BUY':'SB','STRONG BUY':'SB','BUY':'B','WATCH':'W','HOLD':'HOLD','SELL':'S','STRONG SELL':'SS','NOT RATED':'NR','REJECTED':'RJ','TRIM / EXIT':'RJ'};
+const initialState=CFG.persistedState||{};
+const st={f:{q:'',pmin:'',pmax:'',chg:'',rmin:'',rmax:'',sig:'',investment:'',m1:'',vol:'',str:'',fund:'',gate:'',pass:'',...(initialState.f||{})},ranges:initialState.ranges||Object.create(null),extra:initialState.extra||Object.create(null),key:initialState.key||CFG.defaultSort?.key||'signal',dir:initialState.dir??CFG.defaultSort?.dir??-1,page:initialState.page||1,size:initialState.size||CFG.pageSize||10,open:new Set(),panelOpen:new Set(),homeTabs:Object.create(null),selected:new Set(),preset:initialState.preset|| (CFG.showPresets?'passed':'')};
 const sortVal={
- stock:r=>r.label.toLowerCase(),investment_tag:r=>r.investment_tag,ai_confidence:r=>r.ai_confidence,price:r=>r.price,chg:r=>r.chg,m1:r=>r.m1,vol:r=>r.vol,rsi:r=>r.rsi,
+ stock:r=>r.label.toLowerCase(),investment_tag:r=>r.investment_tag,ai_confidence:r=>r.ai_confidence,price:r=>r.price,chg:r=>r.chg,m1:r=>r.m1,m3:r=>r.m3,vol:r=>r.vol,rsi:r=>r.rsi,
  fund_grade:r=>(r.fund_tone==='pos'?3:r.fund_tone==='warn'?2:r.fund_tone==='neg'?1:0),
  gate_why:r=>r.gate_why,signal:r=>(RANK[r.signal]??-1)*1000+(Number(r.score)||0),strength:r=>r.total?r.pos/r.total:0,
  pass:r=>r.pass?1:0};
@@ -257,7 +264,7 @@ let COLS;
 function buildColumns(){
  COLS=(CFG.columns||[['stock','STOCK',0],['signal','VERDICT',0],['investment_tag','HORIZON',0],
   ['strength','TECH SCORE',0],['fund_grade','FUND. GRADE',0],['price','PRICE',1],['chg','1D %',1],
-  ['m1','1M %',1],['vol','REL VOL',1],['rsi','RSI 14',1],['gate_why','GATE WHY',0],
+  ['m1','1M %',1],['m3','3M %',1],['vol','REL VOL',1],['rsi','RSI 14',1],['gate_why','GATE WHY',0],
   ['ai_confidence','AI THESIS',1]]).map(c=>[...c]);
  if(CFG.showFilters&&!COLS.some(c=>c[0]==='pass'))COLS.push(['pass','Filters',0]);
  COLS.forEach(([key])=>{if(!sortVal[key])sortVal[key]=r=>r[key];});
@@ -268,6 +275,30 @@ const number=v=>{
  if(typeof v!=='number'&&(typeof v!=='string'||!v.trim()))return null;
  const n=Number(v);return Number.isFinite(n)?n:null;
 };
+function hydratePersistentState(value){
+ if(!value||typeof value!=='object')return;
+ st.f={...st.f,...(value.f&&typeof value.f==='object'?value.f:{})};
+ st.ranges=value.ranges&&typeof value.ranges==='object'?value.ranges:Object.create(null);
+ st.extra=value.extra&&typeof value.extra==='object'?value.extra:Object.create(null);
+ st.key=typeof value.key==='string'?value.key:st.key;
+ if(value.dir===1||value.dir===-1)st.dir=value.dir;
+ if(Number(value.page)>0)st.page=Math.max(1,Number(value.page));
+ if(Number(value.size)>0)st.size=Math.max(1,Math.min(500,Number(value.size)));
+ st.preset=typeof value.preset==='string'?value.preset:st.preset;
+ const selectedKeys=new Set(Array.isArray(value.selectedKeys)?value.selectedKeys:[]);
+ st.selected=new Set(DATA.map((row,index)=>selectedKeys.has(row.instrument_key)?index:-1).filter(index=>index>=0));
+}
+function tableStateValue(){
+ const selectedKeys=[...st.selected].map(index=>DATA[index]?.instrument_key).filter(Boolean);
+ return {f:st.f,ranges:st.ranges,extra:st.extra,key:st.key,dir:st.dir,page:st.page,size:st.size,preset:st.preset,selectedKeys};
+}
+function persistTableState(){
+ const serialized=JSON.stringify(tableStateValue());
+ if(serialized!==st.persistedSnapshot){
+  st.persistedSnapshot=serialized;
+  setTriggerValue('persisted_state',serialized);
+ }
+}
 const inRange=(value,min,max)=>{
  const lo=number(min),hi=number(max);
  if(lo===null&&hi===null)return true;
@@ -288,7 +319,7 @@ const formatDateTime=(value,field='')=>{
  const isTimestampField=/(timestamp|fetched.?at|updated.?at|created.?at|last.?updated|as.?of|date|time)/i.test(field);
  if(isTimestampField&&(typeof value==='number'||typeof value==='string')){
   const numeric=typeof value==='number'?value:
-   (/^\d{10}(?:\.\d+)?$|^\d{13}$/.test(value.trim())?Number(value):NaN);
+   (/^\d{10}(?:\.\d+)?$|^\d{13}$/.test(value.trim())?Number(value):parseFloat('invalid'));
   if(Number.isFinite(numeric)){
    const milliseconds=Math.abs(numeric)>=1e12?numeric:numeric*1000;
    const timestamp=new Date(milliseconds);
@@ -309,7 +340,7 @@ const formatDateTime=(value,field='')=>{
  if(!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestampText))
   timestampText+='+05:30';
  const timestamp=new Date(`${year}-${month}-${day}T${timestampText}`);
- return Number.isNaN(timestamp.getTime())?value:
+ return !Number.isFinite(timestamp.getTime())?value:
   `${tableDateTimeFormat.format(timestamp).replace(/\b(am|pm)\b/i,part=>part.toUpperCase())} IST`;
 };
 const friendlyLabel=label=>String(label).replace(/([a-z0-9])([A-Z])/g,'$1 $2')
@@ -522,6 +553,25 @@ function compactCurrencyValue(value,currency){
  return panelCountFields.has(key)?compactIndianValue(value,''):null;
 }
 function detail(r){
+ if(Array.isArray(r.homeTabs)&&r.homeTabs.length){
+  const active=Math.min(
+   Math.max(0,Number(st.homeTabs[r.ticker])||0),
+   r.homeTabs.length-1
+  );
+  const tabs=r.homeTabs.map((tab,index)=>
+   `<button type="button" class="home-detail-tab" role="tab"
+    aria-selected="${index===active}" data-home-tab="${index}"
+    data-home-ticker="${esc(r.ticker)}">${esc(tab.title)}</button>`
+  ).join('');
+  const content=(r.homeTabs[active]?.items||[]).map(([key,label])=>{
+   const entry=(r.ind||{})[key]||['—','unknown'];
+   const tone=entry[1]==='unknown'?'missing':
+    ['pos','neg','neu'].includes(entry[1])?entry[1]:'neu';
+   return `<div class="kv"><span>${esc(label)}</span><span class="${tone}">${esc(entry[0])}</span></div>`;
+  }).join('');
+  return `<div class="panel"><div class="home-detail-tabs" role="tablist">${tabs}</div>
+   <div role="tabpanel" class="metrics-grid">${content||'<span class="missing">No cached data available.</span>'}</div></div>`;
+ }
  const categories=new Map();
  const add=(title,body,positive=0,rated=0)=>{
   if(!body)return;
@@ -598,6 +648,7 @@ function render(){
  const rows=filtered(), size=Math.max(1,Math.min(500,st.size|0||10));
  const pages=Math.max(1,Math.ceil(rows.length/size));
  st.page=Math.min(Math.max(1,st.page|0||1),pages);
+ persistTableState();
  const start=(st.page-1)*size, slice=rows.slice(start,start+size);
  const visibleRows=JSON.stringify(slice.map(row=>row.ticker));
  if(CFG.emitVisibleRows&&st.visibleRows!==visibleRows){st.visibleRows=visibleRows;setTriggerValue('visible_rows',visibleRows);}
@@ -611,33 +662,55 @@ function render(){
   `<th data-k="${esc(k)}" class="${n?'num':''} ${k==='pass'?'nosort':''}">${esc(l)}<span class="arrow">${st.key===k?(st.dir>0?'&#9650;':'&#9660;'):''}</span></th>`).join('')+
   fields.map(f=>`<th data-k="raw:${f.index}" class="raw-head ${f.type==='number'?'num':''}" title="${esc(f.label)}">${esc(f.header)}<span class="arrow">${st.key==='raw:'+f.index?(st.dir>0?'&#9650;':'&#9660;'):''}</span><button type="button" class="remove-field" data-remove-field="${f.index}" aria-label="Remove ${esc(f.label)} column" title="Remove ${esc(f.label)} column">&times;</button></th>`).join('');
  const cell=(key,type,r)=>{
+  const value=r[key];
   if(key==='stock')return `<td class="name">${esc(r.stockTicker||r.ticker)}${r.exchange?`<span class="exchange-badge">${esc(r.exchange)}</span>`:''}${r.is_fno?'<span class="fno-pill">F&amp;O</span>':''}</td>`;
   if(key==='investment_tag'){
    const tag=r.investment_tag||'REJECT',rejected=tag==='REJECT';
-   const buy=['STRONG BUY','BUY'].includes(r.signal);
+   const tone=CFG.homeEquity?
+    (['ADD / STRONG BUY','STRONG BUY','BUY'].includes(r.signal)?'pos':
+     r.signal==='WATCH'?'warn':['TRIM / EXIT','SELL','STRONG SELL'].includes(r.signal)?'neg':'neu'):
+    (rejected?'neg':['STRONG BUY','BUY'].includes(r.signal)?'pos':'neu');
    const title=rejected?'Fundamental investment horizon is REJECT.':
     r.signal==='REJECTED'?'Jev gate rejected this stock; the fundamental horizon is shown for context.':'';
-   return `<td class="investment-horizon ${rejected?'neg':buy?'pos':'neu'}" title="${esc(title)}">${esc(INVESTMENT_LABELS[tag]||tag)}</td>`;
+   return `<td class="investment-horizon ${rejected?'neg':tone}" title="${esc(title)}">${esc(INVESTMENT_LABELS[tag]||tag)}</td>`;
+  }
+  if(key==='ai_review'){
+   const value=r.ai_review||'—';
+   const tone=value.startsWith('ADD')?'pos':value.startsWith('TRIM')?'neg':
+    value.startsWith('HOLD')?'warn':'missing';
+   return `<td class="${tone}">${esc(value)}</td>`;
   }
   if(key==='ai_confidence'){
    const tier=r.ai_tier|| (r.ai_confidence==null?null:r.ai_confidence>=80?'HIGH':r.ai_confidence>=55?'MOD':'LOW');
    return `<td class="${tier==='HIGH'?'pos':tier==='MOD'?'warn':tier?'neg':'missing'}">${tier?`${tier} (${Number(r.ai_confidence).toFixed(1)}%)`:'—'}</td>`;
   }
   if(key==='signal')return `<td><span class="signal-value ${PILL[r.signal]||'H'}">${esc(r.signal)}</span></td>`;
-  if(key==='strength')return `<td><div class="meter"><i><b style="width:${r.total?Math.round(r.pos/r.total*100):0}%"></b></i><span>${r.pos}/${r.total}</span></div></td>`;
+  if(key==='strength'){
+   const score=number(r.pos),total=number(r.total);
+   return score===null||total===null||total<=0?'<td class="missing">—/22</td>':
+    `<td><div class="meter"><i><b style="width:${Math.round(score/total*100)}%"></b></i><span>${score}/${total}</span></div></td>`;
+  }
   if(key==='fund_grade')return `<td class="${r.fund_tone||'neu'}" title="Piotroski F-score and Altman Z-score">${esc(r.fund_grade||'—')}</td>`;
   if(key==='gate_why'){
    const why=r.gate_why||'—';
-   const tone=r.signal==='REJECTED'?'neg':why==='All Gates Passed'?'pos':why.startsWith('Low Rel Vol')?'warn':'neu';
+   const tone=['REJECTED','TRIM / EXIT'].includes(r.signal)?'neg':why==='All Gates Passed'?'pos':why.includes('Low Rel Vol')?'warn':'neu';
    return `<td><span class="gate-why ${tone}" title="${esc(r.reason||why)}">${esc(why)}</span></td>`;
   }
+  if(key==='weight_pct'){
+   return value==null?'<td class="num">—</td>':
+    `<td class="num neu">${Number(value).toFixed(1)}%</td>`;
+  }
   if(key==='pass')return `<td class="${r.pass?'pos':'neg'}">${r.pass?'&#10003;':'&#10007;'}</td>`;
-  const value=r[key], format=type||({price:'currency',chg:'percent',m1:'percent',rsi:'number',vol:'multiplier'}[key]||'text');
+  const format=type||({price:'currency',chg:'percent',m1:'percent',m3:'percent',rsi:'number',vol:'multiplier'}[key]||'text');
   if(value==null||value===''||(typeof value==='number'&&!Number.isFinite(value)))return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">—</td>`;
   if(key==='price')return `<td class="num">${esc(currencySymbol(r.currency))}${Number(value).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}</td>`;
   if(key==='rsi')return `<td class="num ${r.rsiTone||'neu'}">${Number(value).toFixed(2)}</td>`;
-  if(format==='currency'||format==='currency-change')return `<td class="num ${format==='currency-change'?(Number(value)>0?'pos':Number(value)<0?'neg':'neu'):''}">${esc(compactCurrencyValue(value,r.currency)||'—')}</td>`;
-  if(format==='percent')return `<td class="num ${key==='allocationPct'?'neu':Number(value)>0?'pos':Number(value)<0?'neg':'neu'}">${key!=='allocationPct'&&Number(value)>0?'+':''}${Number(value).toFixed(2)}%</td>`;
+  if(format==='currency-change'){
+   const amount=Number(value),sign=amount>0?'+':amount<0?'-':'';
+   return `<td class="num ${amount>0?'pos':amount<0?'neg':'neu'}">${sign}${esc(currencySymbol(r.currency))}${Math.abs(amount).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}</td>`;
+  }
+  if(format==='currency')return `<td class="num">${esc(currencySymbol(r.currency))}${Number(value).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}</td>`;
+  if(format==='percent')return `<td class="num ${['allocationPct','weight_pct'].includes(key)?'neu':Number(value)>0?'pos':Number(value)<0?'neg':'neu'}">${!['allocationPct','weight_pct'].includes(key)&&Number(value)>0?'+':''}${Number(value).toFixed(2)}%</td>`;
   if(format==='multiplier')return `<td class="num neu">${Number(value).toFixed(2)}x</td>`;
   if(format==='number')return `<td class="num ${key==='rsi'&&['pos','neg'].includes((r.ind||{}).RSI_14?.[1])?r.ind.RSI_14[1]:'neu'}">${Number(value).toLocaleString('en-IN',{maximumFractionDigits:2})}</td>`;
   return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">${esc(formatDateTime(value,key))}</td>`;
@@ -823,6 +896,11 @@ $('head').onchange=e=>{
 };
 $('body').onclick=e=>{
  if(e.target.closest('[data-row-select]'))return;
+ const homeTab=e.target.closest('[data-home-tab]');
+ if(homeTab){
+  st.homeTabs[homeTab.dataset.homeTicker]=Number(homeTab.dataset.homeTab)||0;
+  render();return;
+ }
  const summary=e.target.closest('summary');
  if(summary&&summary.parentElement?.dataset.panel){
   const d=summary.parentElement,k=d.dataset.panel;
@@ -858,6 +936,8 @@ $('copy').onclick=()=>{
   document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();done();};
  (navigator.clipboard&&navigator.clipboard.writeText)?navigator.clipboard.writeText(text).then(done,fallback):fallback();};
 $('refresh').hidden=!inputData.canRefresh;
+hydratePersistentState(initialState);
+st.persistedSnapshot=JSON.stringify(tableStateValue());
 render();
 return {
  dispose(){if(toastTimer){clearTimeout(toastTimer);toastTimer=null;}},
@@ -870,7 +950,7 @@ return {
     choices[index]=field?.values[Number(filter.choice)];
    }
   }
-  DATA=next.payload;CFG=next.config;st.selected.clear();$('cartWarning').hidden=true;buildColumns();buildFields();
+  DATA=next.payload;CFG=next.config;$('cartWarning').hidden=true;buildColumns();buildFields();
   if(CFG.showPresets!==true)st.preset='';
   else if(!QUICK_PRESETS.some(([key])=>key===st.preset))st.preset='passed';
   renderPresets();
@@ -886,6 +966,7 @@ return {
     else st.extra[index].choice=String(choice);
    }
   }
+  hydratePersistentState(CFG.persistedState);
   if(st.key.startsWith('raw:')&&!(st.key.slice(4) in st.extra)){st.key='signal';st.dir=-1;}
   if(!st.key.startsWith('raw:')&&!COLS.some(c=>c[0]===st.key)){st.key=COLS[0]?.[0]||'signal';st.dir=1;}
   $('refresh').hidden=!next.canRefresh;
@@ -996,7 +1077,7 @@ def _add_rows_to_cart(
             holding_quantity = None
         if holding_quantity is not None and (not math.isfinite(holding_quantity) or holding_quantity <= 0):
             holding_quantity = None
-        signal = str(row.get("signal") or "NOT RATED")
+        signal = str(row.get("cartSignal") or row.get("signal") or "NOT RATED")
         snapshot = {"row": deepcopy(row), "config": deepcopy(config or {})}
         if identity in existing:
             item = existing[identity]
@@ -1008,9 +1089,27 @@ def _add_rows_to_cart(
                 item["holding_quantity"] = holding_quantity
             skipped += 1
             continue
-        quantity = holding_quantity or 1.0
-        if signal.upper() in {"SELL", "STRONG SELL"}:
-            quantity = -quantity
+        suggested_quantity = row.get("cartQuantity")
+        if suggested_quantity is not None:
+            try:
+                quantity = float(suggested_quantity)
+            except (TypeError, ValueError, OverflowError):
+                skipped += 1
+                continue
+            if (
+                not math.isfinite(quantity)
+                or quantity == 0
+                or (
+                    holding_quantity is not None
+                    and abs(quantity) > holding_quantity
+                )
+            ):
+                skipped += 1
+                continue
+        else:
+            quantity = holding_quantity or 1.0
+            if signal.upper() in {"SELL", "STRONG SELL"}:
+                quantity = -quantity
         cart.append({
             "id": identity,
             "ticker": str(row.get("cartTicker") or ticker),
@@ -1096,6 +1195,7 @@ def show_scan_table(
     on_select_stock: Callable[[], None] | None = None,
     on_visible_rows: Callable[[], None] | None = None,
     on_filtered_rows: Callable[[], None] | None = None,
+    on_persisted_state: Callable[[], None] | None = None,
 ) -> None:
     """Mount the table; tableKey must uniquely identify each mounted instance."""
     key = str(config.get("tableKey", "equities-scan-table"))
@@ -1127,4 +1227,5 @@ def show_scan_table(
         on_select_stock_change=on_select_stock or (lambda: None),
         on_visible_rows_change=on_visible_rows or (lambda: None),
         on_filtered_rows_change=on_filtered_rows or (lambda: None),
+        on_persisted_state_change=on_persisted_state or (lambda: None),
     )

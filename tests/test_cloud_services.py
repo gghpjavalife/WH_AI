@@ -3,6 +3,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
+import requests
+
 import brokers.factory as broker_factory
 import services.cloud as cloud_services
 from application.help import answer_app_help_question
@@ -77,6 +79,42 @@ class CloudServiceTests(unittest.TestCase):
         self.assertEqual(
             post.call_args.kwargs["headers"]["Authorization"],
             "Bearer session-test-token",
+        )
+
+    def test_turso_retries_one_read_timeout_with_thirty_second_timeout(self):
+        response = Mock()
+        response.json.return_value = {
+            "results": [
+                {
+                    "type": "ok",
+                    "response": {
+                        "type": "execute",
+                        "result": {"cols": [], "rows": []},
+                    },
+                },
+                {"type": "ok", "response": {"type": "close"}},
+            ]
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "TURSO_PRIMARY_DB_URL": "libsql://portfolio-example.turso.io",
+                    "TURSO_AUTH_TOKEN": "session-test-token",
+                },
+                clear=True,
+            ),
+            patch(
+                "services.cloud.requests.post",
+                side_effect=[requests.exceptions.ReadTimeout(), response],
+            ) as post,
+        ):
+            cloud_services.execute_turso_query("SELECT 1")
+
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(
+            post.call_args.kwargs["timeout"],
+            (settings.http_connect_timeout_seconds, 30.0),
         )
 
     def test_turso_encodes_integer_bind_values_as_decimal_strings(self):

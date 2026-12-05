@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+import requests
 from unittest.mock import patch
 
 import pandas as pd
@@ -39,41 +40,55 @@ def test_missing_history_is_an_empty_unknown_frame():
     assert {"open", "high", "low", "close", "volume"}.issubset(frame.columns)
 
 
-def test_scanner_feature_read_left_joins_stage3_cache_in_one_query(monkeypatch):
-    row_payload = {
-        "instrument": {"instrument_key": "NSE_EQ|ABC"},
-        "quote": {"last_price": 123.0},
-    }
-    joined_enrichment = {
-        "derivatives": {"status": "OK", "pcr_oi": 1.2},
-        "news_and_consensus": {"status": "OK", "analyst_count": 4},
-    }
-    query_row = {
-        "instrument_key": "NSE_EQ|ABC",
-        "ticker": "ABC",
-        "updated_at": "2026-12-05 10:00:00+05:30",
-        "row_payload_json": json.dumps(row_payload),
-        "joined_enrichment_json": json.dumps(joined_enrichment),
-        "joined_enrichment_fetched_at": "2026-12-05 10:01:00+05:30",
-    }
+def test_scanner_feature_reads_are_chunked_without_enrichment_join(monkeypatch):
+    rows = [
+        {
+            "instrument_key": f"NSE_EQ|S{index:04}",
+            "ticker": f"S{index:04}",
+            "updated_at": "2026-12-05 10:00:00+05:30",
+            "row_payload_json": json.dumps({"features": {"index": index}}),
+        }
+        for index in range(1001)
+    ]
     monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: True)
     with (
         patch.object(stage_cache, "_ensure_auxiliary_table"),
-        patch.object(stage_cache, "_ensure_table"),
-        patch.object(stage_cache, "execute_turso_query", return_value=[query_row]) as query,
+        patch.object(
+            stage_cache,
+            "execute_turso_query",
+            side_effect=[rows[:1000], rows[1000:]],
+        ) as query,
     ):
-        rows = stage_cache.read_equity_scanner_features_with_enrichment(
-            "batch-1",
-            "ALL_NSE_BSE",
-            ["NSE_EQ|ABC"],
-            [("NSE_EQ|ABC", "stage3-cache-key")],
+        result = stage_cache.read_equity_scanner_features("batch-1", "ALL_NSE_BSE")
+
+    assert len(result) == 1001
+    assert query.call_count == 2
+    for call, offset in zip(query.call_args_list, (0, 1000)):
+        statement, arguments = call.args
+        assert "JOIN" not in statement.upper()
+        assert "FROM equity_scanner_features" in statement
+        assert "ORDER BY instrument_key LIMIT 1000 OFFSET ?" in statement
+        assert arguments[-1] == offset
+
+
+def test_secondary_enrichment_read_timeout_falls_back_to_embedded_data(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: True)
+    with (
+        patch.object(stage_cache, "_ensure_table"),
+        patch.object(
+            stage_cache,
+            "execute_turso_query",
+            side_effect=requests.exceptions.ReadTimeout("slow enrichment read"),
+        ),
+    ):
+        result = stage_cache.read_stage_cache_many(
+            "stock_enrichment", ["cache-key"]
         )
 
-    assert query.call_count == 1
-    sql = query.call_args.args[0]
-    assert "LEFT JOIN equity_stock_enrichment" in sql
-    assert rows[0]["row_payload"]["enrichment"]["derivatives"]["pcr_oi"] == 1.2
-    assert rows[0]["row_payload"]["enrichment"]["cache_source"] == "TURSO_CACHE"
+    assert result == {}
+    assert "using embedded scanner data" in caplog.text
 
 
 def test_priority_stage3_includes_turso_string_encoded_fno_flags(monkeypatch):
@@ -256,6 +271,167 @@ def test_one_month_return_uses_close_21_bars_ago_with_22_bars():
     ) * 100
     assert result["return_1m_pct"] == expected
     assert result["row_payload"]["return_1m_pct"] == expected
+
+
+def test_stage2_computes_off_market_one_day_monthly_and_quarterly_returns():
+    close = pd.Series(range(1, 65), dtype=float)
+    history = pd.DataFrame(
+        {
+            "open": close,
+            "high": close * 1.01,
+            "low": close * 0.99,
+            "close": close,
+            "volume": 100_000,
+        }
+    )
+    key = "NSE_EQ|ABC"
+    result = compute_stage2_features(
+        [{"instrument_key": key, "symbol": "ABC", "segment": "NSE_EQ"}],
+        {
+            key: {
+                "last_price": float(history.iloc[-1]["close"]),
+                "change_pct": 0.0,
+            }
+        },
+        {key: history},
+    ).iloc[0]
+    closes = history["close"].tolist()
+
+    assert result["return_1d_pct"] == (closes[-1] - closes[-2]) / closes[-2] * 100
+    assert result["return_1m_pct"] == (closes[-1] - closes[-22]) / closes[-22] * 100
+    assert result["return_3m_pct"] == (closes[-1] - closes[-64]) / closes[-64] * 100
+    assert result["row_payload"]["features"]["return_3m_pct"] == result["return_3m_pct"]
+
+
+def test_enrichment_reader_chunks_and_merges_using_instrument_isin_and_listing(monkeypatch):
+    rows = [
+        {
+            "instrument_key": f"NSE_EQ|S{index:04}",
+            "enrichment_json": json.dumps({"instrument_key": f"NSE_EQ|S{index:04}"}),
+            "fetched_at": 1_800_000_000 + index,
+        }
+        for index in range(2001)
+    ]
+    monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: True)
+    with (
+        patch.object(stage_cache, "_ensure_table"),
+        patch.object(
+            stage_cache,
+            "execute_turso_query",
+            side_effect=[rows[:1000], rows[1000:2000], rows[2000:]],
+        ) as query,
+    ):
+        records = stage_cache.read_equity_stock_enrichment_records()
+
+    assert len(records) == 2001
+    assert query.call_count == 3
+    for call, offset in zip(query.call_args_list, (0, 1000, 2000)):
+        statement, arguments = call.args
+        assert "JOIN" not in statement.upper()
+        assert "FROM equity_stock_enrichment" in statement
+        assert "LIMIT 1000 OFFSET ?" in statement
+        assert arguments == (offset,)
+
+    features = [
+        {
+            "instrument_key": "NSE_EQ|KEY",
+            "ticker": "KEY",
+            "exchange": "NSE",
+            "row_payload": {"instrument": {"isin": "INKEY"}},
+        },
+        {
+            "instrument_key": "NSE_EQ|ISIN",
+            "ticker": "ISIN",
+            "exchange": "NSE",
+            "row_payload": {"instrument": {"isin": "INISIN"}},
+        },
+        {
+            "instrument_key": "BSE_EQ|LIST",
+            "ticker": "LIST.BO",
+            "exchange": "BSE",
+            "row_payload": {"instrument": {"segment": "BSE_EQ"}},
+        },
+    ]
+    enrichment_records = [
+        {
+            "enrichment_key": "key",
+            "enrichment": {"instrument_key": "NSE_EQ|KEY", "source": "instrument"},
+            "fetched_at": 10,
+        },
+        {
+            "enrichment_key": "isin",
+            "enrichment": {"isin": "INISIN", "source": "isin"},
+            "fetched_at": 11,
+        },
+        {
+            "enrichment_key": "listing",
+            "enrichment": {
+                "symbol": "LIST.BO",
+                "exchange": "BSE",
+                "source": "listing",
+            },
+            "fetched_at": 12,
+        },
+    ]
+    mapped = stage_cache.merge_equity_stock_enrichment(features, enrichment_records)
+    assert [row["row_payload"]["enrichment"]["source"] for row in mapped] == [
+        "instrument",
+        "isin",
+        "listing",
+    ]
+    assert [row["enrichment_updated_at"] for row in mapped] == [10, 11, 12]
+
+
+def test_history_and_fundamentals_backfill_preserves_missing_scores_as_null(monkeypatch):
+    key = "NSE_EQ|ABC"
+    candles = [{"close": close} for close in range(1, 65)]
+    monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: True)
+
+    def query(statement, arguments=()):
+        if "daily_equity_history" in statement:
+            return [{"instrument_key": key, "candles_json": json.dumps(candles)}]
+        if "equity_fundamentals" in statement:
+            return [
+                {
+                    "symbol": "ABC",
+                    "data_json": json.dumps(
+                        {"piotroski_f_score": 8, "altman_z_score": 3.2}
+                    ),
+                }
+            ]
+        raise AssertionError(f"Unexpected query: {statement}")
+
+    with (
+        patch.object(stage_cache, "_ensure_auxiliary_table"),
+        patch.object(stage_cache, "execute_turso_query", side_effect=query),
+    ):
+        result = stage_cache.backfill_equity_scanner_feature_data(
+            [
+                {
+                    "instrument_key": key,
+                    "ticker": "ABC",
+                    "change_pct": 0.0,
+                    "piotroski_f": None,
+                    "altman_z": None,
+                    "row_payload": {
+                        "quote": {"last_price": 64},
+                        "features": {},
+                        "fundamentals": {
+                            "piotroski_f_score": None,
+                            "altman_z_score": None,
+                        },
+                    },
+                }
+            ]
+        )[0]
+
+    assert result["return_1d_pct"] == (64 - 63) / 63 * 100
+    assert result["return_1m_pct"] == (64 - 43) / 43 * 100
+    assert result["return_3m_pct"] == (64 - 1) / 1 * 100
+    assert result["piotroski_f"] == 8
+    assert result["altman_z"] == 3.2
+    assert result["row_payload"]["fundamentals"]["piotroski_f_score"] == 8
+    assert result["row_payload"]["fundamentals"]["altman_z_score"] == 3.2
 
 
 def test_signal_mapping_uses_positive_checks_horizon_and_jev_gates():
