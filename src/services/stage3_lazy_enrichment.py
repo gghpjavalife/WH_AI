@@ -26,6 +26,7 @@ from services.stage_cache import (
     acquire_upstox_options_slot,
     acquire_pipeline_lease,
     read_stage_cache,
+    read_stage_cache_many,
     release_pipeline_lease,
     scan_stage_cache,
     write_stage_cache,
@@ -712,6 +713,74 @@ def load_cached_stage3_enrichment(
                     "cache_fresh": is_fresh,
                 }
                 output_timestamps[instrument_key] = fetched_at
+    return output
+
+
+def load_cached_stage3_enrichment_for_listings(
+    listings: list[Mapping[str, str]],
+    access_token: str,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    *,
+    batch_size: int = 250,
+) -> dict[str, dict[str, Any]]:
+    """Read cached enrichment for specific listings without scanning or fetching."""
+    if ttl_seconds < 0:
+        raise ValueError("Cache TTL must be nonnegative.")
+    if batch_size < 1:
+        raise ValueError("Stage 3 cache batch size must be positive.")
+    if not listings or not turso_is_configured():
+        return {}
+    tokens = [access_token.strip()]
+    configured_token = configured_value("UPSTOX_ANALYTICS_TOKEN", "")
+    if isinstance(configured_token, str) and configured_token.strip():
+        tokens.append(configured_token.strip())
+    tokens = list(dict.fromkeys(token for token in tokens if token))
+    identities: dict[str, str] = {}
+    for listing in listings:
+        instrument_key = str(listing.get("instrument_key") or "").strip()
+        symbol = str(listing.get("symbol") or "").strip()
+        exchange = str(listing.get("exchange") or "NSE").strip()
+        if not instrument_key or not symbol:
+            continue
+        symbols = [symbol]
+        if exchange.strip().upper() in {"BSE", "BSE_EQ"}:
+            bare_symbol = symbol.strip().upper().removesuffix(".BO")
+            symbols.extend((bare_symbol, f"{bare_symbol}.BO"))
+        for token in tokens:
+            for candidate_symbol in dict.fromkeys(symbols):
+                identities[
+                    _cache_key(
+                        instrument_key, candidate_symbol, exchange, token
+                    )
+                ] = instrument_key
+    cache_keys = list(identities)
+    if not cache_keys:
+        return {}
+    now = time.time()
+    output: dict[str, dict[str, Any]] = {}
+    output_timestamps: dict[str, float] = {}
+    for start in range(0, len(cache_keys), batch_size):
+        cached = read_stage_cache_many(
+            "stock_enrichment", cache_keys[start : start + batch_size]
+        )
+        for cache_key, entry in cached.items():
+            instrument_key = identities.get(cache_key)
+            if instrument_key is None:
+                continue
+            payload = entry["payload"]
+            fetched_at = float(entry["fetched_at"])
+            if now - fetched_at < 0 or fetched_at <= output_timestamps.get(
+                instrument_key, 0
+            ):
+                continue
+            output[instrument_key] = {
+                **payload,
+                "fetched_at": fetched_at,
+                "cache_source": "TURSO_CACHE",
+                "cache_fresh": now - fetched_at
+                < _cache_ttl_for_payload(payload, ttl_seconds),
+            }
+            output_timestamps[instrument_key] = fetched_at
     return output
 
 

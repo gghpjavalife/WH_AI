@@ -361,8 +361,9 @@ class Stage2FeatureGatekeeperTests(unittest.TestCase):
             ),
         )
 
-        self.assertTrue(decision.passed)
-        self.assertEqual(decision.reject_reasons, [])
+        self.assertFalse(decision.passed)
+        self.assertEqual(decision.signal_tier, "REJECTED")
+        self.assertEqual(decision.reject_reasons, ["HORIZON_REJECT"])
 
     def test_pending_fundamentals_do_not_reject_otherwise_eligible_stock(self):
         quote = {
@@ -373,6 +374,7 @@ class Stage2FeatureGatekeeperTests(unittest.TestCase):
         }
         features = {
             "last_price": 100,
+            "sma_20": 95,
             "sma_50": 90,
             "sma_200": 80,
             "macd_hist": 1,
@@ -392,7 +394,7 @@ class Stage2FeatureGatekeeperTests(unittest.TestCase):
         )
 
         self.assertTrue(decision.passed)
-        self.assertEqual(decision.signal_tier, "STRONG_BUY")
+        self.assertEqual(decision.signal_tier, "WATCH")
         self.assertEqual(decision.score, 100.0)
 
     def test_populated_fundamental_risk_fields_are_enforced(self):

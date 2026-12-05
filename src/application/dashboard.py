@@ -272,6 +272,7 @@ def _initialize_session() -> None:
         "pending_redirect_url": None, "pending_oauth_fingerprint": None,
         "pending_oauth_expires_at": None,
         "_stage0_bootstrap": {},
+        "idb_hydrated": False,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -347,7 +348,6 @@ def _stage0_use_snapshot(snapshot: dict[str, Any]) -> None:
         state["fundamentals_queued"] = True
 
 
-@st.fragment(run_every="5s")
 def _render_stage0_bootstrap() -> None:
     """Hydrate the server cache and poll nonblocking refreshes."""
     state = st.session_state.setdefault("_stage0_bootstrap", {})
@@ -382,6 +382,12 @@ def _render_stage0_bootstrap() -> None:
         st.rerun()
 
 
+def _render_stage0_bootstrap_fragment(
+    run_every: str | int | None,
+) -> None:
+    st.fragment(run_every=run_every)(_render_stage0_bootstrap)()
+
+
 def _schedule_stage0_refresh(state: dict[str, Any]) -> None:
     now = time.time()
     if now < float(state.get("refresh_after", 0)):
@@ -395,6 +401,7 @@ def _schedule_stage0_refresh(state: dict[str, Any]) -> None:
 def _load_user_settings_for_user() -> None:
     owner_identifier = _tenant_identifier()
     if st.session_state.get("user_settings_loaded_for") == owner_identifier:
+        st.session_state["idb_hydrated"] = True
         return
     try:
         get_storage_provider(settings).get_or_create_device_id()
@@ -412,10 +419,12 @@ def _load_user_settings_for_user() -> None:
         log_failure("User settings load", error)
         st.session_state["user_settings_error"] = str(error)
         st.session_state["user_settings_loaded_for"] = owner_identifier
+        st.session_state["idb_hydrated"] = True
         return
     apply_settings_to_session(saved_settings)
     st.session_state["user_settings_loaded_for"] = owner_identifier
     st.session_state["user_settings_error"] = None
+    st.session_state["idb_hydrated"] = True
 
 
 def _clear_legacy_analysis_storage() -> None:
@@ -457,12 +466,12 @@ def _render_sidebar_settings() -> None:
             )
 
 
-def _render_header_tabs():
+def _render_header_tabs() -> str:
     current_navigation = st.session_state.get("app_navigation")
-    cart_count = len(st.session_state.get("stock_cart", []))
-    tab_options = (*APP_TABS[:-1], f"{APP_TABS[-1]} ({cart_count})")
-    if isinstance(current_navigation, str) and current_navigation.startswith(APP_TABS[-1] + " ("):
-        current_navigation = APP_TABS[-1]
+    if isinstance(current_navigation, str) and current_navigation.startswith(
+        f"{AppTab.CART.value} ("
+    ):
+        current_navigation = AppTab.CART.value
     legacy_target = (
         LegacyAppNavigation.target_for(current_navigation)
         if isinstance(current_navigation, str)
@@ -484,23 +493,60 @@ def _render_header_tabs():
         elif canonical_navigation in APP_TAB_LABELS:
             selected_index = APP_TAB_LABELS.index(canonical_navigation)
     st.session_state["_run_seq"] = st.session_state.get("_run_seq", 0) + 1
-    if st.session_state.pop("return_to_home", False):
+    returning_home = st.session_state.pop("return_to_home", False)
+    if returning_home:
         selected_index = 0
 
     if selected_index is None:
         selected_index = 0
-    st.session_state["app_navigation"] = tab_options[selected_index]
+    if returning_home or "_app_navigation_control" not in st.session_state:
+        st.session_state["_app_navigation_control"] = APP_TAB_LABELS[selected_index]
+    cart_items = st.session_state.get("stock_cart", [])
+    cart_count = len(cart_items) if isinstance(cart_items, (list, tuple)) else 0
+    workspace_icons = {
+        AppTab.HOME.value: ":material/home:",
+        AppTab.EQUITIES.value: ":material/show_chart:",
+        AppTab.TRADES.value: ":material/swap_horiz:",
+        AppTab.DERIVATIVES.value: ":material/query_stats:",
+        AppTab.MUTUAL_FUNDS.value: ":material/savings:",
+        AppTab.CART.value: ":material/shopping_cart:",
+    }
+
+    def workspace_label(value: str) -> str:
+        title = f"Cart ({cart_count})" if value == AppTab.CART.value else value
+        return f"{workspace_icons[value]} {title}"
+
     with st.container(key="app_navigation_tabs"):
-        tabs = st.tabs(
-            tab_options,
-            key="app_navigation",
-            on_change="rerun",
+        st.html(
+            """
+            <style>
+              div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"] {
+                border:1px solid rgba(192,148,62,.45);
+                border-radius:999px;
+                padding:.2rem;
+                background:rgba(120,130,145,.06);
+              }
+              div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"]
+              button[aria-pressed="true"] {
+                border:1px solid #c0943e;
+                background:rgba(192,148,62,.18);
+                color:inherit;
+                font-weight:650;
+              }
+            </style>
+            """
+        )
+        st.segmented_control(
+            "Workspace",
+            APP_TAB_LABELS,
+            key="_app_navigation_control",
+            format_func=workspace_label,
+            label_visibility="collapsed",
             width="stretch",
         )
-    return {
-        label: tab
-        for label, tab in zip(APP_TAB_LABELS, tabs, strict=True)
-    }
+    selected = str(st.session_state["_app_navigation_control"])
+    st.session_state["app_navigation"] = selected
+    return selected
 
 
 def _render_broker_credential_field(
@@ -583,6 +629,14 @@ def _is_trading_session() -> bool:
         and settings.trading_session_start
         <= now.time()
         <= settings.trading_session_end
+    )
+
+
+def _is_nse_market_hours_ist(now: datetime | None = None) -> bool:
+    current = _ist_now(now)
+    return current.weekday() < 5 and (
+        datetime_time(9, 15) <= current.time().replace(tzinfo=None)
+        <= datetime_time(15, 30)
     )
 
 
@@ -1301,26 +1355,21 @@ def _render_broker_connection() -> None:
 def _show_login() -> None:
     _render_sidebar_settings()
     _render_app_header()
-    if st.session_state.get("analysis_job"):
-        _render_analysis_progress()
     with st.container(border=True, gap="medium"):
-        tabs = _render_header_tabs()
-        if tabs[APP_TAB_LABELS[0]].open:
-            with tabs[APP_TAB_LABELS[0]]:
-                _render_broker_connection()
-                _render_portfolio_ai_review()
-        for asset in APP_TAB_LABELS[1:-1]:
-            if tabs[asset].open:
-                with tabs[asset]:
-                    _render_asset_workspace(asset, broker_connected=False)
-        if tabs[AppTab.CART.value].open:
-            with tabs[AppTab.CART.value]:
-                render_cart_workspace()
+        selected_workspace = _render_header_tabs()
+        if st.session_state.get("analysis_job"):
+            _render_analysis_progress(run_every=None)
+        if selected_workspace == AppTab.HOME.value:
+            _render_broker_connection()
+            _render_portfolio_ai_review()
+        elif selected_workspace == AppTab.CART.value:
+            render_cart_workspace()
+        else:
+            _render_asset_workspace(selected_workspace, broker_connected=False)
         render_footer()
 
 
-@st.fragment(run_every=settings.dashboard_poll_seconds)
-def polling_sequence() -> None:
+def _polling_sequence() -> None:
     token = st.session_state.token
     adapter = st.session_state.broker_state
     should_sync = _should_sync_broker_data()
@@ -1433,6 +1482,8 @@ def polling_sequence() -> None:
         st.session_state.broker_data_errors = data_errors
         st.session_state.sync_failed = bool(data_errors)
         st.session_state["broker_sync_in_progress"] = False
+
+
         if data_refreshed:
             st.session_state.last_sync = datetime.now(ZoneInfo(settings.timezone))
             sync_home_holdings_scanner_cache(
@@ -1608,6 +1659,10 @@ def polling_sequence() -> None:
                 st.rerun()
 
 
+def polling_sequence(run_every: str | int | None = None) -> None:
+    st.fragment(run_every=run_every)(_polling_sequence)()
+
+
 def _record_analysis_failure(scope: str, message: str) -> None:
     st.session_state.analysis_errors[scope] = message
     st.session_state.analysis_results.pop(scope, None)
@@ -1758,8 +1813,7 @@ def _complete_analysis_job(job: dict[str, Any]) -> None:
         st.session_state.approved_trades = trades
         st.session_state.audit_trail = audit_trail
 
-@st.fragment(run_every=1)
-def _render_analysis_progress() -> None:
+def _render_analysis_progress_content() -> None:
     job = st.session_state.get("analysis_job")
     if not job:
         return
@@ -1904,6 +1958,12 @@ def _run_analysis(scope: str = "all") -> None:
             "then try again."
         )
         st.rerun()
+
+
+def _render_analysis_progress(
+    run_every: str | int | None,
+) -> None:
+    st.fragment(run_every=run_every)(_render_analysis_progress_content)()
     model_choice = str(
         st.session_state.get(
             f"llm_model_selection_{provider_slug}",
@@ -2622,8 +2682,6 @@ def _show_approved_trades(scope: str) -> None:
 def _show_workspace() -> None:
     _render_sidebar_settings()
     _render_app_header()
-    if st.session_state.get("analysis_job"):
-        _render_analysis_progress()
     with st.container(border=True, gap="medium"):
         profile_name = (
             _fetch_broker_profile_name()
@@ -2631,41 +2689,49 @@ def _show_workspace() -> None:
             or st.session_state.get("home_broker_auto_refresh")
             else str(st.session_state.get("broker_profile_name") or "")
         )
-        tabs = _render_header_tabs()
-        polling_sequence()
+        selected_workspace = _render_header_tabs()
+        if st.session_state.get("analysis_job"):
+            _render_analysis_progress(
+                run_every=1
+                if selected_workspace == AppTab.HOME.value
+                and st.session_state.get("token")
+                and st.session_state.get("broker_state")
+                and _is_nse_market_hours_ist()
+                else None
+            )
         if st.session_state.planning_budget_inr is None:
             st.session_state.planning_budget_inr = max(
                 float(st.session_state.balance), 1.0
             )
-        if tabs[APP_TAB_LABELS[0]].open:
-            with tabs[APP_TAB_LABELS[0]]:
-                _render_workspace_account_context(
-                    "home",
-                    profile_name,
-                )
-                render_home_workspace(
-                    float(st.session_state.balance),
-                    st.session_state.equity_holdings,
-                    st.session_state.portfolio,
-                    st.session_state.mutual_funds,
-                    live_prices=st.session_state.analysis_live_prices,
-                    live_prices_updated_at=(
-                        st.session_state.analysis_live_prices_updated_at
-                    ),
-                    run_portfolio_analysis=_request_portfolio_overview,
-                    render_portfolio_review=_render_portfolio_ai_review,
-                )
-        for asset in APP_TAB_LABELS[1:-1]:
-            if tabs[asset].open:
-                with tabs[asset]:
-                    _render_workspace_account_context(
-                        asset.casefold().replace("&", "and").replace(" ", "_"),
-                        profile_name,
-                    )
-                    _render_asset_workspace(asset, broker_connected=True)
-        if tabs[AppTab.CART.value].open:
-            with tabs[AppTab.CART.value]:
-                render_cart_workspace()
+        if selected_workspace == AppTab.HOME.value:
+            _render_workspace_account_context("home", profile_name)
+            polling_sequence(
+                settings.dashboard_poll_seconds
+                if st.session_state.get("token")
+                and st.session_state.get("broker_state")
+                and _is_nse_market_hours_ist()
+                else None
+            )
+            render_home_workspace(
+                float(st.session_state.balance),
+                st.session_state.equity_holdings,
+                st.session_state.portfolio,
+                st.session_state.mutual_funds,
+                live_prices=st.session_state.analysis_live_prices,
+                live_prices_updated_at=(
+                    st.session_state.analysis_live_prices_updated_at
+                ),
+                run_portfolio_analysis=_request_portfolio_overview,
+                render_portfolio_review=_render_portfolio_ai_review,
+            )
+        elif selected_workspace == AppTab.CART.value:
+            render_cart_workspace()
+        else:
+            _render_workspace_account_context(
+                selected_workspace.casefold().replace("&", "and").replace(" ", "_"),
+                profile_name,
+            )
+            _render_asset_workspace(selected_workspace, broker_connected=True)
         render_footer()
 
 
@@ -2735,7 +2801,13 @@ def _render_workspace_account_context(
         else:
             status_parts.append("Broker data sync pending")
         if scope == "home":
-            _home_broker_auto_refresh_fragment()
+            _home_broker_auto_refresh_fragment(
+                "60s"
+                if st.session_state.get("token")
+                and st.session_state.get("broker_state")
+                and _is_nse_market_hours_ist()
+                else None
+            )
             pause_message = _home_auto_refresh_pause_message()
             if pause_message:
                 status_parts.append(pause_message)
@@ -3313,10 +3385,15 @@ def _mark_home_auto_refresh_due(now: datetime | None = None) -> bool:
     return False
 
 
-@st.fragment(run_every="60s")
-def _home_broker_auto_refresh_fragment() -> None:
+def _render_home_broker_auto_refresh() -> None:
     if _mark_home_auto_refresh_due():
         st.rerun(scope="app")
+
+
+def _home_broker_auto_refresh_fragment(
+    run_every: str | int | None,
+) -> None:
+    st.fragment(run_every=run_every)(_render_home_broker_auto_refresh)()
 
 
 def _logout() -> None:
@@ -3466,5 +3543,10 @@ def main() -> None:
         _render_analysis_setup_dialog(analysis_setup_scope)
     process_browser_storage_bridge()
     stage0_state = st.session_state.get("_stage0_bootstrap", {})
-    if stage0_state.get("status") != "ready":
-        _render_stage0_bootstrap()
+    if (
+        st.session_state.get("app_navigation") == AppTab.EQUITIES.value
+        and stage0_state.get("status") != "ready"
+    ):
+        _render_stage0_bootstrap_fragment(
+            "30s" if _is_nse_market_hours_ist() else None
+        )

@@ -981,23 +981,15 @@ class MarketResearchTests(unittest.TestCase):
         app.run(timeout=10)
 
         self.assertFalse(app.exception)
+        self.assertEqual(app.segmented_control[0].value, "Home")
         self.assertEqual(
             [tab.label for tab in app.tabs],
             [
-                ":material/home: Home",
                 "Equities · 0.0%",
                 "Trading · 0.0%",
                 "Mutual Funds · 0.0%",
                 "F&O · 0.0%",
-                ":material/show_chart: Equities",
-                ":material/swap_horiz: Trades",
-                ":material/query_stats: F&O",
-                ":material/savings: Mutual Funds",
-                ":material/shopping_cart: Cart (0)",
             ],
-        )
-        self.assertTrue(
-            any("Signed in as **Test Investor**" in item.value for item in app.caption)
         )
         self.assertFalse(
             any("Last broker sync:" in item.value for item in app.caption)
@@ -1009,15 +1001,23 @@ class MarketResearchTests(unittest.TestCase):
         self.assertIn("workspace_disconnect_home", {item.key for item in app.button})
         self.assertIn("run_analysis_home", {item.key for item in app.button})
         self.assertIn("run_analysis_all", {item.key for item in app.button})
-        app.session_state["app_navigation"] = ":material/show_chart: Equities"
-        app.run(timeout=10)
+        with (
+            patch("application.dashboard._render_stage0_bootstrap_fragment"),
+            patch(
+                "features.equities.pipeline.read_equity_scanner_meta",
+                return_value=None,
+            ),
+            patch(
+                "features.equities.pipeline.read_stage0_cache",
+                return_value=None,
+            ),
+        ):
+            app.segmented_control[0].set_value("Equities").run(timeout=10)
 
         self.assertFalse(app.exception)
+        self.assertEqual(app.segmented_control[0].value, "Equities")
         self.assertIn("Holdings · 0.0%", [tab.label for tab in app.tabs])
         self.assertIn("Market Scanner", [tab.label for tab in app.tabs])
-        self.assertTrue(
-            any("Signed in as **Test Investor**" in item.value for item in app.caption)
-        )
         self.assertFalse(
             any("Last broker sync:" in item.value for item in app.caption)
         )
@@ -1386,9 +1386,7 @@ _render_ai_provider_configurations("delete-test-user")
         app.run()
 
         self.assertFalse(app.exception)
-        self.assertTrue(
-            any(tab.label.endswith("F&O") for tab in app.tabs)
-        )
+        self.assertEqual(app.segmented_control[0].value, "F&O")
         self.assertTrue(
             any("option-chain and futures-contract quotes" in item.value for item in app.info)
         )

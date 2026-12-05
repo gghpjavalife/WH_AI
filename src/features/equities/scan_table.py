@@ -25,6 +25,14 @@ _TEMPLATE = r"""
  border-radius:14px;position:relative;}
 .bar{display:flex;flex-wrap:wrap;gap:.6rem .9rem;align-items:center;padding:.7rem .9rem;
  border-bottom:2px solid var(--gold);background:rgba(201,162,39,.10);}
+.preset-bar{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;padding:.55rem .9rem;
+ border-bottom:1px solid var(--line);}
+.preset-bar[hidden]{display:none;}
+.preset-label{color:var(--muted);font-size:.78rem;font-weight:700;margin-right:.2rem;}
+.preset{cursor:pointer;padding:.25rem .65rem;border-radius:999px;border:1px solid var(--line);
+ background:transparent;color:var(--fg);font:inherit;font-size:.78rem;}
+.preset:hover{border-color:var(--gold);}
+.preset.on{border-color:var(--gold);background:rgba(201,162,39,.18);color:var(--gold);font-weight:700;}
 .bar input[type=search]{flex:1 1 14rem;min-width:11rem;padding:.4rem .7rem;border-radius:8px;
  border:1px solid var(--line);background:var(--soft);color:var(--fg);font:inherit;}
 .chips{display:flex;gap:.35rem;flex-wrap:wrap;}
@@ -104,10 +112,12 @@ tr.row.open td{background:rgba(201,162,39,.18);}
 tr.open .caret{transform:rotate(90deg);}
 .signal-value{font-weight:600;}
 .signal-value.SB,.signal-value.B{color:var(--pos);}
+.signal-value.W{color:#EAB308;}
 .signal-value.S,.signal-value.SS,.signal-value.RJ{color:var(--neg);}
-.signal-value.H{color:var(--fg);}
+.signal-value.H{color:var(--muted);}
 .signal-value.NR{color:var(--muted);}
 .pos{color:var(--pos);font-weight:600;}.neg{color:var(--neg);font-weight:600;}
+.warn{color:#EAB308;font-weight:600;}
 .neu,.missing{color:var(--fg);}
 .meter{display:flex;align-items:center;gap:.4rem;min-width:7rem;}
 .meter i{flex:1;height:7px;border-radius:999px;background:var(--line);overflow:hidden;}
@@ -119,6 +129,15 @@ tr.open .caret{transform:rotate(90deg);}
 .tag.news.neg{color:var(--neg);border-color:var(--neg);background:rgba(239,68,68,.12);}
 .tag.news.neu{color:var(--fg);border-color:var(--line);background:var(--soft);}
 .tag.news:hover{background:rgba(201,162,39,.2);border-color:var(--gold);}
+.exchange-badge,.fno-pill{display:inline-block;margin-left:.35rem;padding:.02rem .35rem;
+ border:1px solid var(--line);border-radius:999px;color:var(--muted);font-size:.65rem;
+ font-weight:700;vertical-align:middle;white-space:nowrap;}
+.fno-pill{color:var(--gold);border-color:rgba(212,175,55,.45);}
+.gate-why{display:inline-block;padding:.12rem .45rem;border:1px solid var(--line);
+ border-radius:999px;font-size:.74rem;white-space:nowrap;}
+.gate-why.neg{border-color:rgba(248,113,113,.45);background:rgba(239,68,68,.10);}
+.gate-why.warn{border-color:rgba(234,179,8,.45);background:rgba(234,179,8,.10);}
+.gate-why.pos{border-color:rgba(34,197,94,.45);background:rgba(34,197,94,.10);}
 tr.detail td{padding:0;background:var(--soft);}
 .panel{position:sticky;left:0;width:100cqi;max-width:100%;
  padding:1rem 1.2rem 1.2rem;animation:pop .18s ease-out;}
@@ -158,6 +177,8 @@ tr.detail td{padding:0;background:var(--soft);}
  border-top:2px solid var(--gold);background:rgba(201,162,39,.10);font-size:.85rem;}
 .foot input[type=number]{width:4.6rem;padding:.25rem .4rem;border-radius:8px;
  border:1px solid var(--line);background:var(--soft);color:var(--fg);font:inherit;}
+.foot select{padding:.25rem .4rem;border-radius:8px;border:1px solid var(--line);
+ background:var(--soft);color:var(--fg);font:inherit;}
 .btn{cursor:pointer;padding:.25rem .65rem;border-radius:8px;border:1px solid var(--gold);
  background:transparent;color:var(--fg);font:inherit;}
 .btn:hover:not(:disabled){background:rgba(201,162,39,.25);}
@@ -171,6 +192,7 @@ tr.detail td{padding:0;background:var(--soft);}
 @media (prefers-reduced-motion:reduce){.panel{animation:none;}}
 </style></head><body>
 <div class="card" id="card">
+ <div class="preset-bar" id="presetBar" role="group" aria-label="Pre-AI quick filters"></div>
  <div class="extra-filters" id="extraFilters">
   <div class="controls" id="filterControls">
    <button class="btn checkout-action" id="addToCart" type="button" title="Select tickers to add to your cart, then review them and trigger checkout from Cart.">Add to cart</button>
@@ -196,7 +218,12 @@ tr.detail td{padding:0;background:var(--soft);}
    <button class="btn" id="next" title="Next page">&#9654;</button>
    <button class="btn" id="last" title="Last page">&#9197;</button>
   </div>
-  <span>Records per page <input id="size" type="number" min="1" max="500" value="10"></span>
+  <label>Records per page
+   <select id="size" aria-label="Records per page">
+    <option value="10">10</option><option value="25">25</option>
+    <option value="50">50</option><option value="100">100</option>
+   </select>
+  </label>
   <span class="count" id="count"></span>
   <span class="spacer">
    <button class="btn" id="copy">Copy page</button>
@@ -209,17 +236,29 @@ tr.detail td{padding:0;background:var(--soft);}
 let DATA=inputData.payload, CFG=inputData.config;
 const $=id=>parentElement.querySelector('#'+id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const RANK={'STRONG BUY':4,'BUY':3,'HOLD':2,'SELL':1,'STRONG SELL':0,'NOT RATED':-1,'REJECTED':-2};
-const PILL={'STRONG BUY':'SB','BUY':'B','HOLD':'H','SELL':'S','STRONG SELL':'SS','NOT RATED':'NR','REJECTED':'RJ'};
-const st={f:{q:'',pmin:'',pmax:'',chg:'',rmin:'',rmax:'',sig:'',investment:'',m1:'',vol:'',str:'',pass:''},ranges:Object.create(null),extra:Object.create(null),key:CFG.defaultSort?.key||'signal',dir:CFG.defaultSort?.dir??-1,page:1,size:10,open:new Set(),panelOpen:new Set(),selected:new Set()};
+const RANK={'STRONG BUY':4,'BUY':3,'WATCH':2,'HOLD':2,'SELL':1,'STRONG SELL':0,'NOT RATED':-1,'REJECTED':-2};
+const PILL={'STRONG BUY':'SB','BUY':'B','WATCH':'W','HOLD':'H','SELL':'S','STRONG SELL':'SS','NOT RATED':'NR','REJECTED':'RJ'};
+const st={f:{q:'',pmin:'',pmax:'',chg:'',rmin:'',rmax:'',sig:'',investment:'',m1:'',vol:'',str:'',fund:'',gate:'',pass:''},ranges:Object.create(null),extra:Object.create(null),key:CFG.defaultSort?.key||'signal',dir:CFG.defaultSort?.dir??-1,page:1,size:CFG.pageSize||10,open:new Set(),panelOpen:new Set(),selected:new Set(),preset:CFG.showPresets?'passed':''};
 const sortVal={
  stock:r=>r.label.toLowerCase(),investment_tag:r=>r.investment_tag,ai_confidence:r=>r.ai_confidence,price:r=>r.price,chg:r=>r.chg,m1:r=>r.m1,vol:r=>r.vol,rsi:r=>r.rsi,
- signal:r=>(RANK[r.signal]??-1)*1000+(Number(r.score)||0),strength:r=>r.total?r.pos/r.total:0,
+ fund_grade:r=>(r.fund_tone==='pos'?3:r.fund_tone==='warn'?2:r.fund_tone==='neg'?1:0),
+ gate_why:r=>r.gate_why,signal:r=>(RANK[r.signal]??-1)*1000+(Number(r.score)||0),strength:r=>r.total?r.pos/r.total:0,
  pass:r=>r.pass?1:0};
+const presetMatch=r=>{
+ if(!st.preset)return true;
+ if(!r.pass)return false;
+ if(st.preset==='passed')return true;
+ if(st.preset==='ready-ai')return ['STRONG BUY','BUY'].includes(r.signal);
+ if(st.preset==='volume')return number(r.vol)!==null&&number(r.vol)>=1.5;
+ if(st.preset==='compounders')return ['LONG-TERM','SHORT + LONG'].includes(r.investment_tag)&&number(r.fund_f)!==null&&number(r.fund_f)>=7;
+ return false;
+};
 let COLS;
 function buildColumns(){
- COLS=(CFG.columns||[['stock','Stock',0],['signal','Signal',0],['price','Price',1],['chg','Day change',1],['m1','1 month',1],['rsi','RSI 14',1],
-  ['vol','Volume',1],['strength','Strength',0]]).map(c=>[...c]);
+ COLS=(CFG.columns||[['stock','STOCK',0],['signal','VERDICT',0],['investment_tag','HORIZON',0],
+  ['strength','TECH SCORE',0],['fund_grade','FUND. GRADE',0],['price','PRICE',1],['chg','1D %',1],
+  ['m1','1M %',1],['vol','REL VOL',1],['rsi','RSI 14',1],['gate_why','GATE WHY',0],
+  ['ai_confidence','AI THESIS',1]]).map(c=>[...c]);
  if(CFG.showFilters&&!COLS.some(c=>c[0]==='pass'))COLS.push(['pass','Filters',0]);
  COLS.forEach(([key])=>{if(!sortVal[key])sortVal[key]=r=>r[key];});
 }
@@ -345,12 +384,15 @@ function filtered(){
  const n=number;
  const pmin=n(f.pmin),pmax=n(f.pmax),rmin=n(f.rmin),rmax=n(f.rmax),smin=n(f.str),m1min=n(f.m1),vmin=n(f.vol);
  let rows=DATA.filter(r=>
+  presetMatch(r)&&
   (!q||r.ticker.toLowerCase().includes(q)||r.label.toLowerCase().includes(q))&&
   inRange(r.m1,m1min,'')&&inRange(r.vol,vmin,'')&&inRange(r.price,pmin,pmax)&&
   (!f.chg||(number(r.chg)!==null&&(f.chg==='up'?number(r.chg)>=0:number(r.chg)<0)))&&
   inRange(r.rsi,rmin,rmax)&&
   (!f.sig||r.signal===f.sig)&&
   (!f.investment||r.investment_tag===f.investment)&&
+  (!f.fund||r.fund_tone===f.fund)&&
+  (!f.gate||(r.gate_why||'').toLowerCase().includes(f.gate.toLowerCase()))&&
   (smin==null||(number(r.total)>0&&number(r.pos)!==null&&r.pos/r.total*100>=smin))&&
   (!f.pass||(f.pass==='y')===r.pass)&&
   Object.entries(st.ranges).every(([key,range])=>inRange(r[key],range.min,range.max))&&
@@ -558,21 +600,42 @@ function render(){
  st.page=Math.min(Math.max(1,st.page|0||1),pages);
  const start=(st.page-1)*size, slice=rows.slice(start,start+size);
  const visibleRows=JSON.stringify(slice.map(row=>row.ticker));
- if(st.visibleRows!==visibleRows){st.visibleRows=visibleRows;setTriggerValue('visible_rows',visibleRows);}
+ if(CFG.emitVisibleRows&&st.visibleRows!==visibleRows){st.visibleRows=visibleRows;setTriggerValue('visible_rows',visibleRows);}
+ const visibleKeys=JSON.stringify(slice.map(row=>row.instrument_key).filter(Boolean));
+ if(CFG.emitVisibleRows&&st.visibleKeys!==visibleKeys){st.visibleKeys=visibleKeys;setTriggerValue('visible_instrument_keys',visibleKeys);}
+ const filteredKeys=JSON.stringify(rows.map(row=>row.instrument_key).filter(Boolean));
+ if(CFG.emitFilteredRows&&st.filteredKeys!==filteredKeys){st.filteredKeys=filteredKeys;setTriggerValue('filtered_rows',filteredKeys);}
  const fields=selectedFields();
  const rowIndexes=new Map(DATA.map((row,index)=>[row,index]));
  $('head').innerHTML='<th class="nosort"></th><th class="nosort select-column"><input id="selectAll" class="select-all" type="checkbox" aria-label="Select all filtered stocks" title="Select all filtered stocks"></th>'+COLS.map(([k,l,n])=>
   `<th data-k="${esc(k)}" class="${n?'num':''} ${k==='pass'?'nosort':''}">${esc(l)}<span class="arrow">${st.key===k?(st.dir>0?'&#9650;':'&#9660;'):''}</span></th>`).join('')+
   fields.map(f=>`<th data-k="raw:${f.index}" class="raw-head ${f.type==='number'?'num':''}" title="${esc(f.label)}">${esc(f.header)}<span class="arrow">${st.key==='raw:'+f.index?(st.dir>0?'&#9650;':'&#9660;'):''}</span><button type="button" class="remove-field" data-remove-field="${f.index}" aria-label="Remove ${esc(f.label)} column" title="Remove ${esc(f.label)} column">&times;</button></th>`).join('');
  const cell=(key,type,r)=>{
-  if(key==='stock')return `<td class="name">${esc(r.displayTicker||r.ticker)}</td>`;
-  if(key==='investment_tag')return `<td class="investment-horizon ${r.investment_tag==='REJECT'?'neg':'pos'}">${esc(INVESTMENT_LABELS[r.investment_tag]||r.investment_tag||'REJECT')}</td>`;
-  if(key==='ai_confidence')return `<td class="num ${r.ai_confidence==null?'missing':'neu'}">${r.ai_confidence==null?'—':Number(r.ai_confidence).toFixed(1)+'%'}</td>`;
+  if(key==='stock')return `<td class="name">${esc(r.stockTicker||r.ticker)}${r.exchange?`<span class="exchange-badge">${esc(r.exchange)}</span>`:''}${r.is_fno?'<span class="fno-pill">F&amp;O</span>':''}</td>`;
+  if(key==='investment_tag'){
+   const tag=r.investment_tag||'REJECT',rejected=tag==='REJECT';
+   const buy=['STRONG BUY','BUY'].includes(r.signal);
+   const title=rejected?'Fundamental investment horizon is REJECT.':
+    r.signal==='REJECTED'?'Jev gate rejected this stock; the fundamental horizon is shown for context.':'';
+   return `<td class="investment-horizon ${rejected?'neg':buy?'pos':'neu'}" title="${esc(title)}">${esc(INVESTMENT_LABELS[tag]||tag)}</td>`;
+  }
+  if(key==='ai_confidence'){
+   const tier=r.ai_tier|| (r.ai_confidence==null?null:r.ai_confidence>=80?'HIGH':r.ai_confidence>=55?'MOD':'LOW');
+   return `<td class="${tier==='HIGH'?'pos':tier==='MOD'?'warn':tier?'neg':'missing'}">${tier?`${tier} (${Number(r.ai_confidence).toFixed(1)}%)`:'—'}</td>`;
+  }
   if(key==='signal')return `<td><span class="signal-value ${PILL[r.signal]||'H'}">${esc(r.signal)}</span></td>`;
   if(key==='strength')return `<td><div class="meter"><i><b style="width:${r.total?Math.round(r.pos/r.total*100):0}%"></b></i><span>${r.pos}/${r.total}</span></div></td>`;
+  if(key==='fund_grade')return `<td class="${r.fund_tone||'neu'}" title="Piotroski F-score and Altman Z-score">${esc(r.fund_grade||'—')}</td>`;
+  if(key==='gate_why'){
+   const why=r.gate_why||'—';
+   const tone=r.signal==='REJECTED'?'neg':why==='All Gates Passed'?'pos':why.startsWith('Low Rel Vol')?'warn':'neu';
+   return `<td><span class="gate-why ${tone}" title="${esc(r.reason||why)}">${esc(why)}</span></td>`;
+  }
   if(key==='pass')return `<td class="${r.pass?'pos':'neg'}">${r.pass?'&#10003;':'&#10007;'}</td>`;
   const value=r[key], format=type||({price:'currency',chg:'percent',m1:'percent',rsi:'number',vol:'multiplier'}[key]||'text');
   if(value==null||value===''||(typeof value==='number'&&!Number.isFinite(value)))return `<td class="${COLS.find(c=>c[0]===key)?.[2]?'num':''}">—</td>`;
+  if(key==='price')return `<td class="num">${esc(currencySymbol(r.currency))}${Number(value).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})}</td>`;
+  if(key==='rsi')return `<td class="num ${r.rsiTone||'neu'}">${Number(value).toFixed(2)}</td>`;
   if(format==='currency'||format==='currency-change')return `<td class="num ${format==='currency-change'?(Number(value)>0?'pos':Number(value)<0?'neg':'neu'):''}">${esc(compactCurrencyValue(value,r.currency)||'—')}</td>`;
   if(format==='percent')return `<td class="num ${key==='allocationPct'?'neu':Number(value)>0?'pos':Number(value)<0?'neg':'neu'}">${key!=='allocationPct'&&Number(value)>0?'+':''}${Number(value).toFixed(2)}%</td>`;
   if(format==='multiplier')return `<td class="num neu">${Number(value).toFixed(2)}x</td>`;
@@ -628,10 +691,25 @@ function toast(msg){
  toastTimer=setTimeout(()=>{t.classList.remove('show');toastTimer=null;},1800);
 }
 const opt=(v,l)=>`<option value="${esc(v)}">${esc(l)}</option>`;
+const QUICK_PRESETS=[
+ ['passed','All Passed'],['ready-ai','Ready for AI (STRONG BUY + BUY)'],
+ ['volume','High-Volume Breakouts (Rel Vol ≥ 1.5x)'],
+ ['compounders','Long-Term Compounders (3Y+ & F ≥ 7)']];
+function renderPresets(){
+ const bar=$('presetBar');
+ bar.hidden=CFG.showPresets!==true;
+ if(!bar.hidden)bar.innerHTML='<span class="preset-label">Quick filters</span>'+
+  QUICK_PRESETS.map(([key,label])=>`<button type="button" class="preset${st.preset===key?' on':''}" data-preset="${key}" aria-pressed="${st.preset===key}">${esc(label)}</button>`).join('');
+}
+ $('presetBar').onclick=e=>{
+  const button=e.target.closest('[data-preset]');
+  if(!button||!QUICK_PRESETS.some(([key])=>key===button.dataset.preset))return;
+  st.preset=button.dataset.preset;st.page=1;renderPresets();render();
+ };
 const INVESTMENT_LABELS={
  'SHORT-TERM':'3–12M',
  'LONG-TERM':'3Y+',
- 'SHORT + LONG':'3–12M / 3Y+',
+ 'SHORT + LONG':'3–12M • 3Y+',
  'REJECT':'REJECT'};
 const CELL={
  stock:'<input data-f="q" type="search" placeholder="Search symbol or company" aria-label="Search symbol or company">',
@@ -639,11 +717,13 @@ const CELL={
  price:'<div class="rng"><input data-f="pmin" type="number" placeholder="Min" aria-label="Minimum price"><input data-f="pmax" type="number" placeholder="Max" aria-label="Maximum price"></div>',
  chg:'<select data-f="chg" aria-label="Day change">'+opt('','All')+opt('up','Gainers')+opt('down','Losers')+'</select>',
  rsi:'<div class="rng"><input data-f="rmin" type="number" placeholder="Min" aria-label="Minimum RSI"><input data-f="rmax" type="number" placeholder="Max" aria-label="Maximum RSI"></div>',
- signal:'<select data-f="sig" aria-label="Signal">'+opt('','All')+CFG.signals.map(s=>opt(s,s)).join('')+'</select>',
- investment_tag:'<select data-f="investment" aria-label="Investment horizon">'+opt('','All')+Object.entries(INVESTMENT_LABELS).map(([tag,label])=>opt(tag,label)).join('')+'</select>',
- strength:'<select data-f="str" aria-label="Strength">'+opt('','Any')+opt('25','25%+')+opt('50','50%+')+opt('75','75%+')+'</select>',
- m1:'<select data-f="m1" aria-label="One month change">'+opt('','All')+opt('0','Positive')+opt('10','10%+')+'</select>',
- vol:'<select data-f="vol" aria-label="Volume">'+opt('','All')+opt('1','1x+')+opt('2','2x+')+'</select>',
+ signal:'<select data-f="sig" aria-label="Verdict">'+opt('','All')+CFG.signals.map(s=>opt(s==='HOLD'?'WATCH':s,s==='HOLD'?'WATCH':s)).join('')+'</select>',
+ investment_tag:'<select data-f="investment" aria-label="Horizon">'+opt('','All')+Object.entries(INVESTMENT_LABELS).map(([tag,label])=>opt(tag,label)).join('')+'</select>',
+ fund_grade:'<select data-f="fund" aria-label="Fundamental grade">'+opt('','All')+opt('pos','Strong')+opt('warn','Moderate')+opt('neg','Weak')+opt('neu','Unavailable')+'</select>',
+ gate_why:'<input data-f="gate" type="search" placeholder="Search gate reason" aria-label="Search gate reason">',
+ strength:'<select data-f="str" aria-label="Tech score">'+opt('','Any')+opt('25','25%+')+opt('50','50%+')+opt('75','75%+')+'</select>',
+ m1:'<select data-f="m1" aria-label="1 month return">'+opt('','All')+opt('0','Positive')+opt('10','10%+')+'</select>',
+ vol:'<select data-f="vol" aria-label="Relative volume">'+opt('','All')+opt('1','1x+')+opt('2','2x+')+'</select>',
  pass:'<select data-f="pass" aria-label="Filter result">'+opt('','All')+opt('y','Pass')+opt('n','Fail')+'</select>'};
 function extraControl(field){
   const index=field.index,filter=st.extra[index],label=esc(field.label);
@@ -726,7 +806,7 @@ function renderFilters(){
   else return;
   st.page=1;render();
  };
-renderFieldList();renderFilters();
+renderPresets();renderFieldList();renderFilters();
 $('head').onclick=e=>{const remove=e.target.closest('[data-remove-field]');
  if(remove){const field=rawFields.find(f=>String(f.index)===remove.dataset.removeField);
   if(field){setField(field,false);st.page=1;renderFieldList();renderFilters();render();}return;}
@@ -791,6 +871,9 @@ return {
    }
   }
   DATA=next.payload;CFG=next.config;st.selected.clear();$('cartWarning').hidden=true;buildColumns();buildFields();
+  if(CFG.showPresets!==true)st.preset='';
+  else if(!QUICK_PRESETS.some(([key])=>key===st.preset))st.preset='passed';
+  renderPresets();
   $('addToCart').hidden=CFG.showCart===false;
   CELL.signal='<select data-f="sig" aria-label="Signal">'+opt('','All')+CFG.signals.map(s=>opt(s,s)).join('')+'</select>';
   for(const index of Object.keys(st.extra)){
@@ -944,6 +1027,19 @@ def _add_rows_to_cart(
     return added, skipped
 
 
+def _add_instrument_keys_to_cart(
+    payload: list[dict[str, object]],
+    instrument_keys: set[str],
+    config: dict[str, object] | None = None,
+) -> tuple[int, int]:
+    indexes = [
+        index
+        for index, row in enumerate(payload)
+        if str(row.get("instrument_key") or "") in instrument_keys
+    ]
+    return _add_rows_to_cart(payload, indexes, config)
+
+
 def render_cart_stock_details(item: dict[str, object]) -> None:
     """Render the saved table detail for one cart item, or explain a missing snapshot."""
     snapshot = item.get("stock_detail")
@@ -999,11 +1095,15 @@ def show_scan_table(
     on_refresh: Callable[[], None] | None = None,
     on_select_stock: Callable[[], None] | None = None,
     on_visible_rows: Callable[[], None] | None = None,
+    on_filtered_rows: Callable[[], None] | None = None,
 ) -> None:
     """Mount the table; tableKey must uniquely identify each mounted instance."""
     key = str(config.get("tableKey", "equities-scan-table"))
     safe_payload = _json_safe(payload)
     safe_config = _json_safe(config)
+    component_config = dict(safe_config)
+    component_config["emitVisibleRows"] = on_visible_rows is not None
+    component_config["emitFilteredRows"] = on_filtered_rows is not None
 
     def add_to_cart() -> None:
         indexes = st.session_state[key].get("add_to_cart")
@@ -1019,11 +1119,12 @@ def show_scan_table(
         key=key,
         data={
             "payload": safe_payload,
-            "config": safe_config,
+            "config": component_config,
             "canRefresh": on_refresh is not None,
         },
         on_refresh_change=on_refresh or (lambda: None),
         on_add_to_cart_change=add_to_cart,
         on_select_stock_change=on_select_stock or (lambda: None),
         on_visible_rows_change=on_visible_rows or (lambda: None),
+        on_filtered_rows_change=on_filtered_rows or (lambda: None),
     )

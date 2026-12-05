@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, time as datetime_time, timezone
 import hashlib
 from html import escape
 import json
@@ -39,30 +39,38 @@ from services.stage2_feature_gatekeeper import (
     STAGE2_PROGRESS_INTERVAL,
     GatekeeperConfig,
     GatekeeperDecision,
+    _positive_indicator_count,
     apply_jev_gatekeeper_rules,
     evaluate_jev_gatekeeper,
     _fundamental_value,
+    fundamental_grade_label,
+    gate_why_reason,
+    jev_gate_failure_reasons,
+    map_jev_signal,
     run_stage2_batch,
     score_technical_features,
     select_liquid_universe,
+    should_skip_off_market_spread_gate,
 )
 from services.stage3_lazy_enrichment import (
+    _cache_key as stage3_cache_key,
     get_stage3_enrichment_cached,
     load_cached_stage3_enrichment,
+    load_cached_stage3_enrichment_for_listings,
 )
 from services.stage4_ai_thesis import (
     JevFirewallError,
     build_governed_ai_payload,
-    generate_governed_ai_thesis_cached,
+    run_batch_ai_thesis_for_passed_stocks,
 )
 from services.stage_cache import (
     read_equity_scanner_features,
+    read_equity_scanner_features_with_enrichment,
     read_equity_scanner_meta,
     read_equity_scanner_snapshot,
     read_stage_cache,
     write_stage_cache,
 )
-from services.stage_cache import read_equity_scanner_snapshot
 
 _PIPELINE_EXECUTOR = ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="equity-pipeline"
@@ -101,26 +109,21 @@ _STAGE_NAMES = (
 )
 _STAGE_DESCRIPTIONS = (
     "INPUT: selected NSE/BSE equity listings. "
-    "LOADS: matching instrument and macro snapshots from Turso when fresh; refreshes "
-    "Stage 0 when needed. Daily OHLCV history syncs in the background so it does not "
-    "block live quotes. A first sync requests 380 calendar days; later syncs request "
-    "only the checkpoint delta.",
-    "INPUT: the selected Stage 0 instrument keys. FETCHES: Upstox full-quote batches "
-    "with last price, OHLCV, VWAP, top-of-book spread, circuit limits, and circuit "
-    "status. The UI uses the latest persisted Turso snapshot; scheduled producers "
-    "own quote refreshes.",
+    "READS: the latest published instrument and macro snapshots from Turso. "
+    "The scheduled producer owns catalog and daily-history refreshes.",
+    "INPUT: the selected Stage 0 instrument keys. READS: persisted Upstox full-quote "
+    "snapshots with last price, OHLCV, VWAP, top-of-book spread, circuit limits, and "
+    "circuit status. Scheduled producers own quote refreshes; the UI is read-only.",
     "INPUT: Stage 1 quotes, up to 260 cached daily candles, and cached fundamentals. "
     "PROCESSES LOCALLY (no network): 22 indicators (trend averages, MACD, RSI, "
     "Bollinger, ATR/squeeze, ADX/choppiness, MFI/VPT/relative volume, stochastic, "
     "ROC, and 52-week distance), then Jev price, spread, volume, trend, solvency, "
-    "pledge, and history rules. Matching inputs reuse Turso-cached decisions. "
-    "Missing inputs remain unavailable, not zero.",
-    "INPUT: Stage 2 passes (and all available portfolio listings). "
-    "FETCHES IN PARALLEL (up to 10 stocks): "
-    "Upstox option contracts/chain for eligibility, PCR, max pain, ATM IV/Greeks; "
-    "Yahoo company profile, analyst targets/recommendations, and up to five recent "
-    "headlines. Per-listing Turso snapshots are reused while fresh; non-F&O is a "
-    "normal outcome.",
+    "pledge, and history rules. The latest scanner feature batch can hydrate "
+    "persisted decisions. Missing inputs remain unavailable, not zero.",
+    "INPUT: Stage 2 passes (and all available portfolio listings). READS: persisted "
+    "Turso option-chain metrics, analyst consensus, and recent headlines joined to "
+    "the scanner payload. Scheduled producers own Upstox/Yahoo refreshes; missing "
+    "data is displayed as unavailable without a live request.",
     "INPUT: every Stage 2-passed stock with its quote, technicals, macro, "
     "fundamentals, Stage 3 context, and a compact comparison of the full Stage 2 "
     "final list. ON CLICK ONLY: generates one governed Gemini thesis for every "
@@ -137,20 +140,127 @@ _STATUS_LABELS = {
 _STAGE2_SIGNAL = {
     "STRONG_BUY": "STRONG BUY",
     "BUY": "BUY",
-    "WATCH": "HOLD",
+    "WATCH": "WATCH",
+    "HOLD": "HOLD",
     "REJECTED": "REJECTED",
 }
 
 
 @st.cache_data(show_spinner=False)
 def _cached_scanner_features(
-    batch_id: str, universe_key: str, instrument_keys: tuple[str, ...]
+    batch_id: str,
+    universe_key: str,
+    instrument_keys: tuple[str, ...],
+    enrichment_cache_candidates: tuple[tuple[str, str], ...],
 ) -> pd.DataFrame:
-    """Cache only the selected listings from an immutable producer batch."""
+    """Cache selected listings and their persisted enrichment in one DB read."""
     return pd.DataFrame.from_records(
-        read_equity_scanner_features(
-            batch_id, universe_key, list(instrument_keys)
+        read_equity_scanner_features_with_enrichment(
+            batch_id,
+            universe_key,
+            instrument_keys,
+            enrichment_cache_candidates,
         )
+    )
+
+
+def _stage3_cache_join_candidates(
+    instruments: list[dict[str, Any]],
+) -> tuple[tuple[str, str], ...]:
+    tokens = tuple(
+        dict.fromkeys(
+            token
+            for token in (_token(), configured_value("UPSTOX_ANALYTICS_TOKEN", ""))
+            if isinstance(token, str) and token.strip()
+        )
+    )
+    candidates = []
+    for instrument in instruments:
+        key = str(
+            instrument.get("instrument_key") or instrument.get("key") or ""
+        ).strip().upper().replace(":", "|")
+        symbol = str(
+            instrument.get("symbol") or instrument.get("trading_symbol") or ""
+        ).strip().upper()
+        segment = str(instrument.get("segment") or "").strip().upper()
+        if not key or not symbol:
+            continue
+        is_bse = segment == "BSE_EQ" or key.startswith("BSE_EQ|")
+        exchange = "BSE" if is_bse else "NSE"
+        symbols = (symbol,)
+        if is_bse:
+            bare_symbol = symbol.removesuffix(".BO")
+            symbols = tuple(dict.fromkeys((symbol, bare_symbol, f"{bare_symbol}.BO")))
+        for token in tokens:
+            for candidate_symbol in symbols:
+                candidates.append(
+                    (
+                        key,
+                        stage3_cache_key(key, candidate_symbol, exchange, token),
+                    )
+                )
+    return tuple(candidates)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_cached_enrichment_for_keys(
+    active_batch_id: str,
+    instrument_keys: tuple[str, ...],
+    token_fingerprint: str,
+) -> dict[str, dict[str, Any]]:
+    """Load Stage 3 cache rows for one immutable snapshot and key set."""
+    keys = tuple(
+        dict.fromkeys(
+            str(key).strip().upper().replace(":", "|")
+            for key in instrument_keys
+            if str(key).strip()
+        )
+    )
+    if not active_batch_id or not keys:
+        return {}
+    feature_rows = read_equity_scanner_features(
+        active_batch_id,
+        "ALL_NSE_BSE",
+        list(keys),
+    )
+    listings = []
+    for row in feature_rows:
+        key = str(row.get("instrument_key") or "").strip().upper().replace(":", "|")
+        payload = row.get("row_payload")
+        payload = payload if isinstance(payload, dict) else {}
+        instrument = payload.get("instrument")
+        instrument = instrument if isinstance(instrument, dict) else {}
+        symbol = str(
+            instrument.get("symbol")
+            or instrument.get("trading_symbol")
+            or row.get("ticker")
+            or ""
+        ).strip().upper()
+        if not key or not symbol:
+            continue
+        is_bse = (
+            str(instrument.get("segment") or "").upper() == "BSE_EQ"
+            or key.startswith("BSE_EQ|")
+        )
+        if is_bse and not symbol.endswith(".BO"):
+            symbol += ".BO"
+        listings.append(
+            {
+                "instrument_key": key,
+                "symbol": symbol,
+                "exchange": "BSE" if is_bse else "NSE",
+            }
+        )
+    if not listings:
+        return {}
+    token = _token()
+    current_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    if current_fingerprint != token_fingerprint:
+        raise RuntimeError("Stage 3 cache identity changed while loading.")
+    return load_cached_stage3_enrichment_for_listings(
+        listings,
+        token,
+        batch_size=500,
     )
 
 
@@ -158,11 +268,16 @@ def _scanner_snapshot_from_features(
     features: pd.DataFrame,
     batch_id: str,
     published_at: float | None,
+    published_at_ist: str | None = None,
 ) -> dict[str, Any]:
     rows = []
     for record in features.to_dict(orient="records"):
         payload = record.get("row_payload")
         payload = dict(payload) if isinstance(payload, dict) else {}
+        payload_features = payload.get("features")
+        payload_return = payload.get("return_1m_pct")
+        if payload_return is None and isinstance(payload_features, dict):
+            payload_return = payload_features.get("return_1m_pct")
         payload["scanner_fields"] = {
             field: record.get(field)
             for field in (
@@ -181,6 +296,11 @@ def _scanner_snapshot_from_features(
                 "stage2_passed",
             )
         }
+        payload["scanner_fields"]["return_1m_pct"] = (
+            record.get("return_1m_pct")
+            if record.get("return_1m_pct") is not None
+            else payload_return
+        )
         history_bars = record.get("history_bars")
         payload["scanner_fields"]["history_bars"] = (
             history_bars
@@ -198,6 +318,7 @@ def _scanner_snapshot_from_features(
     return {
         "batch_id": batch_id,
         "published_at": published_at,
+        "published_at_ist": published_at_ist,
         "row_count": len(rows),
         "rows": rows,
     }
@@ -472,82 +593,17 @@ def _advance_automatic_stages(
             )
             return False
         _consume_stage3_future(state)
-        if (
-            state.get("stage3_future") is None
-            and not state.get("stage3_attempted")
-        ):
-            if enrich_rejected:
-                _start_stage3_batch(
-                    state,
-                    instruments,
-                    include_rejected=True,
-                )
-            else:
-                _start_stage3_batch(state, instruments)
+        if state.get("stage3_future") is None and not state.get("stage3_attempted"):
+            state["stage3_attempted"] = True
+            _set_stage(
+                state,
+                3,
+                "success",
+                "Stage 3 external enrichment loads only when requested; cached "
+                "Turso rows are read without background polling.",
+            )
         _start_stage2_fundamentals_refresh(state, instruments)
     return False
-
-
-def _advance_automatic_stage4(
-    state: dict[str, Any],
-    instruments: list[dict[str, Any]],
-    stage0_snapshot: dict[str, Any] | None,
-) -> bool:
-    stage1_result = state.get("stage1_result")
-    quotes = (
-        stage1_result.get("quotes")
-        if isinstance(stage1_result, dict)
-        and isinstance(stage1_result.get("quotes"), dict)
-        else {}
-    )
-    if (
-        not state.get("stage3_attempted")
-        or state.get("stage3_future") is not None
-        or state["statuses"][3] not in {"success", "refresh_required"}
-        or state["statuses"][4] == "running"
-    ):
-        return False
-    candidates = _stage4_screened_candidates(state, instruments, quotes)
-    if not candidates:
-        return False
-    stage3_results = state.get("stage3_results")
-    stage3_results = stage3_results if isinstance(stage3_results, dict) else {}
-    candidate_keys = {item["instrument_key"] for item in candidates}
-    work_signature = (
-        stage1_result.get("fetched_at")
-        if isinstance(stage1_result, dict)
-        else None,
-        tuple(
-            sorted(
-                json.dumps(item, sort_keys=True, default=str)
-                for item in candidates
-            )
-        ),
-        tuple(
-            sorted(
-                (
-                    key,
-                    result.get("fetched_at"),
-                )
-                for key, result in stage3_results.items()
-                if key in candidate_keys and isinstance(result, dict)
-            )
-        ),
-    )
-    if state.get("stage4_auto_signature") == work_signature:
-        return False
-    state["stage4_auto_signature"] = work_signature
-    _start_stage4_batch(
-        state,
-        instruments,
-        stage0_snapshot,
-        quotes,
-        stage1_result.get("fetched_at")
-        if isinstance(stage1_result, dict)
-        else None,
-    )
-    _consume_stage4_future(state)
-    return True
 
 
 def _stage0_prepare(
@@ -663,40 +719,6 @@ def _stage0_prepare(
     return result
 
 
-def _stage2_cache_key(
-    instruments: list[dict[str, Any]],
-    quotes: dict[str, Any],
-    histories: dict[str, pd.DataFrame],
-    fundamentals: dict[str, Any],
-    config: GatekeeperConfig,
-    market_regime: dict[str, float | None] | None,
-) -> str:
-    history_payload = {
-        key: frame.to_json(
-            orient="split",
-            date_format="iso",
-            double_precision=15,
-        )
-        for key, frame in sorted(histories.items())
-    }
-    payload = {
-        "version": 1,
-        "instruments": instruments,
-        "quotes": quotes,
-        "histories": history_payload,
-        "fundamentals": fundamentals,
-        "config": asdict(config),
-        "market_regime": market_regime,
-    }
-    encoded = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    )
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
 def _key_signature(symbols: list[str]) -> str:
     return hashlib.sha256("\n".join(sorted(symbols)).encode("utf-8")).hexdigest()[:16]
 
@@ -756,48 +778,21 @@ def _new_pipeline_state(signature: str) -> dict[str, Any]:
     }
 
 
-def _background_completion_needs_rerun(
-    state: dict[str, Any],
-    futures: tuple[Any, ...],
-) -> bool:
-    active_ids = {id(future) for future in futures if isinstance(future, Future)}
-    notified = state.setdefault("_background_notified_futures", set())
-    notified.intersection_update(active_ids)
-    completed_ids = {
-        id(future)
-        for future in futures
-        if isinstance(future, Future) and future.done()
-    }
-    new_completions = completed_ids - notified
-    notified.update(new_completions)
-    return bool(new_completions)
-
-
-@st.fragment(run_every="3s")
-def _poll_pipeline_updates(prefix: str, signature: str) -> None:
-    pipeline_state = st.session_state.get("_equity_pipeline_state", {})
-    state = pipeline_state.get(prefix) if isinstance(pipeline_state, dict) else None
-    if not isinstance(state, dict) or state.get("signature") != signature:
-        return
-    visible_updates = _consume_visible_stage3_events(state)
-    futures = (
-        state.get("stage0_future"),
-        state.get("stage1_future"),
-        state.get("stage2_future"),
-        state.get("stage2_fundamentals_future"),
-        state.get("history_future"),
-        state.get("stage3_future"),
-        state.get("stage4_future"),
-        state.get("visible_stage3_future"),
+def _equity_scanner_poll_interval(now: datetime | None = None) -> str | None:
+    """Poll the active scanner snapshot only while NSE/BSE is trading."""
+    current = now or datetime.now(_IST)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=_IST)
+    else:
+        current = current.astimezone(_IST)
+    if current.weekday() >= 5:
+        return None
+    market_time = current.time().replace(tzinfo=None)
+    return (
+        "30s"
+        if datetime_time(9, 15) <= market_time <= datetime_time(15, 30)
+        else None
     )
-    visible_future = state.get("visible_stage3_future")
-    visible_pending = isinstance(visible_future, Future) and not visible_future.done()
-    if (
-        visible_updates
-        or visible_pending
-        or _background_completion_needs_rerun(state, futures)
-    ):
-        st.rerun(scope="app")
 
 
 def _set_stage(
@@ -1108,6 +1103,7 @@ def _stage2_table_rows(
         features = decision.features or {}
         classification = decision.investment_classification or {}
         quote = quotes.get(decision.instrument_key) or {}
+        config = gatekeeper_config or GatekeeperConfig()
         previous_close = quote.get("close")
         current_price = features.get("last_price") or quote.get("last_price")
         daily_change = None
@@ -1137,7 +1133,7 @@ def _stage2_table_rows(
             "Bollinger_width_%": features.get("bb_width_pct"),
             "Stochastic_%K": features.get("stoch_k"),
             "Volatility_20d_annualized_%": None,
-            "Return_1m_%": None,
+            "Return_1m_%": features.get("return_1m_pct"),
             "Return_3m_%": None,
             "Average_volume_20d": None,
             "Volume_vs_average": features.get("rvol_20"),
@@ -1147,17 +1143,120 @@ def _stage2_table_rows(
             "As_of": quote.get("timestamp"),
         }
         checks = _technical_indicator_checks(features, gatekeeper_config)
-        recommendation = _STAGE2_SIGNAL.get(
-            decision.signal_tier,
-            "REJECTED" if not decision.passed else "NOT RATED",
+        positive_checks = _positive_indicator_count(features)
+        horizon_tag = str(
+            classification.get("investment_tag") or decision.investment_tag or "REJECT"
         )
+        recommendation = map_jev_signal(
+            positive_checks,
+            features.get("rvol_20"),
+            horizon_tag,
+            decision.passed,
+        )
+        investment_tag = horizon_tag
+        fundamental_f = classification.get("piotroski_f")
+        fundamental_z = classification.get("altman_z")
+        grade_label = getattr(decision, "fund_grade_label", "—")
+        if grade_label == "—":
+            grade_label = fundamental_grade_label(fundamental_f, fundamental_z)
+        gate_row = {
+            "ltp": current_price,
+            "spread_pct": quote.get("bid_ask_spread_pct"),
+            "volume": quote.get("volume"),
+            "adx_14": features.get("adx_14"),
+            "choppiness_14": features.get("choppiness_14"),
+            "piotroski_f": fundamental_f,
+            "altman_z": fundamental_z,
+            "promoter_pledge_pct": classification.get("promoter_pledge_pct"),
+            "history_bars": features.get("history_bars", config.min_history_bars),
+            "is_locked": quote.get("is_circuit_locked"),
+            "positive_checks": positive_checks,
+            "rel_volume": features.get("rvol_20"),
+            "horizon_tag": horizon_tag,
+            "return_1m_pct": features.get("return_1m_pct"),
+        }
+        gate_reason = getattr(decision, "gate_why_reason", "—")
+        if gate_reason == "—":
+            gate_reason = gate_why_reason(
+                gate_row, config, recommendation, decision.passed
+            )
+        if recommendation == "REJECTED":
+            rejection_details = []
+            gate_reasons = [
+                item
+                for item in decision.reject_reasons
+                if item != "HORIZON_REJECT" and not item.startswith("POSITIVE_CHECKS<")
+            ]
+            if gate_reasons:
+                rejection_details.append(
+                    "Jev rules failed: " + "; ".join(gate_reasons)
+                )
+            if horizon_tag.strip().upper() == "REJECT":
+                failed_horizon_checks = list(
+                    dict.fromkeys(
+                        list(getattr(decision, "failed_short", []) or [])
+                        + list(getattr(decision, "failed_long", []) or [])
+                    )
+                )
+                rejection_details.append(
+                    "Horizon REJECT: failed fundamental checks: "
+                    + ", ".join(failed_horizon_checks)
+                    if failed_horizon_checks
+                    else "Horizon REJECT: fundamental checks did not meet either investment horizon."
+                )
+            if positive_checks < 8:
+                rejection_details.append(
+                    f"Positive checks {positive_checks}/22 below the minimum of 8."
+                )
+            reason = "; ".join(rejection_details) or (
+                "Rejected: Stage 2 data is unavailable."
+            )
+        elif (
+            recommendation == "BUY"
+            and positive_checks >= 14
+            and horizon_tag.strip().upper() == "SHORT + LONG"
+        ):
+            relative_volume = features.get("rvol_20")
+            try:
+                relative_volume = float(relative_volume)
+            except (TypeError, ValueError, OverflowError):
+                relative_volume = None
+            shown_volume = (
+                "unavailable"
+                if relative_volume is None or not math.isfinite(relative_volume)
+                else f"{relative_volume:.2f}x"
+            )
+            reason = (
+                f"Downgraded to BUY: relative volume {shown_volume} is below "
+                "1.20x for STRONG BUY."
+            )
+        elif positive_checks >= 12:
+            reason = f"Signal based on {positive_checks} of 22 positive checks."
+        else:
+            reason = "Hold: 8–11 of 22 technical checks are positive."
         rows.append(
             {
                 "Ticker": symbol,
                 "Instrument_key": decision.instrument_key,
+                "Exchange": str(
+                    instrument.get("exchange")
+                    or (
+                        "BSE"
+                        if str(instrument.get("segment") or "").upper() == "BSE_EQ"
+                        or decision.instrument_key.upper().startswith("BSE_EQ|")
+                        else "NSE"
+                    )
+                ).upper(),
+                "Is_FNO": instrument.get("is_fno") is True
+                or instrument.get("is_fno") == 1
+                or str(instrument.get("is_fno") or "").strip().lower() in {"1", "true", "yes"},
                 **indicator_values,
                 "Recommendation": recommendation,
-                "Investment_tag": classification.get("investment_tag", "REJECT"),
+                "Investment_tag": investment_tag,
+                "Fund_grade": grade_label,
+                "Gate_why": gate_reason,
+                "Piotroski_F": fundamental_f,
+                "Altman_Z": fundamental_z,
                 "Pass_short": bool(classification.get("pass_short")),
                 "Pass_long": bool(classification.get("pass_long")),
                 "Investment_partial_data_warning": bool(
@@ -1167,19 +1266,12 @@ def _stage2_table_rows(
                     classification.get("market_regime_warning")
                 ),
                 "Signal_score": decision.score,
-                "Positive_signals": sum(
-                    item[2] == "Positive" for item in checks
-                ),
-                "Total_signals": len(checks),
+                "Positive_signals": positive_checks,
+                "Total_signals": 22,
                 "Indicator_checks": checks,
                 "Indicator_signals": "",
-                "Reason": (
-                    "Jev Gatekeeper passed."
-                    if decision.passed
-                    else "; ".join(decision.reject_reasons)
-                    or "Stage 2 data is unavailable."
-                ),
-                "Passes_filters": decision.passed,
+                "Reason": reason,
+                "Passes_filters": decision.passed and recommendation != "REJECTED",
             }
         )
     return rows
@@ -1235,6 +1327,11 @@ def _scanner_snapshot_table_rows(
         if instrument.get("segment") == "BSE_EQ" and not symbol.endswith(".BO"):
             symbol += ".BO"
         cached_decision = payload.get("decision")
+        cached_enrichment = payload.get("enrichment")
+        if not isinstance(cached_enrichment, dict):
+            cached_enrichment = payload.get("stage3_enrichment")
+        if isinstance(cached_enrichment, dict):
+            enrichment[key] = cached_enrichment
         decision = None
         if isinstance(cached_decision, dict):
             classification = cached_decision.get("investment_classification")
@@ -1288,6 +1385,18 @@ def _scanner_snapshot_table_rows(
                 market_regime,
             )
         decisions[key] = decision
+        scanner_fields = (
+            payload.get("scanner_fields")
+            if isinstance(payload.get("scanner_fields"), dict)
+            else {}
+        )
+        if (
+            isinstance(features, dict)
+            and features.get("return_1m_pct") is None
+            and scanner_fields.get("return_1m_pct") is not None
+        ):
+            features = {**features, "return_1m_pct": scanner_fields["return_1m_pct"]}
+            decision.features = features
         feature_records.append(
             {
                 "instrument_key": key,
@@ -1298,21 +1407,16 @@ def _scanner_snapshot_table_rows(
                     fundamentals if isinstance(fundamentals, dict) else {}
                 ),
                 "decision": decision,
-                **(
-                    payload.get("scanner_fields")
-                    if isinstance(payload.get("scanner_fields"), dict)
-                    else {}
-                ),
+                **scanner_fields,
             }
         )
-        cached_enrichment = payload.get("enrichment")
-        if isinstance(cached_enrichment, dict):
-            enrichment[key] = cached_enrichment
-
     decisions = {
         decision.instrument_key: decision
         for decision in _apply_cached_jev_rules(
-            feature_records, config, market_regime
+            feature_records,
+            config,
+            market_regime,
+            snapshot.get("published_at_ist") or snapshot.get("published_at"),
         )
     }
     ordered_decisions = sorted(
@@ -1340,6 +1444,9 @@ def _hydrate_scanner_snapshot(
     if state.get("scanner_snapshot_config") == cache_signature:
         return
     market_regime = _nifty_market_regime(stage0_snapshot)
+    state["scanner_published_at_ist"] = (
+        snapshot.get("published_at_ist") or snapshot.get("published_at")
+    )
     if selected_symbols:
         selected_keys = {
             str(item.get("instrument_key") or item.get("key") or "")
@@ -1362,7 +1469,7 @@ def _hydrate_scanner_snapshot(
                 in selected_keys
             ],
         }
-    rows, decisions, quotes, enrichment, feature_records = _scanner_snapshot_table_rows(
+    rows, decisions, quotes, _snapshot_enrichment, feature_records = _scanner_snapshot_table_rows(
         snapshot, instruments, config, market_regime
     )
     selected_bases = {_symbol_base(symbol) for symbol in selected_symbols}
@@ -1375,9 +1482,6 @@ def _hydrate_scanner_snapshot(
         }
         selected_keys = set(decisions)
         quotes = {key: value for key, value in quotes.items() if key in selected_keys}
-        enrichment = {
-            key: value for key, value in enrichment.items() if key in selected_keys
-        }
         feature_records = [
             record
             for record in feature_records
@@ -1399,43 +1503,18 @@ def _hydrate_scanner_snapshot(
     state["stage2_all_rows"] = rows
     state["stage2_attempted"] = True
     state["stage2_fundamentals_loaded"] = True
+    state["stage2_fundamentals"] = {
+        record["symbol"]: record.get("fundamentals", {})
+        for record in feature_records
+        if isinstance(record.get("symbol"), str)
+        and isinstance(record.get("fundamentals"), dict)
+    }
     passed_keys = {
         key
         for key, decision in decisions.items()
         if decision.passed and decision.features
     }
-    enrichment = {
-        key: value for key, value in enrichment.items() if key in passed_keys
-    }
-    instruments_by_key = {
-        str(item.get("instrument_key") or item.get("key") or "")
-        .strip()
-        .upper()
-        .replace(":", "|"): item
-        for item in instruments
-    }
-    cache_listings = []
-    for key in passed_keys:
-        decision = decisions[key]
-        instrument = instruments_by_key.get(key, {})
-        symbol = str(
-            instrument.get("symbol")
-            or instrument.get("trading_symbol")
-            or decision.symbol
-        ).strip().upper()
-        is_bse = instrument.get("segment") == "BSE_EQ"
-        if is_bse and not symbol.endswith(".BO"):
-            symbol += ".BO"
-        cache_listings.append(
-            {
-                "instrument_key": key,
-                "symbol": symbol,
-                "exchange": "BSE" if is_bse else "NSE",
-            }
-        )
-    cached_enrichment = load_cached_stage3_enrichment(cache_listings, _token())
-    enrichment.update(cached_enrichment)
-    state["stage3_results"] = enrichment
+    state["stage3_results"] = _snapshot_enrichment
     state["stage3_attempted"] = True
     state["market_regime"] = market_regime
     state["selected_symbols"] = list(selected_symbols)
@@ -1445,29 +1524,14 @@ def _hydrate_scanner_snapshot(
         "Live quotes loaded from the producer snapshot.",
         "Jev decisions recalculated locally from cached Stage 2 features.",
     ]
+    enriched_passed = sum(key in _snapshot_enrichment for key in passed_keys)
     state["statuses"][3] = (
-        "success"
-        if passed_keys.issubset(enrichment)
-        else "refresh_required"
+        "success" if enriched_passed >= len(passed_keys) else "refresh_required"
     )
     state["messages"][3] = (
-        "Cached Stage 3 enrichment is ready."
-        if passed_keys.issubset(enrichment)
-        else (
-            f"Loaded cached enrichment for {len(enrichment)} of "
-            f"{len(passed_keys)} Stage 2-passed stocks; missing data loads "
-            "when visible."
-        )
+        f"Stage 3 enrichment is available in Turso for {enriched_passed} of "
+        f"{len(passed_keys)} passed stocks."
     )
-    cached_timestamps = []
-    for cached in enrichment.values():
-        if not isinstance(cached, dict):
-            continue
-        timestamp = cached.get("fetched_at")
-        if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
-            cached_timestamps.append(float(timestamp))
-    if cached_timestamps:
-        _record_stage_db_timestamp(state, 3, max(cached_timestamps))
     _record_stage_db_timestamp(state, 1, snapshot.get("published_at"))
     _record_stage_db_timestamp(state, 2, snapshot.get("published_at"))
 
@@ -1486,6 +1550,106 @@ def _visible_stage2_rows(
     if not isinstance(rows, list):
         return []
     return [row for row in rows if isinstance(row, dict)]
+
+
+def _final_filtered_dataframe(
+    table_key: str,
+    passed_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Apply the browser table's latest quick/column filters to passed rows."""
+    if passed_df.empty or "Instrument_key" not in passed_df:
+        return passed_df.iloc[0:0].copy()
+    component_state = st.session_state.get(table_key)
+    raw_keys = (
+        component_state.get("filtered_rows")
+        if isinstance(component_state, dict)
+        else None
+    )
+    if raw_keys is None:
+        return passed_df.copy()
+    if isinstance(raw_keys, str):
+        try:
+            raw_keys = json.loads(raw_keys)
+        except json.JSONDecodeError:
+            return passed_df.iloc[0:0].copy()
+    if not isinstance(raw_keys, list):
+        return passed_df.iloc[0:0].copy()
+    selected_keys = {
+        str(key).strip().upper().replace(":", "|")
+        for key in raw_keys
+        if isinstance(key, str) and key.strip()
+    }
+    normalized_keys = passed_df["Instrument_key"].map(
+        lambda value: str(value if value is not None else "")
+        .strip()
+        .upper()
+        .replace(":", "|")
+    )
+    return passed_df.loc[normalized_keys.isin(selected_keys)].copy()
+
+
+def _visible_stage3_instrument_keys(
+    table_key: str,
+    filtered_df: pd.DataFrame,
+    page_size: int = 500,
+) -> tuple[str, ...]:
+    """Return the browser's visible page keys, bounded by its 500-row maximum."""
+    component_state = st.session_state.get(table_key)
+    raw_keys = (
+        component_state.get("visible_instrument_keys")
+        if isinstance(component_state, dict)
+        else None
+    )
+    if isinstance(raw_keys, str):
+        try:
+            raw_keys = json.loads(raw_keys)
+        except json.JSONDecodeError:
+            raw_keys = []
+    if not isinstance(raw_keys, list):
+        return ()
+    available = {
+        str(key).strip().upper().replace(":", "|")
+        for key in filtered_df.get("Instrument_key", pd.Series(dtype=str))
+        if str(key).strip()
+    }
+    return tuple(
+        dict.fromkeys(
+            normalized
+            for key in raw_keys
+            if isinstance(key, str)
+            and key.strip()
+            and (normalized := key.strip().upper().replace(":", "|")) in available
+        )
+    )[: max(0, page_size)]
+
+
+def _hydrate_stage3_cache_for_keys(
+    state: dict[str, Any],
+    instrument_keys: set[str],
+) -> None:
+    batch_id = str(state.get("scanner_snapshot_batch_id") or "").strip()
+    if not batch_id or not instrument_keys:
+        return
+    results = state.setdefault("stage3_results", {})
+    missing_keys = tuple(
+        sorted(
+            key
+            for key in instrument_keys
+            if key not in results
+        )
+    )
+    if not missing_keys:
+        return
+    token_fingerprint = hashlib.sha256(_token().encode("utf-8")).hexdigest()
+    cached = load_cached_enrichment_for_keys(
+        batch_id,
+        missing_keys,
+        token_fingerprint,
+    )
+    results.update(cached)
+    for result in cached.values():
+        if isinstance(result, dict):
+            _record_stage_db_timestamp(state, 3, result.get("fetched_at"))
 
 
 def _portfolio_fallback_rows(
@@ -1679,21 +1843,14 @@ def _pipeline_details_for_rows(
         derivatives = dict(derivatives) if isinstance(derivatives, dict) else {}
         news = enrichment.get("news_and_consensus")
         news = dict(news) if isinstance(news, dict) else {}
-        if not enrichment:
-            pending_symbols = state.get("visible_stage3_symbols")
-            pending = (
-                isinstance(pending_symbols, set)
-                and str(row.get("Ticker") or "").strip().upper()
-                in pending_symbols
-            )
-            is_fno = instrument.get("is_fno")
+        is_fno = instrument.get("is_fno")
+        if not isinstance(enrichment.get("derivatives"), dict):
             derivatives.setdefault(
                 "status",
-                "Syncing..." if pending and is_fno is not False else "NOT_FNO"
-                if is_fno is False
-                else "Not loaded",
+                "NOT_FNO" if is_fno is False else "Not enriched in DB yet.",
             )
-            news.setdefault("status", "Syncing..." if pending else "Not loaded")
+        if not isinstance(enrichment.get("news_and_consensus"), dict):
+            news.setdefault("status", "Not enriched in DB yet.")
         thesis_result = theses.get(key, {}) if isinstance(theses, dict) else {}
         thesis = (
             thesis_result.get("thesis")
@@ -2216,68 +2373,28 @@ def _stage2_batch_worker(
             "fundamental_total": len(fundamental_symbols),
         }
     )
-    cache_key = _stage2_cache_key(
+    stage2_db_timestamp = None
+
+    def report_screen_progress(done: int, total: int) -> None:
+        if done % STAGE2_PROGRESS_INTERVAL == 0 or done == total:
+            progress_events.put(
+                {"phase": "screen", "completed": done, "total": total}
+            )
+
+    result = run_stage2_batch(
         instruments,
         quotes,
         histories,
-        fundamentals,
-        config,
-        market_regime,
+        fundamentals_by_symbol=fundamentals,
+        max_instruments=len(keys),
+        min_avg_turnover_inr=0,
+        config=config,
+        session_state=None,
+        market_regime=market_regime,
+        on_progress=report_screen_progress,
+        deduplicate_issuers=False,
     )
-    cached = read_stage_cache("technical_screen", cache_key)
-    decisions = None
-    stage2_db_timestamp = None
-    if cached is not None:
-        cached_decisions = cached["payload"].get("decisions")
-        if isinstance(cached_decisions, list):
-            try:
-                decisions = [
-                    GatekeeperDecision(**item)
-                    for item in cached_decisions
-                    if isinstance(item, dict)
-                ]
-            except (TypeError, ValueError):
-                decisions = None
-            if decisions is not None and len(decisions) != len(cached_decisions):
-                decisions = None
-            if decisions is not None:
-                stage2_db_timestamp = cached.get("fetched_at")
-    cache_hit = decisions is not None
-    if decisions is None:
-
-        def report_screen_progress(done: int, total: int) -> None:
-            if done % STAGE2_PROGRESS_INTERVAL == 0 or done == total:
-                progress_events.put(
-                    {"phase": "screen", "completed": done, "total": total}
-                )
-
-        result = run_stage2_batch(
-            instruments,
-            quotes,
-            histories,
-            fundamentals_by_symbol=fundamentals,
-            max_instruments=len(keys),
-            min_avg_turnover_inr=0,
-            config=config,
-            session_state=None,
-            market_regime=market_regime,
-            on_progress=report_screen_progress,
-            deduplicate_issuers=False,
-        )
-        decisions = result.decisions
-        write_stage_cache(
-            "technical_screen",
-            cache_key,
-            {"decisions": [asdict(decision) for decision in decisions]},
-            time.time(),
-        )
-        saved_cache = read_stage_cache("technical_screen", cache_key)
-        if saved_cache is not None:
-            stage2_db_timestamp = saved_cache.get("fetched_at")
-    else:
-        progress_events.put(
-            {"phase": "screen", "completed": len(keys), "total": len(keys)}
-        )
+    decisions = result.decisions
     instruments_by_key = {
         str(instrument.get("instrument_key") or instrument.get("key") or "")
         .strip()
@@ -2315,7 +2432,7 @@ def _stage2_batch_worker(
         "feature_records": feature_records,
         "fundamentals": fundamentals,
         "db_timestamp": stage2_db_timestamp,
-        "cache_hit": cache_hit,
+        "cache_hit": False,
         "history_count": len(histories),
         "stock_count": len(keys),
         "fundamental_count": len(fundamentals),
@@ -2356,6 +2473,7 @@ def _apply_cached_jev_rules(
     feature_records: list[dict[str, Any]],
     config: GatekeeperConfig,
     market_regime: dict[str, float | None] | None,
+    published_at_ist: Any = None,
 ) -> list[GatekeeperDecision]:
     records = []
     for record in feature_records:
@@ -2402,6 +2520,20 @@ def _apply_cached_jev_rules(
                     "history_bars",
                     config.min_history_bars if features else 0,
                 ),
+                "positive_checks": _positive_indicator_count(features),
+                "rel_volume": features.get("rvol_20"),
+                "horizon_tag": record.get(
+                    "horizon_tag",
+                    record.get(
+                        "investment_tag",
+                        record.get("decision").investment_tag
+                        if isinstance(record.get("decision"), GatekeeperDecision)
+                        else "REJECT",
+                    ),
+                ),
+                "return_1m_pct": record.get(
+                    "return_1m_pct", features.get("return_1m_pct")
+                ),
                 "is_locked": record.get(
                     "is_locked", quote.get("is_circuit_locked", False)
                 ),
@@ -2410,8 +2542,9 @@ def _apply_cached_jev_rules(
     filtered = apply_jev_gatekeeper_rules(pd.DataFrame.from_records(records), {
         name: getattr(config, name)
         for name in GatekeeperConfig.__dataclass_fields__
-    })
+    }, published_at_ist=published_at_ist)
     passed_keys = set(filtered.get("instrument_key", pd.Series(dtype=str)))
+    spread_gate_skipped = bool(filtered.attrs.get("spread_gate_skipped"))
     decisions = []
     for record in records:
         source = record.get("decision")
@@ -2425,36 +2558,86 @@ def _apply_cached_jev_rules(
                 config,
                 market_regime,
             )
+        passed = source.instrument_key in passed_keys
+        positive_checks = _positive_indicator_count(record.get("features"))
+        horizon_tag = str(
+            record.get("horizon_tag") or source.investment_tag or "REJECT"
+        )
+        signal = map_jev_signal(
+            positive_checks,
+            (record.get("features") or {}).get("rvol_20"),
+            horizon_tag,
+            passed,
+        )
+        failure_reasons = (
+            jev_gate_failure_reasons(
+                record, config, spread_gate_skipped=spread_gate_skipped
+            )
+            if not passed
+            else []
+        )
+        if not passed and positive_checks < 8:
+            failure_reasons.append(
+                f"Positive checks {positive_checks}/22 below the minimum of 8"
+            )
+        if horizon_tag.strip().upper() == "REJECT":
+            failed_horizon_checks = list(
+                dict.fromkeys(
+                    list(getattr(source, "failed_short", []) or [])
+                    + list(getattr(source, "failed_long", []) or [])
+                )
+            )
+            failure_reasons = [
+                reason
+                for reason in failure_reasons
+                if not reason.startswith("Horizon REJECT:")
+            ]
+            failure_reasons.append(
+                "Horizon REJECT: failed fundamental checks: "
+                + ", ".join(failed_horizon_checks)
+                if failed_horizon_checks
+                else "Horizon REJECT: fundamental checks did not meet either investment horizon"
+            )
+        if not passed and not failure_reasons:
+            failure_reasons = ["Jev Gatekeeper rules rejected this listing"]
+        if signal == "REJECTED" and not failure_reasons:
+            failure_reasons = [
+                "Horizon REJECT: fundamental checks did not meet either investment horizon"
+            ]
+        classification = dict(source.investment_classification)
+        classification.update(
+            piotroski_f=record.get("piotroski_f"),
+            altman_z=record.get("altman_z"),
+            promoter_pledge_pct=record.get("promoter_pledge_pct"),
+            investment_tag=horizon_tag,
+        )
         decision = GatekeeperDecision(
             instrument_key=source.instrument_key,
             symbol=source.symbol,
-            passed=source.instrument_key in passed_keys,
-            signal_tier=source.signal_tier,
+            passed=passed,
+            signal_tier=signal.replace(" ", "_"),
             score=score_technical_features(record.get("features")),
-            reject_reasons=list(source.reject_reasons),
+            reject_reasons=failure_reasons,
             features=dict(source.features),
-            investment_classification=dict(source.investment_classification),
+            investment_classification=classification,
             pass_short=source.pass_short,
             pass_long=source.pass_long,
             failed_short=list(source.failed_short),
             failed_long=list(source.failed_long),
             partial_data_warning=source.partial_data_warning,
-            investment_tag=source.investment_tag,
+            investment_tag=horizon_tag,
             is_lender=source.is_lender,
             market_regime_warning=source.market_regime_warning,
         )
-        if decision.passed:
-            decision.signal_tier = (
-                "STRONG_BUY"
-                if decision.score >= 82
-                else "BUY"
-                if decision.score >= 68
-                else "WATCH"
-            )
-            decision.reject_reasons = []
-        else:
-            decision.signal_tier = "REJECTED"
-            decision.reject_reasons = ["JEV_GATEKEEPER_RULES"]
+        decision.fund_grade_label = fundamental_grade_label(
+            record.get("piotroski_f"), record.get("altman_z")
+        )
+        decision.gate_why_reason = gate_why_reason(
+            {**record, "spread_gate_skipped": spread_gate_skipped},
+            config,
+            signal,
+            passed,
+        )
         decisions.append(decision)
     decisions.sort(key=lambda decision: (-decision.score, decision.instrument_key))
     return decisions
@@ -2747,10 +2930,11 @@ def _consume_stage2_future(
         isinstance(item, dict) for item in feature_records
     ):
         state["stage2_feature_records"] = feature_records
-        decisions = _evaluate_stage2_feature_records(
+        decisions = _apply_cached_jev_rules(
             feature_records,
             GatekeeperConfig(**state.get("gatekeeper_config", {})),
             state.get("market_regime"),
+            state.get("scanner_published_at_ist"),
         )
     quotes = (
         state.get("stage1_result", {}).get("quotes", {})
@@ -3102,74 +3286,6 @@ def _consume_visible_stage3_events(state: dict[str, Any]) -> bool:
             changed = True
 
 
-def _start_visible_stage3_enrichment(
-    state: dict[str, Any],
-    visible_tickers: list[str],
-    instruments: list[dict[str, Any]],
-) -> None:
-    if isinstance(state.get("visible_stage3_future"), Future):
-        return
-    decisions = state.get("stage2_decisions")
-    if not isinstance(decisions, dict):
-        return
-    by_symbol = {
-        decision.symbol.strip().upper(): decision
-        for decision in decisions.values()
-        if isinstance(decision, GatekeeperDecision)
-    }
-    cached = state.get("stage3_results")
-    cached = cached if isinstance(cached, dict) else {}
-    requested = []
-    for ticker in visible_tickers:
-        symbol = str(ticker).strip().upper()
-        decision = by_symbol.get(symbol)
-        if (
-            decision is not None
-            and decision.passed
-            and decision.features
-            and decision.instrument_key not in cached
-        ):
-            requested.append(decision)
-    if not requested:
-        return
-    token = _token()
-    if not token:
-        _set_stage(
-            state,
-            3,
-            "refresh_required",
-            "Connect Upstox to enrich the visible scanner page.",
-        )
-        return
-    stage1 = state.get("stage1_result")
-    quotes = (
-        stage1.get("quotes")
-        if isinstance(stage1, dict) and isinstance(stage1.get("quotes"), dict)
-        else {}
-    )
-    state["visible_stage3_symbols"] = {
-        decision.symbol for decision in requested
-    }
-    progress_events: Queue = Queue()
-    state["visible_stage3_progress_events"] = progress_events
-    state["visible_stage3_future"] = _VISIBLE_ENRICHMENT_EXECUTOR.submit(
-        _stage3_batch_worker,
-        requested,
-        instruments,
-        dict(quotes),
-        token,
-        progress_events,
-        set(cached),
-        bulk_cache_lookup=True,
-    )
-    _set_stage(
-        state,
-        3,
-        "running",
-        f"Checking cached enrichment for {len(requested)} visible stock(s).",
-    )
-
-
 def _start_stage3_batch(
     state: dict[str, Any],
     instruments: list[dict[str, Any]],
@@ -3428,48 +3544,27 @@ def _consume_stage3_future(state: dict[str, Any]) -> None:
 
 
 def _stage4_batch_worker(
-    work_items: list[tuple[str, str, Any]],
+    governed_contexts: list[Any],
     api_key: str,
     progress_events: Queue,
-    completed_before_start: int,
-    total: int,
     initial_errors: dict[str, str],
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    results: dict[str, dict[str, Any]] = {}
-    errors = dict(initial_errors)
-    for index, (key, symbol, governed) in enumerate(work_items, start=1):
-        progress_events.put(
-            {
-                "completed": completed_before_start + index - 1,
-                "total": total,
-                "current": symbol,
-            }
+    def report_progress(event: dict[str, Any]) -> None:
+        adjusted = dict(event)
+        adjusted["completed"] = int(adjusted.get("completed") or 0) + len(
+            initial_errors
         )
-        try:
-            result = generate_governed_ai_thesis_cached(
-                governed,
-                api_key=api_key,
-                db_path=STAGE0_DB_PATH,
-            )
-            results[key] = result
-            progress_events.put({"result_key": key, "result": result})
-        except (
-            JevFirewallError,
-            OSError,
-            RuntimeError,
-            sqlite3.Error,
-            TimeoutError,
-            ValueError,
-        ) as error:
-            errors[key] = f"{symbol}: {error}"
-            progress_events.put({"error_key": key, "error": errors[key]})
-        progress_events.put(
-            {
-                "completed": completed_before_start + index,
-                "total": total,
-                "current": symbol,
-            }
-        )
+        adjusted["total"] = int(adjusted.get("total") or 0) + len(initial_errors)
+        progress_events.put(adjusted)
+
+    results, errors = run_batch_ai_thesis_for_passed_stocks(
+        governed_contexts,
+        api_key,
+        chunk_size=30,
+        max_concurrency=3,
+        progress_callback=report_progress,
+    )
+    errors = {**initial_errors, **errors}
     return results, errors
 
 
@@ -3500,12 +3595,17 @@ def _consume_stage4_future(state: dict[str, Any]) -> None:
     if not isinstance(future, Future):
         return
     if not future.done():
+        chunk_label = (
+            f"Analyzing chunk {progress['chunk']}/{progress['chunks']}; "
+            if progress.get("chunk") and progress.get("chunks")
+            else ""
+        )
         _set_stage(
             state,
             4,
             "running",
-            f"Generated theses for {progress.get('completed', 0)} of "
-            f"{progress.get('total', 0)} screened stocks"
+            f"{chunk_label}generated theses for {progress.get('completed', 0)} of "
+            f"{progress.get('total', 0)} passed stocks"
             + (
                 f"; currently processing {progress['current']}."
                 if progress.get("current")
@@ -3538,7 +3638,7 @@ def _consume_stage4_future(state: dict[str, Any]) -> None:
                 state,
                 4,
                 "failure",
-                f"AI thesis failed for all {total} screened stocks. "
+                f"AI thesis failed for all {total} passed stocks. "
                 f"{next(iter(errors.values()))}",
             )
         elif errors:
@@ -3546,7 +3646,7 @@ def _consume_stage4_future(state: dict[str, Any]) -> None:
                 state,
                 4,
                 "refresh_required",
-                f"Generated {len(results)} of {total} screened-stock theses; "
+                f"Generated {len(results)} of {total} passed-stock theses; "
                 f"{len(errors)} failed or lacked required Stage 3 data. "
                 f"{next(iter(errors.values()))}",
             )
@@ -3555,7 +3655,7 @@ def _consume_stage4_future(state: dict[str, Any]) -> None:
                 state,
                 4,
                 "success",
-                f"AI theses generated for all {total} screened stocks.",
+                f"AI theses generated for all {total} passed stocks.",
             )
     state["stage4_future"] = None
     state["stage4_progress_events"] = None
@@ -3567,51 +3667,22 @@ def _start_stage4_batch(
     stage0_snapshot: dict[str, Any] | None,
     quotes: dict[str, Any],
     stage1_fetched_at: Any,
+    *,
+    instrument_keys: set[str] | None = None,
 ) -> None:
-    precheck_started = time.monotonic()
-    precheck_deadline = precheck_started + 3.0
     if isinstance(state.get("stage4_future"), Future):
         _set_stage(state, 4, "running", "AI thesis batch is already running.")
         return
-    screened_candidates = _stage4_screened_candidates(state, instruments, quotes)
+    screened_candidates = _stage4_screened_candidates(
+        state, instruments, quotes, instrument_keys
+    )
     if not screened_candidates:
         _set_stage(state, 4, "refresh_required", "No Stage 2-passed stocks are available.")
         return
-    available_enrichments = state.get("stage3_results")
-    available_enrichments = (
-        available_enrichments if isinstance(available_enrichments, dict) else {}
+    available_enrichment = state.get("stage3_results")
+    available_enrichment = (
+        available_enrichment if isinstance(available_enrichment, dict) else {}
     )
-    selected_symbol = _symbol_base(state.get("selected_symbol"))
-    selected_candidate = next(
-        (
-            candidate
-            for candidate in screened_candidates
-            if selected_symbol
-            and _symbol_base(candidate["symbol"]) == selected_symbol
-        ),
-        None,
-    )
-    selected_enrichment_missing = bool(
-        selected_candidate
-        and not isinstance(
-            available_enrichments.get(selected_candidate["instrument_key"]), dict
-        )
-    )
-    visible_future = state.get("visible_stage3_future")
-    while (
-        selected_candidate is not None
-        and selected_enrichment_missing
-        and isinstance(visible_future, Future)
-        and not visible_future.done()
-        and time.monotonic() < precheck_deadline
-    ):
-        _consume_visible_stage3_events(state)
-        selected_enrichment_missing = not isinstance(
-            available_enrichments.get(selected_candidate["instrument_key"]), dict
-        )
-        if selected_enrichment_missing:
-            time.sleep(min(0.05, max(0.0, precheck_deadline - time.monotonic())))
-    macro = stage0_snapshot.get("macro") if isinstance(stage0_snapshot, dict) else None
     instruments_by_key = {
         str(instrument.get("instrument_key") or instrument.get("key") or "")
         .strip()
@@ -3619,9 +3690,10 @@ def _start_stage4_batch(
         .replace(":", "|"): instrument
         for instrument in instruments
     }
+    macro = stage0_snapshot.get("macro") if isinstance(stage0_snapshot, dict) else None
     decisions = state.get("stage2_decisions", {})
     enrichments = state.get("stage3_results", {})
-    work_items: list[tuple[str, str, Any]] = []
+    work_items: list[Any] = []
     errors: dict[str, str] = {}
     symbols_by_key: dict[str, tuple[str, str]] = {}
     for candidate in screened_candidates:
@@ -3633,15 +3705,13 @@ def _start_stage4_batch(
         {name: value for name, value in candidate.items() if name != "instrument_key"}
         for candidate in screened_candidates
     ]
-    try:
-        fundamentals = get_fundamental_snapshots(
-            [symbol for symbol, _exchange in symbols_by_key.values()]
-        )
-    except (OSError, RuntimeError, sqlite3.Error, TimeoutError, ValueError) as error:
-        _set_stage(state, 4, "failure", _friendly_error(4, error))
-        return
+    fundamentals_by_symbol = state.get("stage2_fundamentals", {})
+    fundamentals_by_symbol = (
+        fundamentals_by_symbol if isinstance(fundamentals_by_symbol, dict) else {}
+    )
     for key, (symbol, exchange) in symbols_by_key.items():
         enrichment = enrichments.get(key) if isinstance(enrichments, dict) else None
+        data_gap_warnings = []
         if not isinstance(enrichment, dict):
             instrument = instruments_by_key.get(key, {})
             enrichment = {
@@ -3655,6 +3725,15 @@ def _start_stage4_batch(
                 "news_and_consensus": {"status": "UNAVAILABLE"},
                 "fetched_at": None,
             }
+        if (
+            not enrichment.get("fetched_at")
+            or not isinstance(enrichment.get("derivatives"), dict)
+            or not isinstance(enrichment.get("news_and_consensus"), dict)
+        ):
+            data_gap_warnings.append(
+                "Stage 3 data is not enriched in DB yet; do not infer options, "
+                "analyst consensus, or recent headlines."
+            )
         instrument = instruments_by_key[key]
         decision = decisions.get(key) if isinstance(decisions, dict) else None
         quote = quotes.get(key) if isinstance(quotes, dict) else None
@@ -3673,14 +3752,17 @@ def _start_stage4_batch(
                 stage1_quote_fetched_at=stage1_fetched_at,
                 stage2_decision=decision,
                 stage3_enrichment=enrichment,
-                fundamentals=fundamentals.get(symbol),
+                fundamentals=fundamentals_by_symbol.get(
+                    symbol, fundamentals_by_symbol.get(_symbol_base(symbol))
+                ),
                 screened_candidates=prompt_candidates,
                 allow_stale_quote=True,
+                data_gap_warnings=data_gap_warnings,
             )
         except (JevFirewallError, OSError, RuntimeError, sqlite3.Error, TimeoutError, ValueError) as error:
             errors[key] = f"{symbol}: {error}"
             continue
-        work_items.append((key, symbol, governed))
+        work_items.append(governed)
     if not work_items:
         _set_stage(
             state,
@@ -3710,15 +3792,13 @@ def _start_stage4_batch(
         work_items,
         api_key,
         progress_events,
-        len(errors),
-        len(screened_candidates),
         errors,
     )
     _set_stage(
         state,
         4,
         "running",
-        f"Generating AI theses for {len(work_items)} screened stocks sequentially.",
+        f"Analyzing {len(work_items)} passed stocks in chunks of up to 30.",
     )
 
 
@@ -3726,6 +3806,7 @@ def _stage4_screened_candidates(
     state: dict[str, Any],
     instruments: list[dict[str, Any]],
     quotes: dict[str, Any],
+    instrument_keys: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     instruments_by_key = {
         str(item.get("instrument_key") or item.get("key") or "")
@@ -3748,6 +3829,8 @@ def _stage4_screened_candidates(
             .upper()
             .replace(":", "|")
         )
+        if instrument_keys is not None and candidate_key not in instrument_keys:
+            continue
         candidate_decision = decisions.get(candidate_key)
         if candidate_decision is None:
             continue
@@ -3788,6 +3871,57 @@ def _stage4_screened_candidates(
             }
         )
     return screened_candidates
+
+
+def _stage4_ranked_shortlist(state: dict[str, Any]) -> list[dict[str, Any]]:
+    results = state.get("stage4_results")
+    rows = state.get("stage2_rows")
+    if not isinstance(results, dict) or not isinstance(rows, list):
+        return []
+    shortlist = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = (
+            str(row.get("Instrument_key") or row.get("instrument_key") or "")
+            .strip()
+            .upper()
+            .replace(":", "|")
+        )
+        result = results.get(key)
+        thesis = result.get("thesis") if isinstance(result, dict) else None
+        if not isinstance(thesis, dict):
+            continue
+        try:
+            confidence = float(thesis.get("confidence_score"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(confidence):
+            continue
+        shortlist.append(
+            {
+                "instrument_key": key,
+                "ticker": str(row.get("Ticker") or thesis.get("symbol") or ""),
+                "horizon": str(thesis.get("time_horizon") or ""),
+                "confidence_score": confidence,
+                "confidence": (
+                    "HIGH"
+                    if confidence >= 0.8
+                    else "MEDIUM"
+                    if confidence >= 0.55
+                    else "LOW"
+                ),
+                "stance": str(thesis.get("stance") or ""),
+                "entry": thesis.get("entry_price"),
+                "stop": thesis.get("stop_loss"),
+                "target": thesis.get("target_price"),
+                "summary": str(thesis.get("executive_thesis") or ""),
+            }
+        )
+    return sorted(
+        shortlist,
+        key=lambda item: (-item["confidence_score"], item["ticker"].casefold()),
+    )
 
 
 def _stage_counts(
@@ -3886,15 +4020,13 @@ def _ist_label(value: Any) -> str:
 
 
 def _stage2_editor_disabled(state: dict[str, Any]) -> bool:
-    return state["statuses"][3] == "running" or state["statuses"][4] == "running"
+    return state["statuses"][4] == "running"
 
 
 def _stage2_editor_help(state: dict[str, Any]) -> str:
-    if state["statuses"][3] == "running":
-        return "JEv rules are locked while Stage 3 enrichment is running."
     if state["statuses"][4] == "running":
         return "JEv rules are locked while Stage 4 AI analysis is running."
-    return "Edit enabled Jev rules and thresholds"
+    return "Edit enabled Jev rules and thresholds; cache hydration continues in the background."
 
 
 def _stage_totals(
@@ -3924,25 +4056,22 @@ def _stage_totals(
 
 def _technical_count_label(
     state: dict[str, Any],
-    screened_count: int,
+    _screened_count: int,
     total: int,
 ) -> str:
-    if total > 0 and screened_count >= total:
-        decisions = state.get("stage2_decisions", {})
-        passed_count = (
-            sum(
-                decision.passed and bool(decision.features)
-                for decision in decisions.values()
-            )
-            if isinstance(decisions, dict)
-            else 0
+    decisions = state.get("stage2_decisions", {})
+    passed_count = (
+        sum(
+            decision.passed and bool(decision.features)
+            for decision in decisions.values()
         )
-        return f"P{passed_count} · R{total - passed_count}"
-    return f"{screened_count}/{total}"
+        if total > 0 and isinstance(decisions, dict)
+        else 0
+    )
+    return f"P{passed_count} / {total}"
 
 
-@st.fragment(run_every="30s")
-def render_equity_pipeline(
+def _render_equity_pipeline(
     *,
     scope: str,
     suggested_symbols: list[str] | None = None,
@@ -3953,7 +4082,10 @@ def render_equity_pipeline(
         _equity_labels,
         build_scan_table_payload,
     )
-    from features.equities.scan_table import show_scan_table
+    from features.equities.scan_table import (
+        _add_instrument_keys_to_cart,
+        show_scan_table,
+    )
 
     prefix = scope.lower().replace(" ", "_")
     stage0_session = st.session_state.get("_stage0_bootstrap")
@@ -4104,13 +4236,18 @@ def render_equity_pipeline(
                     if str(item.get("instrument_key") or item.get("key") or "").strip()
                 )
             )
+            enrichment_cache_candidates = _stage3_cache_join_candidates(instruments)
             scanner_features = _cached_scanner_features(
-                batch_id, "ALL_NSE_BSE", selected_keys
+                batch_id,
+                "ALL_NSE_BSE",
+                selected_keys,
+                enrichment_cache_candidates,
             )
             scanner_snapshot = _scanner_snapshot_from_features(
                 scanner_features,
                 batch_id,
                 scanner_meta.get("published_at"),
+                scanner_meta.get("published_at_ist"),
             )
     elif symbols and not isinstance(scanner_snapshot, dict):
         try:
@@ -4149,6 +4286,7 @@ def render_equity_pipeline(
     if state.get("stage_timestamp_source") != "TURSO":
         state["stage_updated_at"] = [None] * len(_STAGE_NAMES)
         state["stage_timestamp_source"] = "TURSO"
+    state["stage0_snapshot"] = stage0_snapshot
     if isinstance(stage0_snapshot, dict):
         _record_stage_db_timestamp(
             state,
@@ -4211,6 +4349,7 @@ def render_equity_pipeline(
             symbols,
         )
 
+
     enrich_all_portfolio = selected_universe == "Portfolio holdings"
     counts = _stage_counts(state, instruments)
     portfolio_fallbacks = (
@@ -4232,19 +4371,41 @@ def render_equity_pipeline(
             row.get("Recommendation") == "REJECTED"
             for row in portfolio_fallbacks
         )
+    table_key = f"equity-pipeline:{prefix}:{signature}"
+    table_source_rows = _visible_stage2_rows(state, selected_universe)
+    if selected_universe == "Portfolio holdings":
+        table_source_rows += portfolio_fallbacks
+    passed_df = pd.DataFrame.from_records(
+        row for row in table_source_rows if row.get("Passes_filters")
+    )
+    final_filtered_df = _final_filtered_dataframe(table_key, passed_df)
+    active_filtered_keys = {
+        str(key).strip().upper().replace(":", "|")
+        for key in final_filtered_df.get(
+            "Instrument_key", pd.Series(dtype=str)
+        ).tolist()
+        if str(key).strip()
+    }
+    passed_count = len(final_filtered_df)
+    filtered_keys = {
+        str(key).strip().upper().replace(":", "|")
+        for key in final_filtered_df.get(
+            "Instrument_key", pd.Series(dtype=str)
+        ).tolist()
+        if str(key).strip()
+    }
+    enriched_count = sum(
+        key in state.get("stage3_results", {}) for key in filtered_keys
+    )
     totals = _stage_totals(
         len(symbols),
         instruments,
         state,
         enrich_rejected=enrich_all_portfolio,
     )
-    has_stage2_passes = any(
-        decision.passed and bool(decision.features)
-        for decision in state.get("stage2_decisions", {}).values()
-    )
 
     def apply_gatekeeper_change(field: str, widget_key: str) -> None:
-        if state["statuses"][3] == "running" or widget_key not in st.session_state:
+        if state["statuses"][4] == "running" or widget_key not in st.session_state:
             return
         updated = dict(state.get("gatekeeper_config", {}))
         updated[field] = st.session_state[widget_key]
@@ -4261,6 +4422,7 @@ def render_equity_pipeline(
                 feature_records,
                 validated,
                 state.get("market_regime"),
+                state.get("scanner_published_at_ist"),
             )
             state["stage2_decisions"] = {
                 decision.instrument_key: decision for decision in decisions
@@ -4577,30 +4739,39 @@ def render_equity_pipeline(
                     f"{escape(_stage_updated_label(state, index))}</div>",
                     unsafe_allow_html=True,
                 )
-                if (
-                    index == 2
-                    and counts[index] >= totals[index]
-                ):
+                if index == 2:
                     count_label = _technical_count_label(
                         state,
                         counts[index],
                         totals[index],
                     )
+                elif index == 3:
+                    count_label = f"{enriched_count}/{passed_count}"
                 else:
                     count_label = f"{counts[index]}/{totals[index]}"
+                button_label = (
+                    f"AI Thesis ({passed_count})"
+                    if index == 4
+                    else f"{stage_name}   `{count_label}`"
+                )
                 clicks.append(
                     st.button(
-                        f"{stage_name}   `{count_label}`",
+                        button_label,
                         key=f"equity_pipeline_{prefix}_stage_{index}",
                         type="secondary",
                         icon=stage_icons[index],
-                        help=_STAGE_DESCRIPTIONS[index],
+                        help=(
+                            f"Run Stage 4 Gemini AI analysis on all {passed_count} "
+                            "passed stocks to rank high-confidence picks for cart checkout."
+                            if index == 4
+                            else _STAGE_DESCRIPTIONS[index]
+                        ),
                         disabled=(
                             index < 4
                             or status == "running"
-                            or (index == 4                             and not has_stage2_passes)
+                            or (index == 4 and passed_count == 0)
                         ),
-                        width="stretch",
+                        use_container_width=True,
                     )
                 )
                 if index == 2:
@@ -4718,7 +4889,6 @@ def render_equity_pipeline(
                                             on_change=update_gatekeeper_setting,
                                             args=(enabled_field, enabled_key),
                                             help=description,
-                                            disabled=state["statuses"][3] == "running",
                                         )
                                     with control_columns[2]:
                                         st.number_input(
@@ -4730,10 +4900,7 @@ def render_equity_pipeline(
                                             step=1 if integer_field else 0.1,
                                             label_visibility="collapsed",
                                             help=description,
-                                            disabled=(
-                                                not st.session_state[enabled_key]
-                                                or state["statuses"][3] == "running"
-                                            ),
+                                            disabled=not st.session_state[enabled_key],
                                         )
                         history_key = f"{prefix}_jev_v2_min_history_bars"
                         if history_key not in st.session_state:
@@ -4776,7 +4943,6 @@ def render_equity_pipeline(
                                         "technical calculations; this is not a Jev "
                                         "rejection rule."
                                     ),
-                                    disabled=state["statuses"][3] == "running",
                                 )
                         st.divider()
                         st.markdown("**Automatic investment classification**")
@@ -4821,12 +4987,7 @@ def render_equity_pipeline(
         and isinstance(stage1_result.get("quotes"), dict)
         else {}
     )
-    try:
-        stage0_snapshot = read_stage0_cache()
-    except sqlite3.Error:
-        stage0_snapshot = None
     _consume_stage4_future(state)
-    _consume_visible_stage3_future(state)
     if clicks[4]:
         stage1_fetched_at = (
             stage1_result.get("fetched_at")
@@ -4834,23 +4995,16 @@ def render_equity_pipeline(
             else None
         )
         _start_stage4_batch(
-            state, instruments, stage0_snapshot, quotes, stage1_fetched_at
+            state,
+            instruments,
+            state.get("stage0_snapshot"),
+            quotes,
+            stage1_fetched_at,
+            instrument_keys=active_filtered_keys,
         )
         _consume_stage4_future(state)
 
     market_regime = _nifty_market_regime(stage0_snapshot)
-    if symbols and instruments:
-        _advance_automatic_stages(
-            state,
-            symbols,
-            instruments,
-            market_regime,
-            enrich_rejected=enrich_all_portfolio,
-        )
-
-    if symbols:
-        _advance_automatic_stage4(state, instruments, stage0_snapshot)
-
     if not isinstance(scanner_meta, dict):
         st.info(
             "The producer has not published an equity scanner snapshot yet. "
@@ -4873,21 +5027,6 @@ def render_equity_pipeline(
             )
     else:
         st.info("Select a stock universe to load its cached scanner results.")
-    if any(
-        isinstance(state.get(key), Future)
-        for key in (
-            "stage0_future",
-            "stage1_future",
-            "stage2_future",
-            "stage2_fundamentals_future",
-            "history_future",
-            "stage3_future",
-            "stage4_future",
-            "visible_stage3_future",
-        )
-    ):
-        _poll_pipeline_updates(prefix, signature)
-
     for index, message in enumerate(state["messages"]):
         if message:
             if state["statuses"][index] == "failure":
@@ -4906,22 +5045,37 @@ def render_equity_pipeline(
     if (
         symbols
         and state.get("stage2_attempted")
-        and not state.get("stage2_rows")
+        and passed_df.empty
         and GatekeeperConfig(**state.get("gatekeeper_config", {})).enable_max_spread_pct
     ):
         feature_records = state.get("stage2_feature_records")
         if isinstance(feature_records, list) and feature_records:
             missing_spreads = _unusable_spread_count(feature_records)
             if missing_spreads:
-                st.warning(
-                    "No stocks passed the current Jev rules. "
-                    f"{missing_spreads}/{len(feature_records)} selected listings "
-                    "have no valid bid/ask spread in this snapshot, so the enabled "
-                    "max-spread rule cannot verify them. The current snapshot is "
-                    "unchanged until an intraday Stage 1 refresh publishes fresh "
-                    "market depth; you can also turn off the max-spread rule to "
-                    "evaluate the other enabled thresholds."
-                )
+                if not should_skip_off_market_spread_gate(
+                    pd.DataFrame.from_records(feature_records),
+                    state.get("scanner_published_at_ist"),
+                ):
+                    st.warning(
+                        "No stocks passed the current Jev rules. "
+                        f"{missing_spreads}/{len(feature_records)} selected listings "
+                        "have no valid bid/ask spread in this snapshot, so the enabled "
+                        "max-spread rule cannot verify them."
+                    )
+    feature_records = state.get("stage2_feature_records")
+    if (
+        isinstance(feature_records, list)
+        and feature_records
+        and GatekeeperConfig(**state.get("gatekeeper_config", {})).enable_max_spread_pct
+        and should_skip_off_market_spread_gate(
+            pd.DataFrame.from_records(feature_records),
+            state.get("scanner_published_at_ist"),
+        )
+    ):
+        st.info(
+            "Max bid-ask spread auto-skipped "
+            "(no live market depth in off-market snapshot)"
+        )
 
     if symbols:
         nifty_price = market_regime["nifty_price"]
@@ -4949,49 +5103,111 @@ def render_equity_pipeline(
     )
     payload, config = build_scan_table_payload(rows, labels)
     config["columns"] = [
-        ["stock", "Stock", 0],
-        ["investment_tag", "Investment horizon", 0],
-        ["ai_confidence", "AI confidence", 1],
-        ["signal", "Signal", 0],
-        ["price", "Price", 1],
-        ["chg", "Day change", 1],
-        ["m1", "1 month", 1],
+        ["stock", "STOCK", 0],
+        ["signal", "VERDICT", 0],
+        ["investment_tag", "HORIZON", 0],
+        ["strength", "TECH SCORE", 0],
+        ["fund_grade", "FUND. GRADE", 0],
+        ["price", "PRICE", 1],
+        ["chg", "1D %", 1],
+        ["m1", "1M %", 1],
+        ["vol", "REL VOL", 1],
         ["rsi", "RSI 14", 1],
-        ["vol", "Volume", 1],
-        ["strength", "Strength", 0],
+        ["gate_why", "GATE WHY", 0],
+        ["ai_confidence", "AI THESIS", 1],
     ]
-    config["defaultSort"] = {"key": "ai_confidence", "dir": -1}
+    config["defaultSort"] = {"key": "signal", "dir": -1}
     config["showFilters"] = False
     config["showColumnFilters"] = True
+    config["showPresets"] = True
     config["showCart"] = False
-    config["tableKey"] = f"equity-pipeline:{prefix}:{signature}"
-    table_key = config["tableKey"]
+    config["pageSize"] = 10
+    config["tableKey"] = table_key
 
-    def enrich_visible_table_page() -> None:
-        component_state = st.session_state.get(table_key)
-        raw_visible = (
-            component_state.get("visible_rows")
-            if isinstance(component_state, dict)
-            else None
+    shortlist = _stage4_ranked_shortlist(state)
+    shortlist = [
+        item
+        for item in shortlist
+        if str(item.get("instrument_key") or "")
+        .strip()
+        .upper()
+        .replace(":", "|")
+        in active_filtered_keys
+    ]
+    if shortlist:
+        st.subheader("AI Recommended Picks")
+        shortlist_display = [
+            {
+                "Ticker": item["ticker"],
+                "Horizon": item["horizon"],
+                "Confidence": f"{item['confidence']} · {item['confidence_score']:.0%}",
+                "Signal": item["stance"],
+                "Entry": item["entry"],
+                "Stop": item["stop"],
+                "Target": item["target"],
+                "Thesis": item["summary"],
+            }
+            for item in shortlist
+        ]
+        st.dataframe(
+            shortlist_display,
+            hide_index=True,
+            use_container_width=True,
         )
-        if isinstance(raw_visible, str):
-            try:
-                visible_tickers = json.loads(raw_visible)
-            except json.JSONDecodeError:
-                return
-        else:
-            visible_tickers = raw_visible
-        if not isinstance(visible_tickers, list):
-            return
-        _start_visible_stage3_enrichment(
-            state,
-            [str(ticker) for ticker in visible_tickers[:50]],
-            instruments,
+        ticker_to_key = {
+            item["ticker"]: item["instrument_key"] for item in shortlist
+        }
+        selected_tickers = st.multiselect(
+            "Select shortlist stocks to add to your cart",
+            options=list(ticker_to_key),
+            key=f"equity_pipeline_{prefix}_ai_cart_selection",
         )
+        high_confidence = [
+            item
+            for item in shortlist
+            if item["confidence"] == "HIGH"
+            and item["stance"] in {"BUY", "STRONG_BUY"}
+        ]
+        action_columns = st.columns(2)
+        with action_columns[0]:
+            if st.button(
+                "Add Selected Picks to Cart",
+                key=f"equity_pipeline_{prefix}_ai_add_selected",
+                disabled=not selected_tickers,
+            ):
+                selected_keys = {
+                    ticker_to_key[ticker]
+                    for ticker in selected_tickers
+                    if ticker in ticker_to_key
+                }
+                added, skipped = _add_instrument_keys_to_cart(
+                    payload, selected_keys, config
+                )
+                st.success(f"Added {added} pick(s) to the checkout cart; {skipped} already present.")
+        with action_columns[1]:
+            if st.button(
+                f"Add High-Confidence Picks to Cart ({len(high_confidence)})",
+                key=f"equity_pipeline_{prefix}_ai_add_high_confidence",
+                disabled=not high_confidence,
+            ):
+                high_keys = {item["instrument_key"] for item in high_confidence}
+                added, skipped = _add_instrument_keys_to_cart(
+                    payload, high_keys, config
+                )
+                st.success(f"Added {added} high-confidence pick(s) to the checkout cart; {skipped} already present.")
 
     show_scan_table(
         payload,
         config,
         on_select_stock=lambda: _on_table_select(table_key, state),
-        on_visible_rows=enrich_visible_table_page,
+        on_visible_rows=lambda: None,
     )
+
+
+def render_equity_pipeline(
+    *,
+    scope: str,
+    suggested_symbols: list[str] | None = None,
+) -> None:
+    """Render the scanner without a recurring timer-driven rerun."""
+    _render_equity_pipeline(scope=scope, suggested_symbols=suggested_symbols)

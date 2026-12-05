@@ -71,14 +71,15 @@ returns the batch to `PENDING` and pauses the worker for 60 seconds. Set
 Completed fundamentals are eligible for refresh after seven days.
 
 Configure `TURSO_PRIMARY_DB_URL` and `TURSO_AUTH_TOKEN` in the project-root
-`.env` to enable shared Turso storage. The stage tables are named
-`equity_universe`, `equity_live_pulse`, `equity_technical_screen`, and
-`equity_stock_enrichment`. Operational data uses separate business tables:
-`equity_fundamentals`, `daily_equity_history`, `equity_pipeline_leases`, and
-`equity_ai_theses`. Tables are created on demand, reads respect freshness
-windows, and writes upsert silently; database failures are logged without
-interrupting live processing. No pipeline data is persisted in a local SQLite
-file; without Turso configuration, fallback is process memory only.
+`.env` to enable shared Turso storage. The application uses nine Turso tables:
+`equity_universe`, `equity_pipeline_leases`, `equity_fundamentals`,
+`daily_equity_history`, `equity_stock_enrichment`, `equity_ai_theses`,
+`pipeline_jobs`, `equity_scanner_meta`, and `equity_scanner_features`.
+Scanner publications store their active batch pointer and feature rows in the
+last two tables. Tables are created on demand, reads respect freshness windows,
+and database failures are logged without interrupting live processing. No
+pipeline data is persisted in a local SQLite file; without Turso configuration,
+fallback is process memory only.
 Timestamp values remain in their existing columns and are stored as readable
 IST ISO date-times (for example, `2026-11-28 19:33:08.609+05:30`). Existing
 epoch values are converted when each cache table is initialized; Python cache
@@ -175,29 +176,34 @@ listings are not dropped from the scanner snapshot. Missing quotes, history,
 fundamentals, and F&O eligibility remain unknown. Known non-F&O listings are
 tagged in Stage 0 and skip future option-chain requests. Visible table pages
 load any missing Stage 3 context asynchronously, prioritizing the current
-page. The table continues to show rejected or incomplete listings with their
+page. Browser-side sorting and Jev filtering operate on the full snapshot;
+the first 50 visible rows hydrate from Turso first, then remaining filtered
+rows are cache-only hydrated in 250-listing chunks without blocking filters or
+pagination. Only visible cache misses can trigger live Stage 3 providers. The
+table continues to show rejected or incomplete listings with their
 missing data explicit. Expanding a stock row shows its information in category panels:
 company/listing, live quote, all 22 technical indicators with explanations,
 Jev rules and decision, investment classification, fundamentals, options,
 analyst outlook, news, market
 context, and any generated AI thesis. Details stay inside the expanded stock
 row rather than appearing as a separate page section.
-The first four stage controls are progress indicators; the Stage 4 AI thesis is
-the only manual stage action, uses its Turso cache, and generates a thesis for
-every Stage 2-passed stock with available Stage 3 context, sequentially in the
-background. Each compact prompt includes the full Stage 2-passed candidate list
-for comparison.
-Generated confidence scores appear immediately after ticker and assessed rows
-sort highest-confidence first. Automatic work is keyed to the selected universe
-and is not restarted on ordinary Streamlit reruns.
+The first four stage controls are progress indicators. The Stage 4 toolbar
+action explicitly runs AI theses for every Stage 2-passed stock, confirms
+universes above 250 stocks, reuses the 15-minute Turso cache, and evaluates
+uncached stocks in chunks of up to 30 with at most three concurrent Gemini
+requests. Each compact prompt includes the full passed candidate list for
+comparison. Results form a confidence-ranked shortlist with entry/stop/target
+levels and thesis summaries; selected or high-confidence BUY picks can be added
+directly to the checkout cart. Automatic pipeline work is keyed to the
+selected universe and is not restarted on ordinary Streamlit reruns.
 
 The Modal function `refresh_equity_scanner` runs on weekdays at 6:00 PM IST.
 Deploy it with `uv sync --extra modal-worker` and
 `modal deploy src/services/equity_pipeline_modal.py`. Create the Modal secret
 `equity-pipeline-secrets` with `TURSO_PRIMARY_DB_URL`, `TURSO_AUTH_TOKEN`, and
 `UPSTOX_ANALYTICS_TOKEN`. The GitHub Actions daily workflow remains available
-as a manual fallback. Stage 4 AI thesis generation remains an explicit app
-action and performs a three-second cache-only Stage 3 readiness precheck.
+as a manual fallback. Stage 4 AI thesis generation remains an explicit app action and hydrates
+targeted Stage 3 cache entries for all passed stocks before building contexts.
 
 Scanner batches are staged in Turso before one atomic active-batch pointer
 switch; readers never see a partially written batch. The current and previous
@@ -270,10 +276,13 @@ retried explicitly.
 
 ## Stage 3 filtered-stock enrichment
 
-Stage 3 automatically enriches every stock that passed Stage 2 after the
-technical screen finishes. It uses ten concurrent stocks for independent
-provider work, while Upstox options calls are globally paced at no more than
-two requests per second within this process. HTTP 429 and 5xx responses receive
+The scheduled producer prepares Stage 3 context, while the interactive scanner
+first reads cache entries for its visible 50-row page and only sends missing
+visible rows to external providers. Remaining filtered rows are read from
+Turso only, in chunks of at most 250 keys. Portfolio enrichment retains its
+full selected-holdings workflow. Provider work uses ten concurrent stocks for
+independent calls, while Upstox options requests are paced at no more than two
+per second within this process. HTTP 429 and 5xx responses receive
 bounded retries; `Retry-After` is honored for waits of up to ten seconds, and
 longer server-directed waits are surfaced with the endpoint and retry time.
 Rate-limited cache entries expire after the provider's retry interval (minimum
@@ -307,13 +316,13 @@ for confidence bounds and directional entry/stop/target geometry. Gemini uses
 the `google-genai` SDK with `gemini-3.8-flash` by default; configure
 `GEMINI_API_KEY` in the project-root `.env` or environment.
 
-The scanner's Stage 4 button runs only after a Stage 2-passed result-table row
-has been selected and its Stage 3 enrichment is ready. No model call occurs
-automatically. The action reuses the Stage 1 quote and Stage 2 decision
-snapshots from the current selected-universe pipeline state. A valid but stale
-quote does not block the manual action; its age is disclosed to the model and
-included in the returned data-gap warnings. Missing/invalid quotes, circuit
-locks, or a failed Stage 2 decision still block the call.
+The scanner's Stage 4 action runs on all Stage 2-passed stocks from the toolbar;
+no model call occurs automatically. It hydrates cached Stage 3 context and
+reuses the Stage 1 quote and Stage 2 decision snapshots from the current
+selected-universe pipeline state. A valid but stale quote does not block the
+manual action; its age is disclosed to the model and included in returned
+data-gap warnings. Missing/invalid quotes, circuit locks, or a failed Stage 2
+decision still block an individual thesis.
 The Stage 4 cache keys the full governed context, model, and a one-way
 API-key fingerprint in the shared technical-screen cache; its default
 15-minute TTL and Turso lease prevent

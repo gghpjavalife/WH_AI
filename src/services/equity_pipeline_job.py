@@ -27,7 +27,6 @@ from services.stage0_bootstrap import (
 from services.stage0_bootstrap import get_fundamental_snapshots
 from services.stage0_history_sync import HistorySyncError, sync_daily_history_sync
 from services.stage1_live_pulse import (
-    _cache_key as stage1_cache_key,
     get_stage1_pulse_cached,
 )
 from services.stage2_feature_gatekeeper import GatekeeperConfig
@@ -35,8 +34,8 @@ from services.stage3_lazy_enrichment import _cache_key as stage3_cache_key
 from services.stage_cache import (
     acquire_pipeline_job,
     finish_pipeline_job,
-    read_equity_scanner_snapshot,
     read_stage_cache,
+    read_equity_scanner_snapshot,
     publish_equity_scanner_snapshot,
 )
 
@@ -99,9 +98,6 @@ def _stage1(
         session_state={},
         force_refresh=True,
     )
-    cache_key, _ = stage1_cache_key(instrument_keys)
-    if read_stage_cache("live_pulse", cache_key) is None:
-        raise RuntimeError("Stage 1 quotes were not persisted to Turso.")
     quotes = pulse.get("quotes")
     if not isinstance(quotes, dict):
         raise RuntimeError("Stage 1 returned an invalid quote snapshot.")

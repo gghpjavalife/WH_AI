@@ -60,6 +60,12 @@ class ScannerStockContextTests(unittest.TestCase):
                 "Recommendation": "HOLD",
                 "AI_confidence": 87.5,
                 "Investment_tag": "SHORT + LONG",
+                "Exchange": "NSE",
+                "Is_FNO": 1,
+                "Fund_grade": "F7 • Z4.2",
+                "Piotroski_F": 7,
+                "Altman_Z": 4.2,
+                "Gate_why": "All Gates Passed",
             }],
             {"PGIL": "PGIL · Pearl Global Industries Limited (NSE)"},
         )
@@ -69,14 +75,22 @@ class ScannerStockContextTests(unittest.TestCase):
         explicit, _ = build_scan_table_payload(
             [{"Ticker": "CUSTOM", "Recommendation": "HOLD", "currency": "usd"}], {}
         )
-        self.assertEqual(listed[0]["displayTicker"], "PGIL.NS")
+        self.assertEqual(listed[0]["displayTicker"], "PGIL")
+        self.assertEqual(listed[0]["stockTicker"], "PGIL")
+        self.assertEqual(listed[0]["cartTicker"], "PGIL.NS")
+        self.assertEqual(listed[0]["exchange"], "NSE")
+        self.assertTrue(listed[0]["is_fno"])
         self.assertEqual(
             listed[0]["label"],
             "PGIL · Pearl Global Industries Limited (NSE)",
         )
         self.assertEqual(listed[0]["currency"], "INR")
         self.assertEqual(listed[0]["ai_confidence"], 87.5)
+        self.assertEqual(listed[0]["ai_tier"], "HIGH")
         self.assertEqual(listed[0]["investment_tag"], "SHORT + LONG")
+        self.assertEqual(listed[0]["fund_grade"], "F7 • Z4.2")
+        self.assertEqual(listed[0]["fund_tone"], "pos")
+        self.assertEqual(listed[0]["gate_why"], "All Gates Passed")
         self.assertIsNone(unknown[0]["currency"])
         self.assertEqual(explicit[0]["currency"], "USD")
 

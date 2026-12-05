@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, time as datetime_time
 import sqlite3
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -329,8 +329,7 @@ def render_home_dashboard(
     return metrics
 
 
-@st.fragment(run_every="60s")
-def _render_home_summary(
+def _render_home_summary_content(
     balance: float,
     equity_holdings: pd.DataFrame,
     trading_positions: pd.DataFrame,
@@ -344,8 +343,7 @@ def _render_home_summary(
     )
 
 
-@st.fragment(run_every="30s")
-def _render_home_holdings(
+def _render_home_holdings_content(
     equity_holdings: pd.DataFrame,
     trading_positions: pd.DataFrame,
     mutual_funds: pd.DataFrame,
@@ -359,7 +357,11 @@ def _render_home_holdings(
         trading_positions,
         mutual_funds,
     )
-    sync_home_holdings_scanner_cache(equity_holdings, trading_positions)
+    if (
+        st.session_state.get("token")
+        and st.session_state.get("broker_state")
+    ):
+        sync_home_holdings_scanner_cache(equity_holdings, trading_positions)
     scanner_features = st.session_state.get("home_scanner_features", {})
     scanner_features = scanner_features if isinstance(scanner_features, dict) else {}
     scanner_market_data_at = st.session_state.get("home_scanner_market_data_at")
@@ -498,6 +500,65 @@ def _render_home_holdings(
                 "Options and futures are not separately classified by the "
                 "connected broker yet."
             )
+
+
+def _home_fragment_interval(
+    now: datetime | None = None,
+    interval: str = "30s",
+) -> str | None:
+    if not st.session_state.get("token") or not st.session_state.get("broker_state"):
+        return None
+    current = now or datetime.now(_IST)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=_IST)
+    else:
+        current = current.astimezone(_IST)
+    if current.weekday() >= 5:
+        return None
+    market_time = current.time().replace(tzinfo=None)
+    if not datetime_time(9, 15) <= market_time <= datetime_time(15, 30):
+        return None
+    return interval
+
+
+def _render_home_fragment(
+    function: Callable[..., None],
+    interval: str,
+    *args: Any,
+) -> None:
+    st.fragment(run_every=_home_fragment_interval(interval=interval))(function)(
+        *args
+    )
+
+
+def _render_home_summary(
+    balance: float,
+    equity_holdings: pd.DataFrame,
+    trading_positions: pd.DataFrame,
+    mutual_funds: pd.DataFrame,
+) -> None:
+    _render_home_fragment(
+        _render_home_summary_content,
+        "60s",
+        balance,
+        equity_holdings,
+        trading_positions,
+        mutual_funds,
+    )
+
+
+def _render_home_holdings(
+    equity_holdings: pd.DataFrame,
+    trading_positions: pd.DataFrame,
+    mutual_funds: pd.DataFrame,
+) -> None:
+    _render_home_fragment(
+        _render_home_holdings_content,
+        "30s",
+        equity_holdings,
+        trading_positions,
+        mutual_funds,
+    )
 
 
 def sync_home_holdings_scanner_cache(

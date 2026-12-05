@@ -8,16 +8,18 @@ from services import stage3_lazy_enrichment as stage3
 from services.stage2_feature_gatekeeper import run_stage2_batch
 
 
-def test_snapshot_rows_are_written_before_atomic_active_pointer_and_retained(
-    monkeypatch,
-):
+def test_snapshot_adapter_publishes_features_before_advancing_meta(monkeypatch):
     calls = []
     monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: True)
-    monkeypatch.setattr(stage_cache, "_ensure_auxiliary_table", lambda _name: None)
     monkeypatch.setattr(
         stage_cache,
         "execute_turso_query",
-        lambda sql, arguments=(): calls.append((sql, arguments)) or [],
+        lambda sql, arguments=(): calls.append((sql, arguments))
+        or (
+            [{"row_count": 1}]
+            if "SELECT COUNT(*) AS row_count" in sql
+            else []
+        ),
     )
 
     published = stage_cache.publish_equity_scanner_snapshot(
@@ -27,55 +29,60 @@ def test_snapshot_rows_are_written_before_atomic_active_pointer_and_retained(
                 "instrument_key": "NSE_EQ|ABC",
                 "symbol": "ABC",
                 "exchange": "NSE",
-                "payload": {"Price": None, "is_fno": None},
+                "payload": {
+                    "Price": None,
+                    "is_fno": None,
+                    "features": {"return_1m_pct": 8.75},
+                },
             }
         ],
         1_798_000_000.0,
     )
 
     assert published
-    active_pointer = next(
+    meta_pointer = next(
         index
         for index, (sql, _arguments) in enumerate(calls)
-        if "INSERT INTO equity_scanner_active" in sql
+        if "INSERT INTO equity_scanner_meta" in sql
     )
-    row_insert = next(
+    feature_insert = next(
         index
         for index, (sql, _arguments) in enumerate(calls)
-        if "json_each(?)" in sql
+        if "INSERT INTO equity_scanner_features(" in sql and "json_each(?)" in sql
     )
-    assert row_insert < active_pointer
-    assert any("LIMIT 2" in sql for sql, _arguments in calls)
-    encoded_rows = calls[row_insert][1][1]
-    assert json.loads(encoded_rows)[0]["payload"] == {
-        "Price": None,
-        "is_fno": None,
-    }
+    assert feature_insert < meta_pointer
+    encoded_rows = calls[feature_insert][1][0]
+    feature_row = json.loads(encoded_rows)[0]
+    assert feature_row["return_1m_pct"] == 8.75
+    assert json.loads(feature_row["row_payload_json"])["features"][
+        "return_1m_pct"
+    ] == 8.75
 
 
-def test_snapshot_reader_returns_epoch_timestamps_and_unknown_values(monkeypatch):
-    monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: True)
-    monkeypatch.setattr(stage_cache, "_ensure_auxiliary_table", lambda _name: None)
-
-    def query(sql, _arguments=()):
-        if "FROM equity_scanner_active" in sql:
-            return [
-                {
-                    "batch_id": "batch-1",
-                    "published_at": "2026-10-05 10:30:00.000+05:30",
-                    "row_count": 1,
-                }
-            ]
-        return [
+def test_snapshot_reader_adapts_the_active_feature_batch(monkeypatch):
+    monkeypatch.setattr(
+        stage_cache,
+        "read_equity_scanner_meta",
+        lambda _universe: {
+            "active_batch_id": "batch-1",
+            "published_at": datetime(
+                2026, 10, 5, 5, 0, tzinfo=timezone.utc
+            ).timestamp(),
+            "total_symbols": 1,
+        },
+    )
+    monkeypatch.setattr(
+        stage_cache,
+        "read_equity_scanner_features",
+        lambda *_args, **_kwargs: [
             {
                 "instrument_key": "NSE_EQ|ABC",
-                "symbol": "ABC",
+                "ticker": "ABC",
                 "exchange": "NSE",
-                "payload_json": '{"Price":null,"is_fno":null}',
+                "row_payload": {"quote": {"Price": None}, "is_fno": None},
             }
-        ]
-
-    monkeypatch.setattr(stage_cache, "execute_turso_query", query)
+        ],
+    )
 
     snapshot = stage_cache.read_equity_scanner_snapshot()
 
@@ -84,47 +91,36 @@ def test_snapshot_reader_returns_epoch_timestamps_and_unknown_values(monkeypatch
     assert snapshot["published_at"] == datetime(
         2026, 10, 5, 5, 0, tzinfo=timezone.utc
     ).timestamp()
-    assert snapshot["rows"][0]["payload"] == {"Price": None, "is_fno": None}
+    assert snapshot["rows"][0]["payload"]["quote"] == {"Price": None}
+    assert snapshot["rows"][0]["payload"]["is_fno"] is None
 
 
-def test_snapshot_reader_falls_back_when_active_batch_is_incomplete(monkeypatch):
-    monkeypatch.setattr(stage_cache, "turso_is_configured", lambda: True)
-    monkeypatch.setattr(stage_cache, "_ensure_auxiliary_table", lambda _name: None)
-
-    def query(sql, _arguments=()):
-        if "FROM equity_scanner_active" in sql:
-            return [
-                {
-                    "batch_id": "batch-incomplete",
-                    "published_at": "2026-10-06 10:30:00.000+05:30",
-                    "row_count": 2,
-                }
-            ]
-        if "FROM equity_scanner_batches" in sql:
-            return [
-                {
-                    "batch_id": "batch-previous",
-                    "created_at": "2026-10-05 10:30:00.000+05:30",
-                    "row_count": 1,
-                }
-            ]
-        return [
+def test_snapshot_reader_rejects_an_incomplete_active_feature_batch(monkeypatch):
+    monkeypatch.setattr(
+        stage_cache,
+        "read_equity_scanner_meta",
+        lambda _universe: {
+            "active_batch_id": "batch-incomplete",
+            "published_at": 1_798_000_000.0,
+            "total_symbols": 2,
+        },
+    )
+    monkeypatch.setattr(
+        stage_cache,
+        "read_equity_scanner_features",
+        lambda *_args, **_kwargs: [
             {
                 "instrument_key": "NSE_EQ|ABC",
-                "symbol": "ABC",
+                "ticker": "ABC",
                 "exchange": "NSE",
-                "payload_json": '{"Price":120}',
+                "row_payload": {"quote": {"last_price": 120}},
             }
-        ]
-
-    monkeypatch.setattr(stage_cache, "execute_turso_query", query)
+        ],
+    )
 
     snapshot = stage_cache.read_equity_scanner_snapshot()
 
-    assert snapshot is not None
-    assert snapshot["batch_id"] == "batch-previous"
-    assert snapshot["row_count"] == 1
-    assert len(snapshot["rows"]) == 1
+    assert snapshot is None
 
 
 def test_known_non_fno_listing_skips_the_options_request(monkeypatch):
