@@ -99,6 +99,8 @@ def test_pipeline_controls_and_results_table_render_before_data_is_loaded():
     assert any("not a Jev rejection rule" in item for item in info_labels)
     assert app.session_state["equities_jev_v3_enabled_min_last_price"] is False
     assert app.session_state["equities_jev_v5_enabled_min_last_price"] is True
+    assert app.session_state["scanner_persisted_jev_config"]["enable_min_last_price"]
+    assert app.session_state["equities_scanner_state"]["ai_thesis_results"] == {}
     assert all("`" in label for label in stage_labels)
     assert not app.slider
     show_table.assert_called_once()
@@ -108,6 +110,94 @@ def test_pipeline_controls_and_results_table_render_before_data_is_loaded():
     assert config["pageSize"] == 10
     assert callable(show_table.call_args.kwargs.get("on_visible_rows"))
     assert show_table.call_args.kwargs.get("on_filtered_rows") is None
+
+
+def test_scanner_controls_hydrate_from_non_widget_session_state():
+    from services.stage2_feature_gatekeeper import GatekeeperConfig
+
+    app = AppTest.from_string(_APP)
+    persisted_jev = {
+        name: getattr(GatekeeperConfig(), name)
+        for name in GatekeeperConfig.__dataclass_fields__
+    }
+    persisted_jev["min_last_price"] = 55.0
+    persisted_jev["enable_min_last_price"] = False
+    persisted_table = {
+        "f": {"q": "ABC"},
+        "ranges": {"price": {"min": "100", "max": ""}},
+        "extra": {},
+        "key": "price",
+        "dir": 1,
+        "page": 3,
+        "size": 25,
+        "preset": "ready-ai",
+        "selectedKeys": ["NSE_EQ|ABC"],
+    }
+    app.session_state["scanner_persisted_universe"] = "Select stocks to scan"
+    app.session_state["scanner_persisted_jev_config"] = persisted_jev
+    app.session_state["scanner_persisted_table_state"] = persisted_table
+    with (
+        patch.object(pipeline, "read_equity_scanner_meta", return_value=None),
+        patch.object(
+            pipeline,
+            "read_stage0_cache",
+            return_value={"universe": _UNIVERSE, "macro": {}, "updated_at": 1},
+        ),
+        patch("features.equities.scan_table.show_scan_table") as show_table,
+        patch.object(pipeline._PIPELINE_EXECUTOR, "submit", return_value=Future()),
+    ):
+        app.run(timeout=10)
+
+    assert not app.exception
+    assert app.session_state["equities_jev_v2_min_last_price"] == 55.0
+    assert app.session_state["equities_jev_v5_enabled_min_last_price"] is False
+    assert app.session_state["scanner_persisted_jev_config"] == persisted_jev
+    config = show_table.call_args.args[1]
+    assert config["persistedState"] == persisted_table
+    assert config["pageSize"] == 25
+    assert callable(show_table.call_args.kwargs["on_refresh"])
+
+
+def test_loaded_scanner_dataframe_is_reused_until_published_batch_changes():
+    first = pd.DataFrame(
+        [
+            {
+                "instrument_key": "NSE_EQ|ABC",
+                "row_payload": {
+                    "enrichment": {"news_summary": "embedded"},
+                },
+            }
+        ]
+    )
+    store = {}
+    with patch.object(pipeline, "_cached_scanner_features", return_value=first) as load:
+        initial = pipeline._session_scanner_features(
+            "batch-1",
+            "ALL_NSE_BSE",
+            ("NSE_EQ|ABC",),
+            {"published_at_ist": "published-1"},
+            store,
+        )
+        revisited = pipeline._session_scanner_features(
+            "batch-1",
+            "ALL_NSE_BSE",
+            ("NSE_EQ|ABC",),
+            {"published_at_ist": "published-1"},
+            store,
+        )
+        pipeline._session_scanner_features(
+            "batch-2",
+            "ALL_NSE_BSE",
+            ("NSE_EQ|ABC",),
+            {"published_at_ist": "published-2"},
+            store,
+        )
+
+    assert load.call_count == 2
+    assert initial.equals(revisited)
+    assert initial is not revisited
+    assert store["active_batch_id"] == "batch-2"
+    assert store["enrichment_map"]["NSE_EQ|ABC"]["news_summary"] == "embedded"
 
 
 def test_scanner_polling_is_limited_to_market_hours_and_has_no_three_second_fragment():
@@ -325,6 +415,7 @@ def test_scanner_load_consumes_turso_snapshot_without_bootstrap_or_live_quotes()
         ["price", "PRICE", 1],
         ["chg", "1D %", 1],
         ["m1", "1M %", 1],
+        ["m3", "3M %", 1],
         ["vol", "REL VOL", 1],
         ["rsi", "RSI 14", 1],
         ["gate_why", "GATE WHY", 0],
@@ -521,7 +612,7 @@ def test_scanner_reads_only_selected_listing_features():
     assert not app.exception
     args = read_features.call_args.args
     assert args[:3] == ("selected-batch", "ALL_NSE_BSE", ("NSE_EQ|ABC",))
-    assert args[3][0][0] == "NSE_EQ|ABC"
+    assert len(args) == 3
 
 
 def test_snapshot_feature_adapter_restores_history_bars_and_monthly_return():

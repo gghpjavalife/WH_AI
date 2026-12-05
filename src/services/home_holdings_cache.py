@@ -9,11 +9,18 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pandas as pd
+import streamlit as st
 
 from core.config import configured_value
 from core.logging import log_failure
 from services.cloud import execute_turso_query, turso_is_configured
-from services.stage_cache import _timestamp_from_db, read_equity_scanner_meta
+from services.stage_cache import (
+    _timestamp_from_db,
+    backfill_equity_scanner_feature_data,
+    merge_equity_stock_enrichment,
+    read_equity_scanner_meta,
+    read_equity_stock_enrichment_records,
+)
 from services.stage3_lazy_enrichment import _cache_key
 
 def _normalized_key(value: Any) -> str:
@@ -165,9 +172,10 @@ def _query_feature_rows(
     if not clauses:
         return []
     statement = (
-        "SELECT instrument_key, ticker, exchange, row_payload_json, ltp, change_pct, "
+        "SELECT instrument_key, ticker, exchange, sector, is_fno, row_payload_json, ltp, change_pct, "
         "spread_pct, volume, turnover_20d, adx_14, choppiness_14, piotroski_f, "
-        "altman_z, promoter_pledge_pct, positive_checks, horizon_tag, is_locked, "
+        "altman_z, promoter_pledge_pct, positive_checks, horizon_tag, "
+        "return_1d_pct, return_1m_pct, return_3m_pct, is_locked, "
         "updated_at "
         "FROM equity_scanner_features WHERE batch_id = ? AND universe_key = ? AND ("
         + " OR ".join(clauses)
@@ -235,6 +243,7 @@ def _load_enrichment(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]
     return output
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def load_scanner_features_for_holdings(
     holdings: list[dict[str, Any]],
     *,
@@ -260,8 +269,22 @@ def load_scanner_features_for_holdings(
     except Exception as error:
         log_failure("Home holdings scanner cache read", error)
         return {}
+    candidates = backfill_equity_scanner_feature_data(candidates)
+    candidates = merge_equity_stock_enrichment(
+        candidates, read_equity_stock_enrichment_records()
+    )
+    missing_enrichment = [
+        row
+        for row in candidates
+        if not isinstance(
+            (row.get("row_payload") or {}).get("enrichment")
+            if isinstance(row.get("row_payload"), dict)
+            else None,
+            dict,
+        )
+    ]
     try:
-        enrichments = _load_enrichment(candidates)
+        enrichments = _load_enrichment(missing_enrichment)
     except Exception as error:
         log_failure("Home holdings enrichment cache read", error)
         enrichments = {}
@@ -273,8 +296,10 @@ def load_scanner_features_for_holdings(
         payload = feature.get("row_payload")
         payload = payload if isinstance(payload, dict) else {}
         record = {**feature, "row_payload": payload, "batch_id": batch_id}
-        record["stage3_enrichment"] = enrichments.get(
-            _normalized_key(feature.get("instrument_key"))
+        record["stage3_enrichment"] = (
+            payload.get("enrichment")
+            if isinstance(payload.get("enrichment"), dict)
+            else enrichments.get(_normalized_key(feature.get("instrument_key")))
         )
         output[holding["identity"]] = record
     return output

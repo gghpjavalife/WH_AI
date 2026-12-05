@@ -521,10 +521,18 @@ def _render_header_tabs() -> str:
             """
             <style>
               div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"] {
-                border:1px solid rgba(192,148,62,.45);
+                border:1px solid rgba(192,148,62,.72);
                 border-radius:999px;
-                padding:.2rem;
+                padding:.24rem;
                 background:rgba(120,130,145,.06);
+              }
+              div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"] button {
+                border:1px solid transparent;
+                border-radius:999px;
+                transition:background .16s ease,border-color .16s ease;
+              }
+              div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"] button:hover {
+                border-color:rgba(192,148,62,.72);
               }
               div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"]
               button[aria-pressed="true"] {
@@ -3231,6 +3239,7 @@ def _render_portfolio_ai_review() -> None:
 def _request_broker_refresh() -> None:
     st.session_state["broker_refresh_backoff_until"] = None
     st.session_state["home_broker_refresh_requested"] = True
+    st.session_state["home_scanner_cache_initialized"] = False
 
 
 def _ist_now(now: datetime | None = None) -> datetime:

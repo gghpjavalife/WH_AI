@@ -233,8 +233,9 @@ def test_full_universe_job_uses_old_turso_catalog_without_stage0_refresh(monkeyp
             "history_bars": 50,
         }
     ]
-    monkeypatch.setattr(scanner_jobs, "turso_is_configured", lambda: False)
-    monkeypatch.setattr(scanner_jobs, "acquire_pipeline_job", lambda *_args: None)
+    monkeypatch.setattr(scanner_jobs, "turso_is_configured", lambda: True)
+    monkeypatch.setattr(scanner_jobs, "acquire_pipeline_job", lambda *_args: True)
+    monkeypatch.setattr(scanner_jobs, "finish_pipeline_job", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(scanner_jobs, "read_stage0_cache", lambda: snapshot)
     monkeypatch.setattr(
         scanner_jobs,
@@ -255,13 +256,29 @@ def test_full_universe_job_uses_old_turso_catalog_without_stage0_refresh(monkeyp
     monkeypatch.setattr(scanner_jobs, "get_fundamental_snapshots", lambda _symbols: {})
     monkeypatch.setattr(
         scanner_jobs,
-        "compute_stage2_features",
-        lambda *_args, **_kwargs: pd.DataFrame.from_records(feature_rows),
+        "load_cached_stage3_enrichment",
+        lambda *_args: {
+            "NSE_EQ|ABC": {
+                "options": {"pcr_oi": 1.2},
+                "analyst_outlook": {"rating": "BUY"},
+                "news_summary": "embedded latest",
+            }
+        },
     )
     monkeypatch.setattr(
         scanner_jobs,
+        "compute_stage2_features",
+        lambda *_args, **_kwargs: pd.DataFrame.from_records(feature_rows),
+    )
+    published_rows = []
+    monkeypatch.setattr(
+        scanner_jobs,
         "publish_equity_scanner_features",
-        lambda batch_id, *_args: batch_ids.append(batch_id) or True,
+        lambda batch_id, _universe, rows, *_args: (
+            batch_ids.append(batch_id),
+            published_rows.extend(rows),
+            True,
+        )[-1],
     )
     monkeypatch.setattr(
         scanner_jobs,
@@ -277,3 +294,4 @@ def test_full_universe_job_uses_old_turso_catalog_without_stage0_refresh(monkeyp
     batch_id = scanner_jobs.execute_full_universe_stage1_stage2_job()
 
     assert batch_id == batch_ids[0]
+    assert published_rows[0]["row_payload"]["enrichment"]["news_summary"] == "embedded latest"

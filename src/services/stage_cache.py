@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import threading
 import time
@@ -11,9 +12,12 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
+import requests
+
 from core.logging import log_failure
 from services.cloud import execute_turso_query, turso_is_configured
 
+_LOGGER = logging.getLogger(__name__)
 StageCache = Literal["universe", "stock_enrichment"]
 
 _TABLES: dict[StageCache, str] = {
@@ -344,7 +348,8 @@ def _ensure_auxiliary_table(name: str) -> None:
                 "ltp REAL, change_pct REAL, spread_pct REAL, volume REAL, "
                 "turnover_20d REAL, adx_14 REAL, choppiness_14 REAL, "
                 "piotroski_f REAL, altman_z REAL, promoter_pledge_pct REAL, "
-                "positive_checks INTEGER, horizon_tag TEXT, return_1m_pct REAL, "
+                "positive_checks INTEGER, horizon_tag TEXT, return_1d_pct REAL, "
+                "return_1m_pct REAL, return_3m_pct REAL, "
                 "is_locked INTEGER NOT NULL DEFAULT 0, "
                 "row_payload_json TEXT NOT NULL, updated_at TEXT NOT NULL, "
                 "PRIMARY KEY(batch_id, instrument_key))"
@@ -352,16 +357,26 @@ def _ensure_auxiliary_table(name: str) -> None:
             feature_columns = execute_turso_query(
                 "PRAGMA table_info(equity_scanner_features)"
             )
-            if "return_1m_pct" not in {
+            existing_feature_columns = {
                 str(column["name"]) for column in feature_columns
-            }:
-                execute_turso_query(
-                    "ALTER TABLE equity_scanner_features "
-                    "ADD COLUMN return_1m_pct REAL"
-                )
+            }
+            for return_column in (
+                "return_1d_pct",
+                "return_1m_pct",
+                "return_3m_pct",
+            ):
+                if return_column not in existing_feature_columns:
+                    execute_turso_query(
+                        "ALTER TABLE equity_scanner_features "
+                        f"ADD COLUMN {return_column} REAL"
+                    )
             execute_turso_query(
                 "CREATE INDEX IF NOT EXISTS idx_equity_scanner_features_batch "
                 "ON equity_scanner_features(batch_id, universe_key)"
+            )
+            execute_turso_query(
+                "CREATE INDEX IF NOT EXISTS idx_equity_scanner_features_batch_key "
+                "ON equity_scanner_features(batch_id, universe_key, instrument_key)"
             )
         _READY_TABLES.add(name)
 
@@ -577,6 +592,402 @@ def read_daily_equity_histories(instrument_keys: list[str]) -> dict[str, dict[st
     return _turso_call("Turso daily history batch read", read, {})
 
 
+def read_equity_stock_enrichment_records() -> list[dict[str, Any]]:
+    """Read the enrichment cache in bounded chunks for scanner snapshot matching."""
+    if not turso_is_configured():
+        return []
+    try:
+        _ensure_table("stock_enrichment")
+        records: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            rows = execute_turso_query(
+                "SELECT enrichment_key, enrichment_json, fetched_at "
+                "FROM equity_stock_enrichment ORDER BY enrichment_key "
+                "LIMIT 1000 OFFSET ?",
+                (offset,),
+            )
+            for row in rows:
+                try:
+                    enrichment = json.loads(row.get("enrichment_json") or "{}")
+                    fetched_at = _timestamp_from_db(row.get("fetched_at"))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                if isinstance(enrichment, dict) and math.isfinite(fetched_at):
+                    records.append(
+                        {
+                            "enrichment_key": str(row.get("enrichment_key") or ""),
+                            "enrichment": enrichment,
+                            "fetched_at": fetched_at,
+                        }
+                    )
+            if len(rows) < 1000:
+                break
+            offset += 1000
+        return records
+    except requests.exceptions.ReadTimeout:
+        _LOGGER.warning(
+            "Turso equity stock enrichment scan timed out; using embedded scanner data."
+        )
+        return []
+    except Exception as error:
+        log_failure("Turso equity stock enrichment scan", error)
+        return []
+
+
+def merge_equity_stock_enrichment(
+    feature_rows: Sequence[Mapping[str, Any]],
+    enrichment_records: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach the newest enrichment by instrument key, ISIN, then exchange/ticker."""
+    rows = [dict(row) for row in feature_rows]
+
+    def normalized(value: Any) -> str:
+        return str(value or "").strip().upper().replace(":", "|")
+
+    def ticker(value: Any) -> str:
+        return (
+            normalized(value)
+            .removesuffix(".NS")
+            .removesuffix(".BO")
+            .removesuffix("-EQ")
+        )
+
+    sources: dict[str, dict[str, Any]] = {}
+    by_isin: dict[str, list[str]] = {}
+    by_listing: dict[tuple[str, str], list[str]] = {}
+    hashed_keys: dict[str, str] = {}
+    try:
+        from core.config import configured_value
+        from services.stage3_lazy_enrichment import _cache_key
+
+        analytics_token = str(
+            configured_value("UPSTOX_ANALYTICS_TOKEN", "") or ""
+        ).strip()
+    except ImportError:
+        analytics_token = ""
+        _cache_key = None
+
+    for row in rows:
+        key = normalized(row.get("instrument_key"))
+        if not key:
+            continue
+        payload = row.get("row_payload")
+        payload = payload if isinstance(payload, Mapping) else {}
+        instrument = payload.get("instrument")
+        instrument = instrument if isinstance(instrument, Mapping) else {}
+        isin = normalized(instrument.get("isin") or instrument.get("ISIN"))
+        symbol = ticker(
+            instrument.get("symbol")
+            or instrument.get("trading_symbol")
+            or row.get("ticker")
+        )
+        exchange = normalized(row.get("exchange"))
+        if not exchange:
+            segment = normalized(instrument.get("segment"))
+            exchange = (
+                "BSE"
+                if segment == "BSE_EQ" or key.startswith("BSE_EQ|")
+                else "NSE"
+                if segment == "NSE_EQ" or key.startswith("NSE_EQ|")
+                else ""
+            )
+        source = {
+            "row": row,
+            "key": key,
+            "isin": isin,
+            "ticker": symbol,
+            "exchange": exchange,
+        }
+        sources[key] = source
+        if isin:
+            by_isin.setdefault(isin, []).append(key)
+        if exchange and symbol:
+            by_listing.setdefault((exchange, symbol), []).append(key)
+        if callable(_cache_key):
+            cache_key = _cache_key(
+                key,
+                str(row.get("ticker") or symbol),
+                exchange or "NSE",
+                analytics_token,
+            )
+            hashed_keys[str(cache_key)] = key
+
+    latest: dict[str, tuple[float, Mapping[str, Any]]] = {}
+    for record in enrichment_records:
+        enrichment = record.get("enrichment")
+        if not isinstance(enrichment, Mapping):
+            continue
+        payload = enrichment
+        instrument = payload.get("instrument")
+        instrument = instrument if isinstance(instrument, Mapping) else {}
+        key = normalized(
+            payload.get("instrument_key")
+            or payload.get("key")
+            or instrument.get("instrument_key")
+        )
+        if key not in sources:
+            key = hashed_keys.get(str(record.get("enrichment_key") or ""), "")
+        if key not in sources:
+            isin = normalized(
+                payload.get("isin")
+                or payload.get("ISIN")
+                or instrument.get("isin")
+                or instrument.get("ISIN")
+            )
+            candidates = by_isin.get(isin, []) if isin else []
+            exchange = normalized(payload.get("exchange") or instrument.get("exchange"))
+            if not exchange:
+                segment = normalized(instrument.get("segment"))
+                exchange = (
+                    "BSE"
+                    if segment == "BSE_EQ"
+                    else "NSE"
+                    if segment == "NSE_EQ"
+                    else ""
+                )
+            key = next(
+                (
+                    candidate
+                    for candidate in candidates
+                    if not exchange or sources[candidate]["exchange"] == exchange
+                ),
+                "",
+            )
+        if key not in sources:
+            symbol = ticker(
+                payload.get("symbol")
+                or payload.get("ticker")
+                or instrument.get("symbol")
+                or instrument.get("trading_symbol")
+            )
+            exchange = normalized(payload.get("exchange") or instrument.get("exchange"))
+            if not exchange and symbol.endswith(".BO"):
+                exchange = "BSE"
+            candidates = by_listing.get((exchange, symbol), []) if exchange else []
+            key = candidates[0] if candidates else ""
+        try:
+            fetched_at = float(record.get("fetched_at") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if key in sources and fetched_at > latest.get(key, (0.0, {}))[0]:
+            latest[key] = (fetched_at, payload)
+
+    for key, (fetched_at, enrichment) in latest.items():
+        row = sources[key]["row"]
+        payload = row.get("row_payload")
+        payload = dict(payload) if isinstance(payload, Mapping) else {}
+        embedded = payload.get("enrichment")
+        embedded_time = (
+            embedded.get("fetched_at")
+            if isinstance(embedded, Mapping)
+            else None
+        )
+        try:
+            if embedded_time is not None and float(embedded_time) > fetched_at:
+                continue
+        except (TypeError, ValueError, OverflowError):
+            pass
+        payload["enrichment"] = {**dict(enrichment), "fetched_at": fetched_at}
+        row["row_payload"] = payload
+        row["stage3_enrichment"] = payload["enrichment"]
+        row["enrichment_updated_at"] = fetched_at
+    return rows
+
+
+def backfill_equity_scanner_feature_data(
+    feature_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Backfill historical returns and missing F-score/Z-score values from Turso."""
+    from services.stage2_feature_gatekeeper import fundamental_grade_label
+
+    rows = [dict(row) for row in feature_rows]
+    if not rows or not turso_is_configured():
+        return rows
+    keys = list(
+        dict.fromkeys(
+            str(row.get("instrument_key") or "").strip().upper()
+            for row in rows
+            if str(row.get("instrument_key") or "").strip()
+        )
+    )
+    symbols = set()
+    for row in rows:
+        symbol = str(row.get("ticker") or "").strip().upper()
+        if symbol:
+            symbols.add(symbol)
+            symbols.add(symbol.removesuffix(".BO").removesuffix(".NS"))
+
+    histories: dict[str, list[Any]] = {}
+    fundamentals: dict[str, dict[str, Any]] = {}
+    try:
+        if keys:
+            _ensure_auxiliary_table("history")
+            for start in range(0, len(keys), 400):
+                batch = keys[start : start + 400]
+                found = execute_turso_query(
+                    "SELECT instrument_key, candles_json FROM daily_equity_history "
+                    "WHERE instrument_key IN ("
+                    + ",".join("?" for _ in batch)
+                    + ")",
+                    tuple(batch),
+                )
+                for record in found:
+                    try:
+                        candles = json.loads(record.get("candles_json") or "[]")
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(candles, list):
+                        histories[normalized_key(record.get("instrument_key"))] = candles
+    except requests.exceptions.ReadTimeout:
+        _LOGGER.warning("Turso daily-equity history backfill timed out.")
+    except Exception as error:
+        log_failure("Turso daily-equity history backfill", error)
+
+    try:
+        if symbols:
+            _ensure_auxiliary_table("fundamentals")
+            ordered_symbols = sorted(symbols)
+            for start in range(0, len(ordered_symbols), 400):
+                batch = ordered_symbols[start : start + 400]
+                found = execute_turso_query(
+                    "SELECT symbol, data_json FROM equity_fundamentals WHERE "
+                    "upper(symbol) IN ("
+                    + ",".join("?" for _ in batch)
+                    + ")",
+                    tuple(batch),
+                )
+                for record in found:
+                    try:
+                        data = json.loads(record.get("data_json") or "{}")
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(data, dict):
+                        fundamentals[str(record.get("symbol") or "").upper()] = data
+    except requests.exceptions.ReadTimeout:
+        _LOGGER.warning("Turso equity-fundamentals backfill timed out.")
+    except Exception as error:
+        log_failure("Turso equity-fundamentals backfill", error)
+
+    for row in rows:
+        key = normalized_key(row.get("instrument_key"))
+        payload = row.get("row_payload")
+        payload = dict(payload) if isinstance(payload, Mapping) else {}
+        quote = payload.get("quote")
+        quote = quote if isinstance(quote, Mapping) else {}
+        features = payload.get("features")
+        features = dict(features) if isinstance(features, Mapping) else {}
+        candles = histories.get(key, [])
+        closes = []
+        for candle in candles:
+            value = (
+                candle.get("close")
+                if isinstance(candle, Mapping)
+                else candle[4]
+                if isinstance(candle, (list, tuple)) and len(candle) > 4
+                else None
+            )
+            try:
+                close = float(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(close) and close > 0:
+                closes.append(close)
+        last_price = quote.get("last_price")
+        try:
+            current_close = float(last_price)
+            if not math.isfinite(current_close) or current_close <= 0:
+                current_close = closes[-1] if closes else None
+        except (TypeError, ValueError, OverflowError):
+            current_close = closes[-1] if closes else None
+
+        daily = row.get("change_pct")
+        if daily is None:
+            daily = quote.get("change_pct")
+        try:
+            daily = float(daily) if daily is not None else None
+        except (TypeError, ValueError, OverflowError):
+            daily = None
+        if daily is None or not math.isfinite(daily) or daily == 0:
+            daily = (
+                (closes[-1] - closes[-2]) / closes[-2] * 100
+                if len(closes) >= 2
+                else features.get("return_1d_pct")
+            )
+        monthly = (
+            (current_close - closes[-22]) / closes[-22] * 100
+            if current_close is not None and len(closes) >= 22
+            else None
+        )
+        quarterly = (
+            (current_close - closes[-64]) / closes[-64] * 100
+            if current_close is not None and len(closes) >= 64
+            else None
+        )
+        features.update(
+            return_1d_pct=daily,
+            return_1m_pct=monthly,
+            return_3m_pct=quarterly,
+        )
+        row["return_1d_pct"] = daily
+        row["return_1m_pct"] = monthly
+        row["return_3m_pct"] = quarterly
+
+        ticker = str(row.get("ticker") or "").strip().upper()
+        base_symbol = ticker.removesuffix(".BO").removesuffix(".NS")
+        fundamentals_data = fundamentals.get(ticker) or fundamentals.get(base_symbol) or {}
+        fundamental_values = payload.get("fundamentals")
+        fundamental_values = (
+            dict(fundamental_values)
+            if isinstance(fundamental_values, Mapping)
+            else {}
+        )
+        for target, aliases in (
+            ("piotroski_f", ("piotroski_f", "piotroski_f_score")),
+            ("altman_z", ("altman_z", "altman_z_score")),
+        ):
+            value = row.get(target)
+            if value is None:
+                value = next(
+                    (
+                        fundamentals_data.get(alias)
+                        for alias in aliases
+                        if fundamentals_data.get(alias) is not None
+                    ),
+                    None,
+                )
+            if value is not None:
+                try:
+                    value = float(value)
+                    if not math.isfinite(value):
+                        value = None
+                except (TypeError, ValueError, OverflowError):
+                    value = None
+            row[target] = value
+            if value is not None:
+                fundamental_key = (
+                    "piotroski_f_score"
+                    if target == "piotroski_f"
+                    else "altman_z_score"
+                )
+                if fundamental_values.get(fundamental_key) is None:
+                    fundamental_values[fundamental_key] = value
+        payload["features"] = features
+        payload["fundamentals"] = fundamental_values
+        payload["return_1d_pct"] = daily
+        payload["return_1m_pct"] = monthly
+        payload["return_3m_pct"] = quarterly
+        payload["fund_grade_label"] = fundamental_grade_label(
+            row.get("piotroski_f"), row.get("altman_z")
+        )
+        row["row_payload"] = payload
+    return rows
+
+
+def normalized_key(value: Any) -> str:
+    return str(value or "").strip().upper().replace(":", "|")
+
+
 def read_daily_equity_history_states(
     instrument_keys: list[str],
 ) -> dict[str, dict[str, Any]]:
@@ -777,6 +1188,12 @@ def read_stage_cache_many(
             f"WHERE {key_column} IN ({','.join('?' for _ in keys)})",
             tuple(keys),
         )
+    except requests.exceptions.ReadTimeout:
+        _LOGGER.warning(
+            "Turso secondary %s enrichment lookup timed out; using embedded scanner data.",
+            stage,
+        )
+        return {}
     except Exception as error:
         log_failure("Turso stage cache batch read", error)
         return {}
@@ -930,6 +1347,8 @@ def publish_equity_scanner_snapshot(
                 "horizon_tag": decision.get("horizon_tag")
                 or scan.get("Investment_tag"),
                 "return_1m_pct": technical.get("return_1m_pct"),
+                "return_1d_pct": technical.get("return_1d_pct"),
+                "return_3m_pct": technical.get("return_3m_pct"),
                 "is_locked": quote.get("is_circuit_locked"),
                 "row_payload": payload,
             }
@@ -972,7 +1391,9 @@ def read_equity_scanner_snapshot() -> dict[str, Any] | None:
                     "altman_z",
                     "promoter_pledge_pct",
                     "horizon_tag",
+                    "return_1d_pct",
                     "return_1m_pct",
+                    "return_3m_pct",
                     "is_fno",
                     "is_locked",
                     "stage2_passed",
@@ -1017,7 +1438,9 @@ _SCANNER_FEATURE_COLUMNS = (
     "promoter_pledge_pct",
     "positive_checks",
     "horizon_tag",
+    "return_1d_pct",
     "return_1m_pct",
+    "return_3m_pct",
     "is_locked",
     "row_payload_json",
     "updated_at",
@@ -1246,22 +1669,29 @@ def read_equity_scanner_features(
             else [None]
         )
         for key_batch in key_batches:
-            query = (
-                "SELECT "
-                + ", ".join(_SCANNER_FEATURE_COLUMNS)
-                + " FROM equity_scanner_features WHERE batch_id = ? "
-                "AND universe_key = ?"
-            )
-            arguments: tuple[Any, ...] = (batch_id, universe_key)
-            if key_batch is not None:
-                query += (
-                    " AND instrument_key IN ("
-                    + ", ".join("?" for _ in key_batch)
-                    + ")"
+            offset = 0
+            while True:
+                query = (
+                    "SELECT "
+                    + ", ".join(_SCANNER_FEATURE_COLUMNS)
+                    + " FROM equity_scanner_features WHERE batch_id = ? "
+                    "AND universe_key = ?"
                 )
-                arguments += tuple(key_batch)
-            query += " ORDER BY ticker, instrument_key"
-            stored.extend(execute_turso_query(query, arguments))
+                arguments: tuple[Any, ...] = (batch_id, universe_key)
+                if key_batch is not None:
+                    query += (
+                        " AND instrument_key IN ("
+                        + ", ".join("?" for _ in key_batch)
+                        + ")"
+                    )
+                    arguments += tuple(key_batch)
+                query += " ORDER BY instrument_key LIMIT 1000 OFFSET ?"
+                arguments += (offset,)
+                chunk = execute_turso_query(query, arguments)
+                stored.extend(chunk)
+                if len(chunk) < 1000:
+                    break
+                offset += 1000
         rows = []
         for source in stored:
             row = dict(source)
@@ -1279,109 +1709,9 @@ def read_equity_scanner_features_with_enrichment(
     instrument_keys: Sequence[str],
     enrichment_cache_candidates: Sequence[tuple[str, str]],
 ) -> list[dict[str, Any]]:
-    """Read scanner rows and cached Stage 3 payloads with one joined query."""
-    keys = list(
-        dict.fromkeys(
-            str(key).strip().upper().replace(":", "|")
-            for key in instrument_keys
-            if str(key).strip()
-        )
-    )
-    if not batch_id or not keys:
-        return []
-    candidates = [
-        {
-            "instrument_key": str(instrument_key).strip().upper().replace(":", "|"),
-            "cache_key": str(cache_key).strip(),
-        }
-        for instrument_key, cache_key in enrichment_cache_candidates
-        if str(instrument_key).strip() and str(cache_key).strip()
-    ]
-    candidates_json = json.dumps(candidates, separators=(",", ":"))
-    keys_json = json.dumps(keys, separators=(",", ":"))
-    if not turso_is_configured():
-        return read_equity_scanner_features(batch_id, universe_key, keys)
-
-    def read() -> list[dict[str, Any]]:
-        _ensure_auxiliary_table("scanner_features")
-        _ensure_table("stock_enrichment")
-        records = execute_turso_query(
-            "SELECT f.*, e.enrichment_json AS joined_enrichment_json, "
-            "e.fetched_at AS joined_enrichment_fetched_at "
-            "FROM equity_scanner_features AS f "
-            "LEFT JOIN json_each(?) AS cache_candidates "
-            "ON json_extract(cache_candidates.value, '$.instrument_key') = "
-            "f.instrument_key "
-            "LEFT JOIN equity_stock_enrichment AS e "
-            "ON e.enrichment_key = json_extract(cache_candidates.value, '$.cache_key') "
-            "WHERE f.batch_id = ? AND f.universe_key = ? "
-            "AND f.instrument_key IN (SELECT value FROM json_each(?)) "
-            "ORDER BY f.ticker, f.instrument_key, e.fetched_at DESC",
-            (candidates_json, batch_id, universe_key, keys_json),
-        )
-        by_key: dict[str, dict[str, Any]] = {}
-        enrichment_times: dict[str, float] = {}
-        for source in records:
-            row = dict(source)
-            key = str(row.get("instrument_key") or "").strip().upper().replace(":", "|")
-            if not key:
-                continue
-            if key not in by_key:
-                payload_text = row.pop("row_payload_json", None)
-                try:
-                    payload = json.loads(payload_text or "{}")
-                except (TypeError, json.JSONDecodeError) as error:
-                    raise ValueError(
-                        "Scanner feature row payload JSON is invalid."
-                    ) from error
-                if not isinstance(payload, dict):
-                    raise ValueError("Scanner feature row payload must be an object.")
-                row["row_payload"] = payload
-                row["updated_at_epoch"] = _timestamp_from_db(row.get("updated_at"))
-                by_key[key] = row
-            enrichment_text = row.get("joined_enrichment_json")
-            fetched_at = row.get("joined_enrichment_fetched_at")
-            if enrichment_text is None or fetched_at is None:
-                continue
-            try:
-                enrichment = json.loads(enrichment_text)
-                fetched_epoch = _timestamp_from_db(fetched_at)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                continue
-            if (
-                not isinstance(enrichment, dict)
-                or fetched_epoch <= enrichment_times.get(key, 0)
-            ):
-                continue
-            payload = by_key[key]["row_payload"]
-            existing = payload.get("enrichment")
-            try:
-                existing_time = (
-                    _timestamp_from_db(existing["fetched_at"])
-                    if isinstance(existing, dict)
-                    and existing.get("fetched_at") is not None
-                    else 0
-                )
-            except ValueError:
-                existing_time = 0
-            if fetched_epoch <= existing_time:
-                continue
-            enrichment_times[key] = fetched_epoch
-            payload["enrichment"] = {
-                **enrichment,
-                "fetched_at": fetched_epoch,
-                "cache_source": "TURSO_CACHE",
-            }
-            by_key[key]["row_payload"] = payload
-        for row in by_key.values():
-            row["row_payload_json"] = json.dumps(
-                row["row_payload"], separators=(",", ":")
-            )
-            row.pop("joined_enrichment_json", None)
-            row.pop("joined_enrichment_fetched_at", None)
-        return list(by_key.values())
-
-    return _turso_call("Turso scanner feature and enrichment join read", read, [])
+    """Compatibility wrapper; Stage 3 enrichment is embedded in feature payloads."""
+    del enrichment_cache_candidates
+    return read_equity_scanner_features(batch_id, universe_key, list(instrument_keys))
 
 
 def acquire_pipeline_job(

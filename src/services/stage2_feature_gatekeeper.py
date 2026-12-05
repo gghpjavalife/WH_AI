@@ -1145,52 +1145,9 @@ def compute_stage2_features(
         )
         history = histories.get(key)
         history_count = 0
+        return_1d_pct = None
         return_1m_pct = None
-        if isinstance(history, pd.DataFrame):
-            normalized_history = _history_frame(history)
-            quote_for_candle = quotes.get(key)
-            if isinstance(quote_for_candle, Mapping):
-                normalized_history = _append_or_update_live_candle(
-                    normalized_history.copy(), quote_for_candle
-                )
-            history_count = len(normalized_history)
-            if history_count >= 22:
-                close_21_bars_ago = _finite_number(
-                    normalized_history["close"].iloc[-22]
-                )
-                current_price = _finite_number(quote.get("last_price"))
-                if current_price is None:
-                    current_price = _finite_number(
-                        normalized_history["close"].iloc[-1]
-                    )
-                if (
-                    current_price is not None
-                    and close_21_bars_ago is not None
-                    and close_21_bars_ago > 0
-                ):
-                    return_1m_pct = (
-                        (current_price - close_21_bars_ago)
-                        / close_21_bars_ago
-                        * 100
-                    )
-                    tech["return_1m_pct"] = return_1m_pct
-        passed_indicators = _positive_indicator_count(tech)
-        turnover = _finite_number(metrics.get(key, {}).get("avg_20d_turnover")) if isinstance(metrics.get(key), Mapping) else None
-        horizon_tag = (
-            "SHORT + LONG"
-            if decision.pass_short and decision.pass_long
-            else "SHORT-TERM"
-            if decision.pass_short
-            else "LONG-TERM"
-            if decision.pass_long
-            else "REJECT"
-        )
-        verdict = map_jev_signal(
-            passed_indicators,
-            tech.get("rvol_20"),
-            horizon_tag,
-            decision.passed,
-        )
+        return_3m_pct = None
         change_pct = next(
             (
                 number
@@ -1208,6 +1165,81 @@ def compute_stage2_features(
                 and previous_close > 0
             ):
                 change_pct = (last_price - previous_close) / previous_close * 100
+        if change_pct is not None and change_pct != 0:
+            return_1d_pct = change_pct
+        if isinstance(history, pd.DataFrame):
+            normalized_history = _history_frame(history)
+            daily_closes = pd.to_numeric(
+                normalized_history.get("close", pd.Series(dtype=float)),
+                errors="coerce",
+            ).dropna()
+            if return_1d_pct is None and len(daily_closes) >= 2 and daily_closes.iloc[-2] > 0:
+                return_1d_pct = (
+                    (daily_closes.iloc[-1] - daily_closes.iloc[-2])
+                    / daily_closes.iloc[-2]
+                    * 100
+                )
+            quote_for_candle = quotes.get(key)
+            if isinstance(quote_for_candle, Mapping):
+                normalized_history = _append_or_update_live_candle(
+                    normalized_history.copy(), quote_for_candle
+                )
+            history_count = len(normalized_history)
+            if len(daily_closes) >= 22:
+                close_21_bars_ago = _finite_number(
+                    daily_closes.iloc[-22]
+                )
+                current_price = _finite_number(quote.get("last_price"))
+                if current_price is None:
+                    current_price = _finite_number(daily_closes.iloc[-1])
+                if (
+                    current_price is not None
+                    and close_21_bars_ago is not None
+                    and close_21_bars_ago > 0
+                ):
+                    return_1m_pct = (
+                        (current_price - close_21_bars_ago)
+                        / close_21_bars_ago
+                        * 100
+                    )
+                    tech["return_1m_pct"] = return_1m_pct
+            if len(daily_closes) >= 64:
+                close_63_bars_ago = _finite_number(
+                    daily_closes.iloc[-64]
+                )
+                current_price = _finite_number(quote.get("last_price"))
+                if current_price is None:
+                    current_price = _finite_number(daily_closes.iloc[-1])
+                if (
+                    current_price is not None
+                    and close_63_bars_ago is not None
+                    and close_63_bars_ago > 0
+                ):
+                    return_3m_pct = (
+                        (current_price - close_63_bars_ago)
+                        / close_63_bars_ago
+                        * 100
+                    )
+                    tech["return_3m_pct"] = return_3m_pct
+            if return_1d_pct is not None:
+                tech["return_1d_pct"] = return_1d_pct
+        passed_indicators = _positive_indicator_count(tech)
+        turnover = _finite_number(metrics.get(key, {}).get("avg_20d_turnover")) if isinstance(metrics.get(key), Mapping) else None
+        horizon_tag = (
+            "SHORT + LONG"
+            if decision.pass_short and decision.pass_long
+            else "SHORT-TERM"
+            if decision.pass_short
+            else "LONG-TERM"
+            if decision.pass_long
+            else "REJECT"
+        )
+        verdict = map_jev_signal(
+            passed_indicators,
+            tech.get("rvol_20"),
+            horizon_tag,
+            decision.passed,
+        )
         row_payload = {
             "instrument": dict(instrument),
             "quote": dict(quote),
@@ -1231,7 +1263,9 @@ def compute_stage2_features(
             },
             "fundamentals": fundamental,
             "history_bars": history_count,
+            "return_1d_pct": return_1d_pct,
             "return_1m_pct": return_1m_pct,
+            "return_3m_pct": return_3m_pct,
             "fund_grade_label": fundamental_grade_label(
                 _fundamental_value(fundamental, "piotroski_f_score"),
                 _fundamental_value(fundamental, "altman_z_score"),
@@ -1257,6 +1291,9 @@ def compute_stage2_features(
                     "positive_checks": passed_indicators,
                     "rel_volume": tech.get("rvol_20"),
                     "horizon_tag": horizon_tag,
+                    "return_1d_pct": return_1d_pct,
+                    "return_1m_pct": return_1m_pct,
+                    "return_3m_pct": return_3m_pct,
                 },
                 config,
                 verdict,
@@ -1294,7 +1331,9 @@ def compute_stage2_features(
                 "positive_checks": passed_indicators,
                 "rel_volume": _finite_number(tech.get("rvol_20")),
                 "horizon_tag": horizon_tag,
+                "return_1d_pct": return_1d_pct,
                 "return_1m_pct": return_1m_pct,
+                "return_3m_pct": return_3m_pct,
                 "fund_grade_label": fundamental_grade_label(
                     _fundamental_value(fundamental, "piotroski_f_score"),
                     _fundamental_value(fundamental, "altman_z_score"),
@@ -1786,5 +1825,5 @@ def should_skip_off_market_spread_gate(
         if "spread_pct" in features_df
         else pd.Series(np.nan, index=features_df.index)
     )
-    missing_ratio = float(spreads.isna().mean())
-    return missing_ratio >= 0.95
+    unusable_ratio = float((~np.isfinite(spreads) | spreads.lt(0)).mean())
+    return unusable_ratio >= 0.95

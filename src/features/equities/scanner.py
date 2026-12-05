@@ -815,6 +815,7 @@ def build_scan_table_payload(
                 "total": int(row.get("Total_signals", 0) or 0),
                 "pass": bool(row.get("Passes_filters")),
                 "m1": _num(row, "Return_1m_%"),
+                "m3": _num(row, "Return_3m_%"),
                 "vol": _num(row, "Volume_vs_average"),
                 "reason": str(row.get("Reason", "")),
                 "checks": checks,

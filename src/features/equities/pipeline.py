@@ -53,7 +53,6 @@ from services.stage2_feature_gatekeeper import (
     should_skip_off_market_spread_gate,
 )
 from services.stage3_lazy_enrichment import (
-    _cache_key as stage3_cache_key,
     get_stage3_enrichment_cached,
     load_cached_stage3_enrichment,
     load_cached_stage3_enrichment_for_listings,
@@ -64,8 +63,10 @@ from services.stage4_ai_thesis import (
     run_batch_ai_thesis_for_passed_stocks,
 )
 from services.stage_cache import (
+    backfill_equity_scanner_feature_data,
+    merge_equity_stock_enrichment,
+    read_equity_stock_enrichment_records,
     read_equity_scanner_features,
-    read_equity_scanner_features_with_enrichment,
     read_equity_scanner_meta,
     read_equity_scanner_snapshot,
     read_stage_cache,
@@ -121,8 +122,8 @@ _STAGE_DESCRIPTIONS = (
     "pledge, and history rules. The latest scanner feature batch can hydrate "
     "persisted decisions. Missing inputs remain unavailable, not zero.",
     "INPUT: Stage 2 passes (and all available portfolio listings). READS: persisted "
-    "Turso option-chain metrics, analyst consensus, and recent headlines joined to "
-    "the scanner payload. Scheduled producers own Upstox/Yahoo refreshes; missing "
+    "Turso option-chain metrics, analyst consensus, and recent headlines embedded "
+    "in the scanner payload. Scheduled producers own Upstox/Yahoo refreshes; missing "
     "data is displayed as unavailable without a live request.",
     "INPUT: every Stage 2-passed stock with its quote, technicals, macro, "
     "fundamentals, Stage 3 context, and a compact comparison of the full Stage 2 "
@@ -146,60 +147,78 @@ _STAGE2_SIGNAL = {
 }
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def _cached_scanner_features(
     batch_id: str,
     universe_key: str,
     instrument_keys: tuple[str, ...],
-    enrichment_cache_candidates: tuple[tuple[str, str], ...],
+    refresh_nonce: int = 0,
 ) -> pd.DataFrame:
-    """Cache selected listings and their persisted enrichment in one DB read."""
-    return pd.DataFrame.from_records(
-        read_equity_scanner_features_with_enrichment(
-            batch_id,
-            universe_key,
-            instrument_keys,
-            enrichment_cache_candidates,
-        )
+    """Cache feature-only pages plus bounded enrichment and metric backfills."""
+    records = read_equity_scanner_features(
+        batch_id, universe_key, list(instrument_keys)
     )
+    records = backfill_equity_scanner_feature_data(records)
+    records = merge_equity_stock_enrichment(
+        records, read_equity_stock_enrichment_records()
+    )
+    frame = pd.DataFrame.from_records(records)
+    frame.attrs["refresh_nonce"] = refresh_nonce
+    return frame
 
 
-def _stage3_cache_join_candidates(
-    instruments: list[dict[str, Any]],
-) -> tuple[tuple[str, str], ...]:
-    tokens = tuple(
-        dict.fromkeys(
-            token
-            for token in (_token(), configured_value("UPSTOX_ANALYTICS_TOKEN", ""))
-            if isinstance(token, str) and token.strip()
+def _scanner_state_store() -> dict[str, Any]:
+    state = st.session_state.get("equities_scanner_state")
+    if not isinstance(state, dict):
+        state = {}
+        st.session_state["equities_scanner_state"] = state
+    return state
+
+
+def _embedded_enrichment_map(features: pd.DataFrame) -> dict[str, dict[str, Any]]:
+    enrichment_map = {}
+    for row in features.to_dict(orient="records"):
+        payload = row.get("row_payload")
+        enrichment = payload.get("enrichment") if isinstance(payload, dict) else None
+        key = str(row.get("instrument_key") or "").strip().upper().replace(":", "|")
+        if key and isinstance(enrichment, dict):
+            enrichment_map[key] = dict(enrichment)
+    return enrichment_map
+
+
+def _session_scanner_features(
+    batch_id: str,
+    universe_key: str,
+    instrument_keys: tuple[str, ...],
+    scanner_meta: dict[str, Any],
+    scanner_store: dict[str, Any],
+) -> pd.DataFrame:
+    stored_features = scanner_store.get("features_df")
+    stored_keys = tuple(scanner_store.get("instrument_keys") or ())
+    if (
+        scanner_store.get("active_batch_id") == batch_id
+        and stored_keys == instrument_keys
+        and isinstance(stored_features, pd.DataFrame)
+    ):
+        return stored_features.copy(deep=True)
+    refresh_nonce = int(scanner_store.get("refresh_nonce") or 0)
+    features = (
+        _cached_scanner_features(
+            batch_id, universe_key, instrument_keys, refresh_nonce
         )
+        if refresh_nonce
+        else _cached_scanner_features(batch_id, universe_key, instrument_keys)
     )
-    candidates = []
-    for instrument in instruments:
-        key = str(
-            instrument.get("instrument_key") or instrument.get("key") or ""
-        ).strip().upper().replace(":", "|")
-        symbol = str(
-            instrument.get("symbol") or instrument.get("trading_symbol") or ""
-        ).strip().upper()
-        segment = str(instrument.get("segment") or "").strip().upper()
-        if not key or not symbol:
-            continue
-        is_bse = segment == "BSE_EQ" or key.startswith("BSE_EQ|")
-        exchange = "BSE" if is_bse else "NSE"
-        symbols = (symbol,)
-        if is_bse:
-            bare_symbol = symbol.removesuffix(".BO")
-            symbols = tuple(dict.fromkeys((symbol, bare_symbol, f"{bare_symbol}.BO")))
-        for token in tokens:
-            for candidate_symbol in symbols:
-                candidates.append(
-                    (
-                        key,
-                        stage3_cache_key(key, candidate_symbol, exchange, token),
-                    )
-                )
-    return tuple(candidates)
+    scanner_store.update(
+        {
+            "active_batch_id": batch_id,
+            "published_at_ist": scanner_meta.get("published_at_ist"),
+            "features_df": features.copy(deep=True),
+            "instrument_keys": instrument_keys,
+            "enrichment_map": _embedded_enrichment_map(features),
+        }
+    )
+    return features
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -294,6 +313,9 @@ def _scanner_snapshot_from_features(
                 "is_fno",
                 "is_locked",
                 "stage2_passed",
+                "return_1d_pct",
+                "return_1m_pct",
+                "return_3m_pct",
             )
         }
         payload["scanner_fields"]["return_1m_pct"] = (
@@ -1106,12 +1128,15 @@ def _stage2_table_rows(
         config = gatekeeper_config or GatekeeperConfig()
         previous_close = quote.get("close")
         current_price = features.get("last_price") or quote.get("last_price")
-        daily_change = None
+        daily_change = features.get("return_1d_pct")
         try:
-            if previous_close and current_price:
+            quote_change = quote.get("change_pct")
+            if quote_change is not None and float(quote_change) != 0:
+                daily_change = float(quote_change)
+            elif daily_change is None and previous_close and current_price:
                 daily_change = (float(current_price) / float(previous_close) - 1) * 100
         except (TypeError, ValueError, ZeroDivisionError):
-            daily_change = None
+            pass
         indicator_values = {
             "Price": current_price,
             "Daily_change_%": daily_change,
@@ -1134,7 +1159,7 @@ def _stage2_table_rows(
             "Stochastic_%K": features.get("stoch_k"),
             "Volatility_20d_annualized_%": None,
             "Return_1m_%": features.get("return_1m_pct"),
-            "Return_3m_%": None,
+            "Return_3m_%": features.get("return_3m_pct"),
             "Average_volume_20d": None,
             "Volume_vs_average": features.get("rvol_20"),
             "52w_high": None,
@@ -1173,7 +1198,9 @@ def _stage2_table_rows(
             "positive_checks": positive_checks,
             "rel_volume": features.get("rvol_20"),
             "horizon_tag": horizon_tag,
+            "return_1d_pct": features.get("return_1d_pct"),
             "return_1m_pct": features.get("return_1m_pct"),
+            "return_3m_pct": features.get("return_3m_pct"),
         }
         gate_reason = getattr(decision, "gate_why_reason", "—")
         if gate_reason == "—":
@@ -1390,12 +1417,30 @@ def _scanner_snapshot_table_rows(
             if isinstance(payload.get("scanner_fields"), dict)
             else {}
         )
-        if (
-            isinstance(features, dict)
-            and features.get("return_1m_pct") is None
-            and scanner_fields.get("return_1m_pct") is not None
-        ):
-            features = {**features, "return_1m_pct": scanner_fields["return_1m_pct"]}
+        if isinstance(features, dict):
+            backfilled_returns = {
+                name: scanner_fields[name]
+                for name in (
+                    "return_1d_pct",
+                    "return_1m_pct",
+                    "return_3m_pct",
+                )
+                if features.get(name) is None
+                and scanner_fields.get(name) is not None
+            }
+            if backfilled_returns:
+                features = {**features, **backfilled_returns}
+            fundamentals = payload.get("fundamentals")
+            fundamentals = (
+                fundamentals if isinstance(fundamentals, dict) else {}
+            )
+            fundamentals = dict(fundamentals)
+            for name in ("piotroski_f_score", "altman_z_score"):
+                field = "piotroski_f" if name == "piotroski_f_score" else "altman_z"
+                if fundamentals.get(name) is None and scanner_fields.get(field) is not None:
+                    fundamentals[name] = scanner_fields[field]
+            payload["features"] = features
+            payload["fundamentals"] = fundamentals
             decision.features = features
         feature_records.append(
             {
@@ -1532,6 +1577,18 @@ def _hydrate_scanner_snapshot(
         f"Stage 3 enrichment is available in Turso for {enriched_passed} of "
         f"{len(passed_keys)} passed stocks."
     )
+    enrichment_timestamps = []
+    for result in _snapshot_enrichment.values():
+        if not isinstance(result, dict):
+            continue
+        try:
+            timestamp = float(result.get("fetched_at") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if timestamp > 0 and math.isfinite(timestamp):
+            enrichment_timestamps.append(timestamp)
+    if enrichment_timestamps:
+        _record_stage_db_timestamp(state, 3, max(enrichment_timestamps))
     _record_stage_db_timestamp(state, 1, snapshot.get("published_at"))
     _record_stage_db_timestamp(state, 2, snapshot.get("published_at"))
 
@@ -2533,6 +2590,12 @@ def _apply_cached_jev_rules(
                 ),
                 "return_1m_pct": record.get(
                     "return_1m_pct", features.get("return_1m_pct")
+                ),
+                "return_1d_pct": record.get(
+                    "return_1d_pct", features.get("return_1d_pct")
+                ),
+                "return_3m_pct": record.get(
+                    "return_3m_pct", features.get("return_3m_pct")
                 ),
                 "is_locked": record.get(
                     "is_locked", quote.get("is_circuit_locked", False)
@@ -4163,6 +4226,14 @@ def _render_equity_pipeline(
     )
     universe_key = f"market_{prefix}_scan_universe"
     universe_initialized_key = f"{universe_key}_initialized"
+    scanner_store = _scanner_state_store()
+    persisted_universe = st.session_state.get("scanner_persisted_universe")
+    if (
+        universe_key not in st.session_state
+        and isinstance(persisted_universe, str)
+        and persisted_universe in universe_options
+    ):
+        st.session_state[universe_key] = persisted_universe
     if not st.session_state.get(universe_initialized_key):
         if st.session_state.get(universe_key) == "All listed stocks (NSE + BSE)":
             st.session_state[universe_key] = "Select stocks to scan"
@@ -4176,6 +4247,7 @@ def _render_equity_pipeline(
         help="Choose the equity universe for all five pipeline stages.",
     )
     selected_universe = st.session_state[universe_key]
+    st.session_state["scanner_persisted_universe"] = selected_universe
     if selected_universe == "Select stocks to scan":
         symbols = []
     elif selected_universe == "All listed stocks (NSE + BSE)":
@@ -4202,7 +4274,9 @@ def _render_equity_pipeline(
     else:
         watchlist_key = f"market_{prefix}_scan_symbols"
         if watchlist_key not in st.session_state:
-            st.session_state[watchlist_key] = []
+            st.session_state[watchlist_key] = list(
+                st.session_state.get("scanner_persisted_symbols", [])
+            )
         st.session_state[watchlist_key] = [
             symbol
             for symbol in st.session_state[watchlist_key]
@@ -4214,6 +4288,7 @@ def _render_equity_pipeline(
             format_func=lambda ticker: labels.get(ticker, ticker),
             key=watchlist_key,
         )
+        st.session_state["scanner_persisted_symbols"] = list(symbols)
 
     bse_catalog_needed = selected_universe in {
         "All listed stocks (NSE + BSE)",
@@ -4236,12 +4311,12 @@ def _render_equity_pipeline(
                     if str(item.get("instrument_key") or item.get("key") or "").strip()
                 )
             )
-            enrichment_cache_candidates = _stage3_cache_join_candidates(instruments)
-            scanner_features = _cached_scanner_features(
+            scanner_features = _session_scanner_features(
                 batch_id,
                 "ALL_NSE_BSE",
                 selected_keys,
-                enrichment_cache_candidates,
+                scanner_meta,
+                scanner_store,
             )
             scanner_snapshot = _scanner_snapshot_from_features(
                 scanner_features,
@@ -4268,6 +4343,24 @@ def _render_equity_pipeline(
                 prior_state.get("gatekeeper_config") or {}
             )
             state["gatekeeper_settings_version"] = 4
+        else:
+            persisted_config = st.session_state.get("scanner_persisted_jev_config")
+            if isinstance(persisted_config, dict):
+                defaults = GatekeeperConfig()
+                state["gatekeeper_config"] = {
+                    name: persisted_config.get(name, getattr(defaults, name))
+                    for name in GatekeeperConfig.__dataclass_fields__
+                }
+                state["gatekeeper_settings_version"] = 4
+        persisted_ai_results = scanner_store.get(
+            "ai_thesis_results",
+            st.session_state.get("scanner_persisted_ai_thesis_results"),
+        )
+        if (
+            scanner_store.get("pipeline_signature") == signature
+            and isinstance(persisted_ai_results, dict)
+        ):
+            state["stage4_results"] = dict(persisted_ai_results)
         if stage0_snapshot or universe:
             _set_stage(
                 state,
@@ -4283,6 +4376,7 @@ def _render_equity_pipeline(
                 "Waiting for the scheduled Stage 0 catalog publication.",
             )
         pipeline_state[prefix] = state
+    scanner_store["pipeline_signature"] = signature
     if state.get("stage_timestamp_source") != "TURSO":
         state["stage_updated_at"] = [None] * len(_STAGE_NAMES)
         state["stage_timestamp_source"] = "TURSO"
@@ -4339,6 +4433,9 @@ def _render_equity_pipeline(
         state["gatekeeper_config"] = migrated_config
         state["gatekeeper_settings_version"] = 4
         state["gatekeeper_widgets_initialized"] = False
+    st.session_state["scanner_persisted_jev_config"] = dict(
+        state.get("gatekeeper_config") or {}
+    )
 
     if symbols and isinstance(scanner_snapshot, dict):
         _hydrate_scanner_snapshot(
@@ -4416,6 +4513,9 @@ def _render_equity_pipeline(
             name: getattr(validated, name)
             for name in GatekeeperConfig.__dataclass_fields__
         }
+        st.session_state["scanner_persisted_jev_config"] = dict(
+            state["gatekeeper_config"]
+        )
         feature_records = state.get("stage2_feature_records")
         if isinstance(feature_records, list) and feature_records:
             decisions = _apply_cached_jev_rules(
@@ -4994,6 +5094,7 @@ def _render_equity_pipeline(
             if isinstance(stage1_result, dict)
             else None
         )
+        _hydrate_stage3_cache_for_keys(state, active_filtered_keys)
         _start_stage4_batch(
             state,
             instruments,
@@ -5111,6 +5212,7 @@ def _render_equity_pipeline(
         ["price", "PRICE", 1],
         ["chg", "1D %", 1],
         ["m1", "1M %", 1],
+        ["m3", "3M %", 1],
         ["vol", "REL VOL", 1],
         ["rsi", "RSI 14", 1],
         ["gate_why", "GATE WHY", 0],
@@ -5121,7 +5223,42 @@ def _render_equity_pipeline(
     config["showColumnFilters"] = True
     config["showPresets"] = True
     config["showCart"] = False
-    config["pageSize"] = 10
+    persisted_table_state = st.session_state.get("scanner_persisted_table_state")
+    persisted_table_state = (
+        dict(persisted_table_state)
+        if isinstance(persisted_table_state, dict)
+        else {}
+    )
+    saved_filters = st.session_state.get("scanner_persisted_column_filters")
+    if isinstance(saved_filters, dict):
+        persisted_table_state.update(saved_filters)
+    if "scanner_persisted_sort_column" in st.session_state:
+        persisted_table_state["key"] = st.session_state[
+            "scanner_persisted_sort_column"
+        ]
+    if "scanner_persisted_sort_direction" in st.session_state:
+        persisted_table_state["dir"] = st.session_state[
+            "scanner_persisted_sort_direction"
+        ]
+    if "scanner_persisted_page_size" in st.session_state:
+        persisted_table_state["size"] = st.session_state[
+            "scanner_persisted_page_size"
+        ]
+    if "scanner_persisted_page_number" in st.session_state:
+        persisted_table_state["page"] = st.session_state[
+            "scanner_persisted_page_number"
+        ]
+    if "preset" in persisted_table_state:
+        persisted_table_state["preset"] = st.session_state.get(
+            "scanner_persisted_quick_filter",
+            persisted_table_state["preset"],
+        )
+    persisted_table_state["selectedKeys"] = st.session_state.get(
+        "scanner_persisted_selected_stocks",
+        persisted_table_state.get("selectedKeys", []),
+    )
+    config["persistedState"] = persisted_table_state
+    config["pageSize"] = persisted_table_state.get("size", 10)
     config["tableKey"] = table_key
 
     shortlist = _stage4_ranked_shortlist(state)
@@ -5157,10 +5294,22 @@ def _render_equity_pipeline(
         ticker_to_key = {
             item["ticker"]: item["instrument_key"] for item in shortlist
         }
+        ai_cart_key = f"equity_pipeline_{prefix}_ai_cart_selection"
+        if ai_cart_key not in st.session_state:
+            st.session_state[ai_cart_key] = [
+                ticker
+                for ticker in st.session_state.get(
+                    "scanner_persisted_ai_cart_selection", []
+                )
+                if ticker in ticker_to_key
+            ]
         selected_tickers = st.multiselect(
             "Select shortlist stocks to add to your cart",
             options=list(ticker_to_key),
-            key=f"equity_pipeline_{prefix}_ai_cart_selection",
+            key=ai_cart_key,
+        )
+        st.session_state["scanner_persisted_ai_cart_selection"] = list(
+            selected_tickers
         )
         high_confidence = [
             item
@@ -5196,12 +5345,70 @@ def _render_equity_pipeline(
                 )
                 st.success(f"Added {added} high-confidence pick(s) to the checkout cart; {skipped} already present.")
 
+    def refresh_scanner_snapshot() -> None:
+        scanner_store["refresh_nonce"] = int(
+            scanner_store.get("refresh_nonce") or 0
+        ) + 1
+        for key in ("active_batch_id", "features_df", "instrument_keys", "enrichment_map"):
+            scanner_store.pop(key, None)
+
     show_scan_table(
         payload,
         config,
+        on_refresh=refresh_scanner_snapshot,
         on_select_stock=lambda: _on_table_select(table_key, state),
         on_visible_rows=lambda: None,
+        on_persisted_state=lambda: None,
     )
+    scanner_store["enrichment_map"] = dict(
+        state.get("stage3_results") or {}
+    )
+    scanner_store["ai_thesis_results"] = dict(
+        state.get("stage4_results") or {}
+    )
+    st.session_state["scanner_persisted_ai_thesis_results"] = dict(
+        state.get("stage4_results") or {}
+    )
+    component_state = st.session_state.get(table_key)
+    if isinstance(component_state, dict):
+        table_state = component_state.get("persisted_state")
+        if isinstance(table_state, str):
+            try:
+                table_state = json.loads(table_state)
+            except json.JSONDecodeError:
+                table_state = None
+        if isinstance(table_state, dict):
+            st.session_state["scanner_persisted_table_state"] = table_state
+            st.session_state["scanner_persisted_quick_filter"] = table_state.get(
+                "preset", "passed"
+            )
+            st.session_state["scanner_persisted_column_filters"] = {
+                key: table_state[key]
+                for key in ("f", "ranges", "extra")
+                if key in table_state
+            }
+            st.session_state["scanner_persisted_sort_column"] = table_state.get(
+                "key", "signal"
+            )
+            st.session_state["scanner_persisted_sort_direction"] = table_state.get(
+                "dir", -1
+            )
+            st.session_state["scanner_persisted_page_size"] = table_state.get(
+                "size", 10
+            )
+            st.session_state["scanner_persisted_page_number"] = table_state.get(
+                "page", 1
+            )
+            st.session_state["scanner_persisted_selected_stocks"] = (
+                table_state.get("selectedKeys", [])
+            )
+            scanner_store["pipeline_signature"] = signature
+            scanner_store["ai_thesis_results"] = dict(
+                state.get("stage4_results") or {}
+            )
+            st.session_state["scanner_persisted_ai_thesis_results"] = dict(
+                state.get("stage4_results") or {}
+            )
 
 
 def render_equity_pipeline(

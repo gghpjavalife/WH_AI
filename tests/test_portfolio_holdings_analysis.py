@@ -7,6 +7,7 @@ import pandas as pd
 from features.analysis.fundamentals import fetch_company_fundamentals
 from features.analysis.holdings import (
     _build_holding_scan_row,
+    _home_equity_columns,
     _holding_table_columns,
     build_portfolio_holding_rows,
     combine_stock_signal,
@@ -243,7 +244,7 @@ class PortfolioHoldingsAnalysisTests(unittest.TestCase):
 
     def test_holdings_table_columns_are_configurable_by_workspace(self):
         equity_columns = _holding_table_columns("equity")
-        home_columns = _holding_table_columns("home_equity")
+        home_columns = _home_equity_columns()
         trading_columns = _holding_table_columns("trading")
         scanner_html = render_scan_table(
             [],
@@ -256,7 +257,24 @@ class PortfolioHoldingsAnalysisTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(equity_columns, home_columns)
+        self.assertEqual(
+            [column[0] for column in home_columns],
+            [
+                "stock",
+                "signal",
+                "weight_pct",
+                "pnl",
+                "returnPct",
+                "chg",
+                "price",
+                "average",
+                "holdingValue",
+                "investment_tag",
+                "strength",
+                "gate_why",
+                "ai_review",
+            ],
+        )
         self.assertEqual(
             [column[0] for column in equity_columns],
             [

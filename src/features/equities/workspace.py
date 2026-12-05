@@ -16,14 +16,32 @@ def build_equity_holdings_display(
 ) -> pd.DataFrame:
     display = holdings.copy()
     display["Investment"] = display["Qty"].abs() * display["Avg_Price"]
-    display["Market_Value"] = display["Qty"] * display["LTP"]
-    display["P&L"] = display["Qty"] * (display["LTP"] - display["Avg_Price"])
-    display["Returns_%"] = display.apply(
+    calculated_market_value = display["Qty"].abs() * display["LTP"]
+    if "Market_Value" in display:
+        display["Market_Value"] = pd.to_numeric(
+            display["Market_Value"], errors="coerce"
+        ).fillna(calculated_market_value)
+    else:
+        display["Market_Value"] = calculated_market_value
+    calculated_pnl = display["Qty"] * (display["LTP"] - display["Avg_Price"])
+    if "P&L" in display:
+        display["P&L"] = pd.to_numeric(display["P&L"], errors="coerce").fillna(
+            calculated_pnl
+        )
+    else:
+        display["P&L"] = calculated_pnl
+    calculated_return = display.apply(
         lambda row: row["P&L"] / row["Investment"] * 100
         if row["Investment"]
         else 0.0,
         axis=1,
     )
+    if "Returns_%" in display:
+        display["Returns_%"] = pd.to_numeric(
+            display["Returns_%"], errors="coerce"
+        ).fillna(calculated_return)
+    else:
+        display["Returns_%"] = calculated_return
     allocation_base = total_investments
     if allocation_base is None:
         allocation_base = float(display["Market_Value"].abs().sum())

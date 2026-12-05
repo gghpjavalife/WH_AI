@@ -19,7 +19,13 @@ from ..analysis.stock_context import holding_identity
 from ..equities.workspace import build_equity_holdings_display
 from ..portfolio.metrics import calculate_allocation
 from ..shared.performance import style_returns
+from .equity_portfolio import (
+    build_portfolio_ai_payload,
+    holding_research_metrics,
+    portfolio_payload_hash,
+)
 from services.cloud import turso_is_configured
+from core.config import configured_value
 from services.home_holdings_cache import (
     holding_cache_key,
     load_scanner_features_for_holdings,
@@ -52,6 +58,334 @@ ALLOCATION_COLORS = {
     },
 }
 _IST = ZoneInfo("Asia/Kolkata")
+_PORTFOLIO_AI_HELP = (
+    "Run holistic Stage 4 Gemini portfolio review across all holdings, weights, "
+    "P&L, technicals, and fundamentals"
+)
+
+
+def _home_gemini_api_key() -> str:
+    configured = configured_value("GEMINI_API_KEY", "")
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    for value in (
+        st.session_state.get("user_gemini_api_key"),
+        st.session_state.get("user_settings_ai_key_gemini"),
+        (
+            st.session_state.get("llm_provider_settings", {})
+            .get("Gemini", {})
+            .get("api_key")
+            if isinstance(st.session_state.get("llm_provider_settings"), dict)
+            else None
+        ),
+    ):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _render_portfolio_thesis_result(
+    payload: dict[str, Any],
+    thesis: dict[str, Any],
+    holdings: pd.DataFrame,
+) -> None:
+    st.subheader("Portfolio AI Thesis")
+    st.write(thesis["portfolio_health_summary"])
+    col1, col2 = st.columns(2)
+    col1.metric("Top-3 concentration", f"{thesis['top3_concentration_pct']:.1f}%")
+    col2.markdown("**Cash deployment**")
+    col2.write(thesis["cash_deployment_guidance"])
+    exposures = thesis.get("sector_exposure", [])
+    if exposures:
+        st.caption(
+            "Sector exposure · "
+            + " · ".join(
+                f"{item['sector']} {item['weight_pct']:.1f}%"
+                for item in exposures
+            )
+        )
+    st.dataframe(pd.DataFrame(thesis["action_plan"]), hide_index=True)
+    if st.button(
+        "Add Suggested Rebalance Orders to Cart",
+        key="home_portfolio_rebalance_to_cart",
+        type="primary",
+        help=(
+            "Suggested ADD quantities split a budget capped at 5% of portfolio "
+            "value equally across ADD recommendations; TRIM sells 25% of each "
+            "holding. Orders are staged in Cart and are not submitted."
+        ),
+    ):
+        _add_suggested_rebalance_orders(payload, thesis, holdings)
+
+
+def _add_suggested_rebalance_orders(
+    payload: dict[str, Any],
+    thesis: dict[str, Any],
+    holdings: pd.DataFrame,
+) -> None:
+    cart = st.session_state.setdefault("stock_cart", [])
+    if not isinstance(cart, list):
+        raise TypeError("The session stock cart is invalid.")
+    by_symbol = {
+        str(row.get("Ticker") or "").upper()
+        .removesuffix(".NS")
+        .removesuffix(".BO")
+        .removesuffix("-EQ"): row
+        for row in holdings.to_dict("records")
+    }
+    positions = {
+        item["symbol"]: item
+        for item in payload.get("holdings", [])
+        if isinstance(item, dict)
+    }
+    actions = thesis.get("action_plan", [])
+    adds = [
+        item
+        for item in actions
+        if isinstance(item, dict) and item.get("action") == "ADD"
+    ]
+    total_value = float(payload.get("total_portfolio_value") or 0)
+    cash = max(0.0, float(payload.get("available_cash") or 0))
+    add_budget = min(cash, total_value * 0.05)
+    per_add_budget = add_budget / len(adds) if adds else 0
+    existing = {
+        str(item.get("id") or "").upper()
+        for item in cart
+        if isinstance(item, dict)
+    }
+    added = skipped = 0
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        symbol = str(action.get("symbol") or "").upper()
+        if action.get("action") not in {"ADD", "TRIM"}:
+            continue
+        holding = by_symbol.get(symbol)
+        position = positions.get(symbol)
+        if holding is None or position is None:
+            continue
+        broker_position = position.get("broker_position", {})
+        quantity = int(abs(float(broker_position.get("qty") or 0)))
+        price = float(broker_position.get("ltp") or 0)
+        if action["action"] == "ADD":
+            order_quantity = int(per_add_budget // price) if price > 0 else 0
+            signed_quantity = order_quantity
+        else:
+            order_quantity = max(1, int(quantity * 0.25)) if quantity else 0
+            signed_quantity = -min(order_quantity, quantity)
+        if signed_quantity == 0:
+            skipped += 1
+            continue
+        ticker = str(holding.get("Ticker") or symbol).upper()
+        if ticker in existing:
+            skipped += 1
+            continue
+        feature = st.session_state.get("home_scanner_features", {}).get(
+            holding_cache_key(holding, str(st.session_state.get("broker_name") or ""))
+        )
+        details = {
+            "ticker": ticker,
+            "cartTicker": ticker,
+            "label": str(holding.get("Company") or symbol),
+            "signal": action["action"],
+            "quantity": quantity,
+            "holding_quantity": quantity,
+            "price": price,
+            "currency": "INR",
+            "stockTicker": symbol,
+            "exchange": str(position.get("exchange") or "NSE"),
+            "is_fno": holding_research_metrics(
+                holding, feature, total_value
+            )["is_fno"],
+        }
+        cart.append(
+            {
+                "id": ticker,
+                "ticker": ticker,
+                "name": str(holding.get("Company") or symbol),
+                "signal": action["action"],
+                "quantity": signed_quantity,
+                "holding_quantity": quantity,
+                "stock_detail": {
+                    "row": {
+                        **details,
+                        "ind": {},
+                        "checks": [],
+                        "pos": 0,
+                        "total": 0,
+                        "extraGroups": [],
+                        "extraSections": [],
+                    },
+                    "config": {
+                        "columns": [],
+                        "rawCols": [],
+                        "currency": "INR",
+                    },
+                },
+            }
+        )
+        existing.add(ticker)
+        added += 1
+    if added:
+        st.session_state["stock_cart_review"] = None
+        st.toast(
+            f"Added {added} suggested rebalance order(s) to Cart."
+        )
+    if skipped:
+        st.info(
+            f"Skipped {skipped} suggestion(s) with no safe whole-share quantity "
+            "or an existing Cart entry."
+        )
+    if not added and not skipped:
+        st.warning("No valid suggested rebalance orders were available.")
+
+
+def _render_home_equity_pipeline_bar(
+    equity_holdings: pd.DataFrame,
+    scanner_features: dict[str, dict[str, Any]],
+    total_portfolio_value: float,
+    published_at_ist: str | None,
+    batch_id: str | None,
+    trading_positions: pd.DataFrame | None = None,
+    mutual_funds: pd.DataFrame | None = None,
+    fno_positions: list[dict[str, Any]] | None = None,
+) -> None:
+    broker = str(st.session_state.get("broker_name") or "")
+    records = equity_holdings.to_dict("records")
+    matched = sum(
+        holding_cache_key(row, broker) in scanner_features
+        for row in records
+        if holding_cache_key(row, broker)
+    )
+    action_counts = {"strong": 0, "watch": 0, "trim": 0}
+    enriched = 0
+    for row in records:
+        feature = scanner_features.get(holding_cache_key(row, broker))
+        metrics = holding_research_metrics(row, feature, total_portfolio_value)
+        if metrics["action"] in {"ADD / STRONG BUY", "BUY"}:
+            action_counts["strong"] += 1
+        elif metrics["action"] == "WATCH":
+            action_counts["watch"] += 1
+        elif metrics["action"] == "TRIM / EXIT":
+            action_counts["trim"] += 1
+        enriched += metrics["stage3_enrichment"] is not None
+    enrichment_timestamps = [
+        float(enrichment["fetched_at"])
+        for feature in scanner_features.values()
+        if isinstance(feature, dict)
+        and isinstance((enrichment := feature.get("stage3_enrichment")), dict)
+        and isinstance(enrichment.get("fetched_at"), (int, float))
+        and enrichment["fetched_at"] > 0
+    ]
+    enrichment_updated = (
+        datetime.fromtimestamp(max(enrichment_timestamps), _IST).strftime(
+            "DB updated · %d %b %Y, %H:%M IST"
+        )
+        if enrichment_timestamps
+        else "Database timestamp unavailable"
+    )
+    trading_records = (
+        trading_positions.to_dict("records")
+        if isinstance(trading_positions, pd.DataFrame)
+        else []
+    )
+    fund_records = (
+        mutual_funds.to_dict("records")
+        if isinstance(mutual_funds, pd.DataFrame)
+        else []
+    )
+    available_cash = float(st.session_state.get("balance") or 0.0)
+    payload = build_portfolio_ai_payload(
+        records,
+        scanner_features,
+        broker=broker,
+        available_cash=available_cash,
+        active_batch_id=batch_id,
+        total_portfolio_value=total_portfolio_value,
+        trading_positions=trading_records,
+        mutual_funds=fund_records,
+        fno_positions=fno_positions or [],
+    )
+    result_hash = portfolio_payload_hash(payload, batch_id)
+    st.session_state["home_portfolio_ai_current_hash"] = result_hash
+    with st.container(key="home_portfolio_pipeline_bar"):
+        st.html(
+            """
+            <style>
+              div[class*="st-key-home_portfolio_pipeline_bar"] [data-testid="stColumn"] > div {
+                border:1px solid rgba(192,148,62,.35);
+                border-radius:10px;
+                padding:.35rem .65rem;
+                background:rgba(201,162,39,.05);
+                min-height:3.2rem;
+              }
+              div[class*="st-key-home_portfolio_pipeline_bar"] [data-testid="stButton"] button {
+                border-radius:8px;
+              }
+            </style>
+            """
+        )
+        columns = st.columns([1.1, 1.5, 1.0, 1.8], vertical_alignment="center")
+        columns[0].markdown("**DB Sync**")
+        columns[0].write(f"Matched {matched}/{len(records)}")
+        columns[0].caption(published_at_ist or "Published timestamp unavailable")
+        columns[1].markdown(
+            f"**Portfolio Health**  \nStrong {action_counts['strong']} • "
+            f"Watch {action_counts['watch']} • Trim {action_counts['trim']}"
+        )
+        columns[2].markdown(
+            f"**Enrichment**  \n{enriched}/{len(records)}"
+        )
+        columns[2].caption(enrichment_updated)
+        run_clicked = columns[3].button(
+            "Portfolio AI Thesis",
+            key="home_portfolio_ai_thesis_button",
+            type="primary",
+            disabled=not (
+                records
+                or trading_records
+                or fund_records
+                or fno_positions
+                or available_cash > 0
+            ),
+            help=_PORTFOLIO_AI_HELP,
+            width="stretch",
+        )
+    if run_clicked:
+        cache = st.session_state.setdefault("home_portfolio_ai_theses", {})
+        if not isinstance(cache, dict):
+            cache = {}
+            st.session_state["home_portfolio_ai_theses"] = cache
+        cached = cache.get(result_hash)
+        if isinstance(cached, dict) and isinstance(cached.get("thesis"), dict):
+            pass
+        else:
+            try:
+                from services.stage4_ai_thesis import call_gemini_portfolio_thesis
+
+                api_key = _home_gemini_api_key()
+                if not api_key:
+                    st.error(
+                        "Configure a Gemini API key in AI settings before running "
+                        "the Portfolio AI Thesis."
+                    )
+                else:
+                    thesis = call_gemini_portfolio_thesis(payload, api_key)
+                    cache[result_hash] = {
+                        "batch_id": batch_id,
+                        "thesis": thesis,
+                    }
+            except (RuntimeError, ValueError) as error:
+                st.error(f"Portfolio AI Thesis failed: {error}")
+    cache = st.session_state.get("home_portfolio_ai_theses", {})
+    cached = cache.get(result_hash) if isinstance(cache, dict) else None
+    if (
+        isinstance(cached, dict)
+        and isinstance(cached.get("thesis"), dict)
+    ):
+        _render_portfolio_thesis_result(
+            payload, cached["thesis"], equity_holdings
+        )
 
 
 def _scanner_quote_updated_at(
@@ -144,6 +478,7 @@ def _apply_current_scanner_decisions(
             continue
         payload = feature.get("row_payload")
         payload = dict(payload) if isinstance(payload, dict) else {}
+        payload.pop("decision", None)
         scanner_fields = {
             field: feature.get(field)
             for field in (
@@ -298,6 +633,8 @@ def render_home_dashboard(
         trading_positions,
         mutual_funds,
     )
+    total_portfolio_value = float(metrics["total_portfolio_value"])
+    st.session_state["home_total_portfolio_value"] = total_portfolio_value
     with st.container(horizontal=True):
         st.metric(
             "Invested",
@@ -357,6 +694,8 @@ def _render_home_holdings_content(
         trading_positions,
         mutual_funds,
     )
+    total_portfolio_value = float(metrics["total_portfolio_value"])
+    st.session_state["home_total_portfolio_value"] = total_portfolio_value
     if (
         st.session_state.get("token")
         and st.session_state.get("broker_state")
@@ -386,6 +725,30 @@ def _render_home_holdings_content(
         f"F&O · {share(fno_value):.1f}%",
     ]
     theme = getattr(st.context.theme, "type", "light")
+    raw_fno_positions = st.session_state.get(
+        "fno_positions", st.session_state.get("derivatives_positions")
+    )
+    if isinstance(raw_fno_positions, pd.DataFrame):
+        fno_records = raw_fno_positions.to_dict("records")
+    elif isinstance(raw_fno_positions, list):
+        fno_records = [
+            dict(position)
+            for position in raw_fno_positions
+            if isinstance(position, dict)
+        ]
+    else:
+        fno_records = []
+
+    _render_home_equity_pipeline_bar(
+        equity_holdings,
+        scanner_features,
+        total_portfolio_value,
+        scanner_published_at_ist,
+        st.session_state.get("home_scanner_batch_id"),
+        trading_positions=trading_positions,
+        mutual_funds=mutual_funds,
+        fno_positions=fno_records,
+    )
 
     with st.container(key="home_holdings_tabs"):
         st.html(workspace_subtabs_css("home_holdings_tabs"))
@@ -396,7 +759,7 @@ def _render_home_holdings_content(
                 st.info("No equity holdings were returned by the connected broker.")
             else:
                 equity_display = build_equity_holdings_display(
-                    equity_holdings, total_investments
+                    equity_holdings, total_portfolio_value
                 )
                 refresh_label = _market_data_refresh_label(
                     scanner_market_data_at
@@ -577,6 +940,12 @@ def sync_home_holdings_scanner_cache(
         for holding in holdings
         if (key := holding_cache_key(holding, broker))
     )
+    previous_keys = st.session_state.get("home_scanner_holding_keys")
+    if (
+        st.session_state.get("home_scanner_cache_initialized")
+        and previous_keys == holding_keys
+    ):
+        return
     try:
         meta = (
             read_equity_scanner_meta("ALL_NSE_BSE")
@@ -588,18 +957,20 @@ def sync_home_holdings_scanner_cache(
         st.session_state["home_scanner_read_error"] = (
             "Scanner signals are temporarily unavailable."
         )
+        st.session_state["home_scanner_cache_initialized"] = True
+        st.session_state["home_scanner_holding_keys"] = holding_keys
         if show_status:
             st.caption(st.session_state["home_scanner_read_error"])
         return
     meta = meta if isinstance(meta, dict) else {}
     batch_id = str(meta.get("active_batch_id") or "").strip() or None
-    previous_keys = st.session_state.get("home_scanner_holding_keys")
     published_at = meta.get("published_at_ist")
     st.session_state["home_scanner_published_at_ist"] = published_at
     if (
         st.session_state.get("home_scanner_batch_id") == batch_id
         and previous_keys == holding_keys
     ):
+        st.session_state["home_scanner_cache_initialized"] = True
         scanner_features = st.session_state.get("home_scanner_features", {})
         if isinstance(scanner_features, dict):
             st.session_state["home_scanner_market_data_at"] = (
@@ -617,6 +988,7 @@ def sync_home_holdings_scanner_cache(
     _apply_current_scanner_decisions(features, batch_id)
     st.session_state["home_scanner_holding_keys"] = holding_keys
     st.session_state["home_scanner_batch_id"] = batch_id
+    st.session_state["home_scanner_cache_initialized"] = True
     st.session_state.pop("home_scanner_read_error", None)
 
 
