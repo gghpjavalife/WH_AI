@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, time as datetime_time, timedelta, timezone
-from email.utils import parsedate_to_datetime
+from datetime import date, datetime, time as datetime_time, timedelta
 import json
 import logging
 import math
 from pathlib import Path
-import sqlite3
 import threading
 import time
 from typing import Any
@@ -22,6 +20,7 @@ import httpx
 import pandas as pd
 
 from core.config import settings
+from core.http import retry_after_seconds
 from services.cloud import turso_is_configured
 from services.stage_cache import (
     acquire_pipeline_lease,
@@ -33,7 +32,6 @@ from services.stage_cache import (
     upsert_daily_equity_history,
 )
 from services.stage0_bootstrap import (
-    LEGACY_STAGE0_DB_PATH,
     STAGE0_DB_PATH,
     canonical_equity_instrument_key,
 )
@@ -175,76 +173,6 @@ def init_history_sync(db_path: str | Path = STAGE0_DB_PATH) -> None:
     """Keep the compatibility initializer; tables are created on first write."""
 
 
-def _read_legacy_local_histories(
-    instrument_keys: Sequence[str],
-) -> dict[str, dict[str, Any]]:
-    keys = list(dict.fromkeys(instrument_keys))
-    if not keys or not LEGACY_STAGE0_DB_PATH.is_file():
-        return {}
-    connection = sqlite3.connect(
-        f"file:{LEGACY_STAGE0_DB_PATH.as_posix()}?mode=ro",
-        uri=True,
-    )
-    try:
-        tables = {
-            row[0]
-            for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
-        if "daily_ohlcv_history" not in tables:
-            return {}
-        placeholders = ",".join("?" for _ in keys)
-        bars = connection.execute(
-            "SELECT instrument_key, trade_date, open, high, low, close, volume "
-            "FROM daily_ohlcv_history "
-            f"WHERE instrument_key IN ({placeholders}) ORDER BY trade_date",
-            keys,
-        ).fetchall()
-        metadata = {}
-        if "history_sync_meta" in tables:
-            metadata = {
-                row[0]: {"last_synced_date": row[1], "updated_at": row[3]}
-                for row in connection.execute(
-                    "SELECT instrument_key, last_synced_date, bar_count, updated_at "
-                    f"FROM history_sync_meta WHERE instrument_key IN ({placeholders})",
-                    keys,
-                )
-            }
-    except sqlite3.Error:
-        logger.exception(
-            "Could not read legacy local daily history cache at %s.",
-            LEGACY_STAGE0_DB_PATH,
-        )
-        return {}
-    finally:
-        connection.close()
-
-    records: dict[str, dict[str, Any]] = {}
-    for instrument_key, trade_date, open_price, high, low, close, volume in bars:
-        record = records.setdefault(
-            instrument_key,
-            {"candles": [], "last_synced_date": None, "updated_at": None},
-        )
-        record["candles"].append(
-            {
-                "trade_date": trade_date,
-                "open": open_price,
-                "high": high,
-                "low": low,
-                "close": close,
-                "volume": volume,
-            }
-        )
-    for key, record in records.items():
-        record.update(metadata.get(key, {}))
-        record["last_synced_date"] = record.get("last_synced_date") or (
-            record["candles"][-1]["trade_date"]
-        )
-        record["bar_count"] = len(record["candles"])
-    return records
-
-
 def _read_history(instrument_key: str) -> dict[str, Any] | None:
     if turso_is_configured():
         cached = read_daily_equity_history(instrument_key)
@@ -253,7 +181,7 @@ def _read_history(instrument_key: str) -> dict[str, Any] | None:
             cached = _memory_history.get(instrument_key)
     if cached is not None:
         return cached
-    return _read_legacy_local_histories([instrument_key]).get(instrument_key)
+    return None
 
 
 def _write_history(instrument_key: str, payload: dict[str, Any]) -> None:
@@ -354,18 +282,7 @@ def _store_symbol_history(
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
-    if not value:
-        return None
-    try:
-        return max(0.0, float(value))
-    except ValueError:
-        try:
-            retry_at = parsedate_to_datetime(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=timezone.utc)
-        return max(0.0, retry_at.timestamp() - time.time())
+    return retry_after_seconds(value)
 
 
 async def _fetch_candles(
@@ -657,8 +574,6 @@ def load_cached_history_frames(
                 for key in keys
                 if key in _memory_history
             }
-    missing = [key for key in keys if key not in records]
-    records.update(_read_legacy_local_histories(missing))
     result: dict[str, pd.DataFrame] = {}
     for key, record in records.items():
         candles = record.get("candles")

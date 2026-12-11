@@ -12,6 +12,50 @@ from features.home import workspace as home_workspace
 
 
 class HomeBrokerRefreshTests(unittest.TestCase):
+    def test_successful_fragment_refresh_reruns_home_with_updated_broker_data(self):
+        app = AppTest.from_string("""
+import pandas as pd
+import streamlit as st
+from application import dashboard
+
+class Broker:
+    def fetch_balance(self, token):
+        return 1234.5
+    def fetch_positions(self, token):
+        return pd.DataFrame(columns=dashboard.PORTFOLIO_COLUMNS)
+    def fetch_holdings(self, token):
+        return pd.DataFrame(columns=dashboard.PORTFOLIO_COLUMNS)
+    def fetch_mutual_fund_holdings(self, token):
+        return pd.DataFrame(columns=["Fund", "Units", "Avg_NAV", "Latest_NAV"])
+
+st.session_state.setdefault("token", "session-token")
+st.session_state.setdefault("broker_state", Broker())
+st.session_state.setdefault("broker_name", "Upstox")
+st.session_state.setdefault("home_broker_refresh_requested", True)
+st.session_state.setdefault("home_broker_auto_refresh", False)
+st.session_state.setdefault("home_broker_auto_refresh_due", False)
+st.session_state.setdefault("broker_sync_in_progress", False)
+st.session_state.setdefault("broker_refresh_backoff_until", None)
+st.session_state.setdefault("balance", 0.0)
+st.session_state.setdefault("portfolio", pd.DataFrame(columns=dashboard.PORTFOLIO_COLUMNS))
+st.session_state.setdefault("equity_holdings", pd.DataFrame(columns=dashboard.PORTFOLIO_COLUMNS))
+st.session_state.setdefault("mutual_funds", pd.DataFrame(columns=["Fund", "Units", "Avg_NAV", "Latest_NAV"]))
+st.session_state.setdefault("risk_alerts", [])
+st.session_state.setdefault("risk_errors", [])
+st.session_state.setdefault("risk_high_water", {})
+st.session_state.setdefault("alerted_risk_channels", [])
+dashboard._is_nightly_settlement_window = lambda *args, **kwargs: False
+dashboard._active_broker_refresh_backoff = lambda *args, **kwargs: None
+dashboard.sync_home_holdings_scanner_cache = lambda *args, **kwargs: None
+dashboard._polling_sequence()
+st.write(st.session_state["balance"])
+""")
+        app.run(timeout=20)
+
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["balance"], 1234.5)
+        self.assertIsNotNone(app.session_state["last_sync"])
+
     def test_home_fragment_polling_requires_connected_broker_and_market_hours(self):
         state = {"token": None, "broker_state": None}
         with (
@@ -97,6 +141,23 @@ _render_workspace_account_context("home", "")
         self.assertFalse(
             any("Broker synced:" in item.value for item in app.caption)
         )
+
+    def test_account_context_is_not_rendered_for_other_workspaces(self):
+        app = AppTest.from_string("""
+import streamlit as st
+from application.dashboard import _render_workspace_account_context
+st.session_state["last_sync"] = None
+st.session_state["sync_failed"] = False
+st.session_state["broker_data_errors"] = {}
+st.session_state["broker_name"] = "Upstox"
+_render_workspace_account_context("equities", "Test User")
+""")
+        app.run(timeout=10)
+
+        self.assertFalse(app.exception)
+        self.assertFalse(app.button)
+        self.assertFalse(app.toggle)
+        self.assertFalse(app.caption)
 
     def test_broker_api_sync_requires_manual_request_or_enabled_auto_refresh(self):
         state = {

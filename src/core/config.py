@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import time
 from typing import Any
@@ -15,29 +16,28 @@ from .constants import (
     BrokerEndpoint,
     LLMProvider,
     LLMProviderBaseURL,
-    LLMProviderModels,
+    LLMProviderModels,  # noqa: F401 - re-exported configuration API
     ProjectPath,
     RuntimeDefault,
     default_llm_provider_models,
 )
 
 load_dotenv(ProjectPath.ROOT.value / ".env")
+_secret_values: Mapping[str, Any] = {}
 
 
 def configured_value(name: str, default: Any = "") -> Any:
-    """Read a deployment setting from environment variables or Streamlit secrets."""
+    """Read an environment setting or an explicitly configured deployment secret."""
     value = os.environ.get(name)
     if value is not None:
         return value
-    try:
-        import streamlit as st
-        from streamlit.errors import StreamlitSecretNotFoundError
+    return _secret_values.get(name, default)
 
-        if not st.runtime.exists():
-            return default
-        return st.secrets.get(name, default)
-    except (StreamlitSecretNotFoundError, RuntimeError):
-        return default
+
+def configure_secret_values(values: Mapping[str, Any]) -> None:
+    """Inject deployment secrets without coupling core configuration to Streamlit."""
+    global _secret_values
+    _secret_values = values
 
 
 def _dynamic_broker_hosts() -> tuple[str, ...]:
@@ -128,7 +128,9 @@ class Settings:
     def from_environment(cls) -> Settings:
         defaults = cls()
         provider_models = default_llm_provider_models()
-        configured_provider_models = os.environ.get("LLM_PROVIDER_MODELS", "").strip()
+        configured_provider_models = str(
+            configured_value("LLM_PROVIDER_MODELS", "")
+        ).strip()
         if configured_provider_models:
             try:
                 parsed_provider_models = json.loads(configured_provider_models)
@@ -161,20 +163,24 @@ class Settings:
                     dict.fromkeys(model.strip() for model in models)
                 )
         return cls(
-            upstox_redirect_uri=os.environ.get("UPSTOX_REDIRECT_URI", "").strip(),
+            upstox_redirect_uri=str(
+                configured_value("UPSTOX_REDIRECT_URI", "")
+            ).strip(),
             oauth_database_path=(
-                os.environ.get("WEALTH_HOME_OAUTH_DB", "").strip()
+                str(configured_value("WEALTH_HOME_OAUTH_DB", "")).strip()
                 or defaults.oauth_database_path
             ),
-            oauth_credential_encryption_key=os.environ.get(
-                "OAUTH_CREDENTIAL_ENCRYPTION_KEY", ""
+            oauth_credential_encryption_key=str(
+                configured_value("OAUTH_CREDENTIAL_ENCRYPTION_KEY", "")
             ).strip(),
             database_encryption_key=str(
                 configured_value("WEALTH_HOME_DB_ENCRYPTION_KEY", "")
             ).strip(),
             llm_provider_models=provider_models,
-            llm_custom_base_url=os.environ.get(
-                "LLM_CUSTOM_BASE_URL", defaults.llm_custom_base_url
+            llm_custom_base_url=str(
+                configured_value(
+                    "LLM_CUSTOM_BASE_URL", defaults.llm_custom_base_url
+                )
             ).strip(),
             resend_api_key=str(configured_value("RESEND_API_KEY", "")).strip(),
             resend_sender=str(configured_value("RESEND_SENDER", "")).strip(),
@@ -191,3 +197,10 @@ class Settings:
 
 
 settings = Settings.from_environment()
+
+
+def reload_settings() -> Settings:
+    """Rebuild settings after the application installs its deployment secrets."""
+    global settings
+    settings = Settings.from_environment()
+    return settings

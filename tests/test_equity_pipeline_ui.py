@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from datetime import datetime
-import json
 from queue import Queue
 from threading import Lock
 from types import SimpleNamespace
@@ -68,6 +67,7 @@ def test_pipeline_controls_and_results_table_render_before_data_is_loaded():
     assert "P0 / 0" in stage_labels[2]
     assert "0/0" in stage_labels[3]
     assert ai_action == "AI Thesis (0)"
+    assert app.button(key="equity_pipeline_equities_stage_3").disabled
     assert app.button(key="equity_pipeline_equities_stage_4").disabled
     assert (
         app.button(key="equity_pipeline_equities_stage_4").help
@@ -216,7 +216,6 @@ def test_scanner_polling_is_limited_to_market_hours_and_has_no_three_second_frag
     source = open(pipeline.__file__, encoding="utf-8").read()
     assert '@st.fragment(run_every="3s")' not in source
     assert "Stage 4 Gemini ranking" not in source
-    assert "st.rerun(" not in source
 
 
 def test_equity_pipeline_never_registers_a_recurring_fragment_timer():
@@ -1363,42 +1362,6 @@ def test_filtered_stage3_cache_hydration_reads_only_missing_active_batch_keys():
     assert state["stage3_results"]["NSE_EQ|NEW"] == loaded["NSE_EQ|NEW"]
 
 
-def test_stage3_render_hydration_is_limited_to_the_visible_ten_row_page():
-    keys = tuple(f"NSE_EQ|S{index}" for index in range(367))
-    table_key = "equity-pipeline:visible-page"
-    filtered_df = pd.DataFrame({"Instrument_key": keys})
-    pipeline.st.session_state[table_key] = {
-        "visible_instrument_keys": json.dumps(list(keys[:10]))
-    }
-    state = pipeline._new_pipeline_state("visible-page")
-    state["scanner_snapshot_batch_id"] = "active-batch"
-
-    visible_keys = pipeline._visible_stage3_instrument_keys(
-        table_key, filtered_df, page_size=10
-    )
-    assert visible_keys == keys[:10]
-
-    loaded = {key: {"status": "CACHED"} for key in visible_keys}
-    with (
-        patch.object(pipeline, "_token", return_value="token"),
-        patch.object(
-            pipeline,
-            "load_cached_enrichment_for_keys",
-            return_value=loaded,
-        ) as cached_read,
-    ):
-        pipeline._hydrate_stage3_cache_for_keys(state, set(visible_keys))
-
-    cached_read.assert_called_once_with(
-        "active-batch",
-        tuple(sorted(keys[:10])),
-        pipeline.hashlib.sha256(b"token").hexdigest(),
-    )
-    assert len(state["stage3_results"]) == 10
-    assert len(cached_read.call_args.args[1]) <= 10
-    del pipeline.st.session_state[table_key]
-
-
 def test_stage_timestamp_comes_only_from_turso_data():
     state = pipeline._new_pipeline_state("signature")
     pipeline._set_stage(state, 2, "success", "Screen complete.")
@@ -2040,6 +2003,59 @@ def test_automatic_pipeline_runs_stages_in_order_without_bulk_stage3_fetches():
     assert state["stage3_attempted"] is True
 
 
+def test_stage3_request_only_submits_currently_filtered_passed_stocks():
+    from services.stage2_feature_gatekeeper import GatekeeperDecision
+
+    state = pipeline._new_pipeline_state("universe")
+    state["stage2_decisions"] = {
+        "NSE_EQ|ABC": GatekeeperDecision(
+            instrument_key="NSE_EQ|ABC",
+            symbol="ABC",
+            passed=True,
+            signal_tier="BUY",
+            score=80,
+            features={"last_price": 123.0},
+        ),
+        "NSE_EQ|DEF": GatekeeperDecision(
+            instrument_key="NSE_EQ|DEF",
+            symbol="DEF",
+            passed=True,
+            signal_tier="BUY",
+            score=75,
+            features={"last_price": 90.0},
+        ),
+        "NSE_EQ|REJECT": GatekeeperDecision(
+            instrument_key="NSE_EQ|REJECT",
+            symbol="REJECT",
+            passed=False,
+            signal_tier="REJECTED",
+            score=0,
+            features={},
+        ),
+    }
+    future = Future()
+
+    with (
+        patch.object(pipeline, "_token", return_value="token"),
+        patch.object(
+            pipeline._PIPELINE_EXECUTOR,
+            "submit",
+            return_value=future,
+        ) as submit,
+    ):
+        pipeline._start_stage3_batch(
+            state,
+            _UNIVERSE,
+            instrument_keys={"NSE_EQ|ABC"},
+        )
+
+    assert state["stage3_future"] is future
+    assert state["statuses"][3] == "running"
+    assert [decision.instrument_key for decision in submit.call_args.args[1]] == [
+        "NSE_EQ|ABC"
+    ]
+
+
 def test_automatic_portfolio_pipeline_defers_external_stage3_enrichment():
     from services.stage2_feature_gatekeeper import GatekeeperDecision
 
@@ -2183,7 +2199,7 @@ def test_stage3_bulk_cache_hit_skips_per_stock_enrichment_calls():
     fetch.assert_not_called()
 
 
-def test_snapshot_hydration_does_not_claim_visible_enrichment_is_running():
+def test_snapshot_hydration_does_not_bulk_load_stage3():
     from services.stage2_feature_gatekeeper import GatekeeperDecision
 
     state = pipeline._new_pipeline_state("universe")

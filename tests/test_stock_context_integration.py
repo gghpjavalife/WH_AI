@@ -2,7 +2,7 @@ import io
 import json
 import unittest
 from contextlib import redirect_stdout
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 

@@ -1,6 +1,5 @@
 import gzip
 import json
-import sqlite3
 import tempfile
 import time
 import unittest
@@ -492,33 +491,15 @@ class Stage0Tests(unittest.TestCase):
         self.assertEqual(retry["retry_after"], now + 60)
         self.assertEqual(retry["error"], "Provider backoff")
 
-    def test_fundamental_reads_retain_values_from_the_previous_local_cache(self):
-        connection = sqlite3.connect(self.database)
-        try:
-            connection.execute(
-                "CREATE TABLE fundamentals_queue ("
-                "symbol TEXT PRIMARY KEY, status TEXT, data_json TEXT)"
-            )
-            connection.execute(
-                "INSERT INTO fundamentals_queue(symbol, status, data_json) "
-                "VALUES(?, ?, ?)",
-                ("ABC", "COMPLETED", '{"summaryProfile":{"sector":"Energy"}}'),
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
+    def test_fundamental_reads_do_not_fall_back_to_local_sqlite(self):
         with (
             patch.object(stage0, "turso_is_configured", return_value=True),
             patch.object(stage0, "read_fundamental_records", return_value=[]),
-            patch.object(stage0, "LEGACY_STAGE0_DB_PATH", self.database),
+            patch("sqlite3.connect", side_effect=AssertionError("unexpected SQLite read")),
         ):
             fundamentals = stage0.get_fundamental_snapshots(["ABC", "MISSING"])
 
-        self.assertEqual(
-            fundamentals,
-            {"ABC": {"summaryProfile": {"sector": "Energy"}}},
-        )
+        self.assertEqual(fundamentals, {})
 
     def test_rate_limited_batch_is_returned_to_resumable_queue(self):
         stage0.enqueue_fundamentals([{"symbol": "ABC"}])

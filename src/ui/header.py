@@ -38,22 +38,14 @@ def render_feature_badges() -> None:
             st.markdown("**AI-assisted portfolio and market review**")
             st.markdown(
                 "Run a full-portfolio review or a workspace-specific analysis "
-                "for equity, trades, mutual funds, and the F&O workspace. "
-                "Depending on the selected mode, the AI can summarize holdings "
-                "and risks or draft a hypothetical deployment plan with candidate "
-                "scores and explanations."
+                "for equity, trades, mutual funds, and F&O. Analysis uses the "
+                "selected provider, model, and key; provider quotas or charges "
+                "may apply."
             )
             st.markdown(
-                "- Market research and scanners show technical indicators and "
-                "signals from public historical data; they do not guarantee "
-                "future performance.\n"
-                "- Portfolio AI analysis runs only when you submit it and uses "
-                "the provider, model, and key you selected. Provider quotas or "
-                "charges may apply.\n"
-                "- Recommendations are advisory. They are checked by JEV rules "
-                "and are never submitted automatically.\n"
-                "- **Ask the AI guide** is a separate local app guide and "
-                "does not use an AI key."
+                "Recommendations are advisory, are checked by JEV rules, and "
+                "are never submitted automatically. Market research and scanner "
+                "signals do not guarantee future performance."
             )
             st.markdown(
                 "[Google AI Studio and Gemini API](https://ai.google.dev/gemini-api/docs) · "
@@ -100,9 +92,7 @@ def render_feature_badges() -> None:
 
 def render_header(
     *,
-    render_share: Callable[[], None],
     render_settings: Callable[[], None],
-    render_agent: Callable[[], None],
 ) -> None:
     with st.container(border=True, gap="medium"):
         with st.container(
@@ -120,9 +110,7 @@ def render_header(
                 gap="small",
                 wrap=True,
             ):
-                render_share()
                 render_settings()
-                render_agent()
         with st.container(
             horizontal=True,
             horizontal_alignment="distribute",

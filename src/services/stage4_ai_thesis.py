@@ -1,4 +1,4 @@
-"""Jev input/output firewall and explicitly invoked structured AI thesis engine."""
+﻿"""Jev input/output firewall and explicitly invoked structured AI thesis engine."""
 
 from __future__ import annotations
 

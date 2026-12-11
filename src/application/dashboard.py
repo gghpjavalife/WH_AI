@@ -5,17 +5,26 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import re
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time as datetime_time, timedelta
 from math import isfinite
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import pandas as pd
 import requests
 import streamlit as st
+
+from application.configuration import initialize_configuration
+
+initialize_configuration()
+
 from google.genai.errors import APIError
 
 from brokers.factory import (
@@ -25,8 +34,8 @@ from brokers.factory import (
     BrokerInterface,
     DhanAdapter,
     GenericDynamicAdapter,
-    UpstoxAdapter,
-    ZerodhaAdapter,
+    UpstoxAdapter,  # noqa: F401 - compatibility re-export
+    ZerodhaAdapter,  # noqa: F401 - compatibility re-export
 )
 from core.constants import (
     AppNavigation,
@@ -44,8 +53,7 @@ from features.trades.rules import (
     buy_execution_block_reason,
 )
 from features.analysis.panel import (
-    portfolio_analysis_is_configured,
-    render_analysis_panel,
+    analysis_is_configured,
 )
 from features.analysis.holdings import _cancel_holding_jobs
 from features.home.workspace import (
@@ -53,18 +61,12 @@ from features.home.workspace import (
     sync_home_holdings_scanner_cache,
 )
 from features.cart.workspace import render_cart_workspace
-from features.portfolio.metrics import calculate_allocation
-from features.equities.scanner import cancel_scanner_jobs, render_market_scanner
-from features.derivatives.workspace import render_derivatives_workspace
+from features.equities.scanner import (
+    cancel_scanner_jobs,
+    render_market_scanner,  # noqa: F401 - compatibility re-export
+)
 from features.equities.workspace import render_equities_workspace
-from features.mutual_funds.workspace import (
-    render_mutual_funds_workspace,
-    validate_mutual_funds,
-)
-from features.trades.workspace import render_trades_workspace
-from features.mutual_funds.research import (
-    render_local_asset_research as render_local_asset_research_view,
-)
+from features.mutual_funds.validation import validate_mutual_funds
 from core.logging import log_failure, log_success
 from services.cloud import (
     clear_legacy_dynamic_brokers,
@@ -73,15 +75,8 @@ from services.cloud import (
 )
 from services.analysis_jobs import (
     submit_analysis_task,
-    submit_portfolio_analysis,
 )
-from services.stage0_bootstrap import (
-    enqueue_fundamentals,
-    read_stage0_cache,
-    request_stage0_refresh,
-    stage0_cache_is_fresh,
-    start_fundamentals_worker,
-)
+from services.ai import ask_llm_agent
 from services.user_settings import load_user_settings
 from services.database import DatabaseError, DatabaseSecurityError
 from storage import StorageRequestPending, get_storage_provider
@@ -91,7 +86,6 @@ from storage.indexeddb_provider import (
 )
 from security.oauth import consume_oauth_state_context, create_oauth_state
 from core.config import settings
-from application.help import answer_app_help_question
 from ui.helpers import (
     app_animation_css,
     gold_theme_css,
@@ -102,6 +96,8 @@ from ui.helpers import (
 from ui.header import render_brand_lockup, render_header
 from ui.footer import render_footer
 from ui.user_settings import (
+    BROKER_CHOICES,
+    BROKER_IDS,
     apply_settings_to_session,
     default_broker_callback_url,
     open_user_settings_for_broker_credentials,
@@ -114,7 +110,20 @@ from services.ai import (
 )
 
 APP_TITLE = settings.app_title
-APP_TAB_LABELS = tuple(tab.value for tab in AppTab)
+APP_TAB_LABELS = ("Portfolio", "Positions", "Explore", "Cart")
+APP_EXPLORE_TAB_LABELS = (
+    AppTab.EQUITIES.value,
+    AppTab.DEBTS.value,
+    AppTab.DERIVATIVES.value,
+    AppTab.MUTUAL_FUNDS.value,
+)
+APP_EXPLORE_TAB_ICONS = {
+    AppTab.EQUITIES.value: ":material/show_chart:",
+    AppTab.DEBTS.value: ":material/account_balance:",
+    AppTab.DERIVATIVES.value: ":material/query_stats:",
+    AppTab.MUTUAL_FUNDS.value: ":material/savings:",
+}
+APP_ROUTE_LABELS = tuple(tab.value for tab in AppTab)
 APP_TABS = tuple(tab.value for tab in AppNavigation)
 MUTUAL_FUND_COLUMNS = mutual_fund_column_names()
 PORTFOLIO_COLUMNS = portfolio_column_names()
@@ -239,31 +248,40 @@ def _user_is_authenticated() -> bool:
 def _initialize_session() -> None:
     defaults = {
         "login_steps": [], "dynamic_broker_states": {}, "user_preferences": {},
-        "chat_history": [], "stock_cart": [], "max_allocation_pct": 100.0,
+        "stock_cart": [], "max_allocation_pct": 30.0,
         "realized_daily_loss_pct": 0.0, "broker_profile_name": "",
         "broker_profile_identifier": "", "profile_fetch_attempted": False,
         "buy_lock_until": None, "broker_state": None, "broker_name": None,
-        "token": None, "portfolio": pd.DataFrame(columns=PORTFOLIO_COLUMNS),
+        "token": None,         "portfolio": pd.DataFrame(columns=PORTFOLIO_COLUMNS),
         "equity_holdings": pd.DataFrame(columns=PORTFOLIO_COLUMNS),
         "mutual_funds": pd.DataFrame(columns=MUTUAL_FUND_COLUMNS),
-        "mutual_fund_error": None, "mutual_fund_updated_at": None,
-        "mutual_fund_manual_import": False, "mutual_fund_upload_digest": None,
-        "mutual_fund_upload_error": None, "balance": 0.0, "last_sync": None,
+        "balance": 0.0, "last_sync": None,
         "broker_refresh_backoff_until": None,
         "home_broker_auto_refresh": True,
         "broker_initial_sync_pending": False,
         "last_sync_attempt": None, "sync_failed": False, "broker_data_errors": {},
         "risk_high_water": {}, "risk_alerts": [], "risk_errors": [],
-        "alerted_risk_channels": [], "analysis_result": None,
+        "alerted_risk_channels": [],
         "analysis_results": {}, "analysis_timestamps": {}, "analysis_metadata": {},
-        "analysis_errors": {}, "portfolio_overview_analysis": None,
-        "portfolio_overview_timestamp": None, "portfolio_overview_metadata": None,
+        "analysis_errors": {},
         "analysis_price_errors": {}, "ai_settings_prompt": "",
         "llm_provider_settings": {}, "planning_budget_inr": 100_000.0,
         "analysis_live_prices": {}, "analysis_live_prices_updated_at": None,
+        "registered_broker_profiles": [
+            {
+                "id": BROKER_IDS[broker],
+                "name": broker,
+                "type": broker,
+                "active": True,
+                "description": "",
+                "configuration": {},
+            }
+            for broker in BROKER_CHOICES
+        ],
+        "selected_broker": BROKER_CHOICES[0],
         "market_ai_candidates": [], "market_ai_candidates_updated_at": None,
-        "analysis_price_error": None, "approved_trades": [],
-        "approved_trades_by_scope": {}, "audit_trail": [], "audit_trails_by_scope": {},
+        "analysis_price_error": None,
+        "approved_trades_by_scope": {}, "audit_trails_by_scope": {},
         "enabled_jev_rules": [1, 2, 3, 4, 5, 6],
         "jev_rule_selection_before_analysis": [1, 2, 3, 4, 5, 6],
         "jev_rule_selection_after_analysis": [1, 2, 3, 4, 5, 6],
@@ -271,11 +289,20 @@ def _initialize_session() -> None:
         "pending_broker_adapter": None, "pending_login_url": None,
         "pending_redirect_url": None, "pending_oauth_fingerprint": None,
         "pending_oauth_expires_at": None,
-        "_stage0_bootstrap": {},
         "idb_hydrated": False,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
+    for key in (
+        "chat_history",
+        "home_portfolio_ai_current_hash",
+        "home_portfolio_ai_theses",
+        "home_total_portfolio_value",
+        "home_scanner_published_at_ist",
+        "home_scanner_read_error",
+        "home_fno_positions",
+    ):
+        st.session_state.pop(key, None)
     for key in ("sidebar_openrouter_api_key", "user_llm_api_key_openrouter",
                 "llm_model_selection_openrouter"):
         st.session_state.pop(key, None)
@@ -318,9 +345,7 @@ def _render_oauth_tab_link(label: str, url: str) -> None:
 
 def _render_app_header() -> None:
     render_header(
-        render_share=_render_portfolio_share,
         render_settings=lambda: render_user_settings(_tenant_identifier()),
-        render_agent=_render_agent,
     )
 
 
@@ -331,71 +356,6 @@ def _tenant_identifier() -> str:
         if email or subject:
             return email or subject
     return "local-user"
-
-
-def _stage0_use_snapshot(snapshot: dict[str, Any]) -> None:
-    state = st.session_state.setdefault("_stage0_bootstrap", {})
-    snapshot_epoch = int(snapshot["server_epoch"])
-    if snapshot_epoch > int(state.get("server_epoch") or 0):
-        state["full_rerun_needed"] = True
-    state["server_epoch"] = snapshot_epoch
-    state["universe"] = snapshot["universe"]
-    state["macro"] = snapshot["macro"]
-    state["status"] = "ready"
-    if not state.get("fundamentals_queued"):
-        enqueue_fundamentals(snapshot["universe"])
-        start_fundamentals_worker()
-        state["fundamentals_queued"] = True
-
-
-def _render_stage0_bootstrap() -> None:
-    """Hydrate the server cache and poll nonblocking refreshes."""
-    state = st.session_state.setdefault("_stage0_bootstrap", {})
-    cached = read_stage0_cache()
-    if cached:
-        current_epoch = int(state.get("server_epoch") or 0)
-        if cached["server_epoch"] > current_epoch:
-            _stage0_use_snapshot(cached)
-        if not stage0_cache_is_fresh(cached) and state.get("status") != "refreshing":
-            _schedule_stage0_refresh(state)
-
-    if not cached and state.get("status") not in {"refreshing", "error"}:
-        _schedule_stage0_refresh(state)
-
-    if state.get("status") == "refreshing":
-        future = state.get("refresh_future")
-        if future is not None and future.done():
-            error = future.exception()
-            if error is not None:
-                state["status"] = "error"
-                state["refresh_error"] = str(error)
-    if state.get("status") == "error" and time.time() >= float(
-        state.get("refresh_after", 0)
-    ):
-        _schedule_stage0_refresh(state)
-    if state.get("refresh_error"):
-        st.warning(f"Stage 0 data refresh failed: {state['refresh_error']}")
-    ready_epoch = int(state.get("server_epoch") or 0)
-    if state.get("full_rerun_needed") and ready_epoch > 0:
-        state["full_rerun_needed"] = False
-        state["full_rerun_epoch"] = ready_epoch
-        st.rerun()
-
-
-def _render_stage0_bootstrap_fragment(
-    run_every: str | int | None,
-) -> None:
-    st.fragment(run_every=run_every)(_render_stage0_bootstrap)()
-
-
-def _schedule_stage0_refresh(state: dict[str, Any]) -> None:
-    now = time.time()
-    if now < float(state.get("refresh_after", 0)):
-        return
-    future = request_stage0_refresh()
-    state["refresh_future"] = future
-    state["refresh_after"] = now + 60
-    state["status"] = "refreshing"
 
 
 def _load_user_settings_for_user() -> None:
@@ -426,19 +386,6 @@ def _load_user_settings_for_user() -> None:
     st.session_state["user_settings_error"] = None
     st.session_state["idb_hydrated"] = True
 
-
-def _clear_legacy_analysis_storage() -> None:
-    if st.session_state.get("legacy_analysis_storage_cleared"):
-        return
-    try:
-        get_storage_provider(settings).delete_collection("portfolio_analysis")
-    except StorageRequestPending:
-        return
-    except (OSError, RuntimeError, DatabaseError, ValueError) as error:
-        log_failure("Legacy analysis storage cleanup", error)
-        st.warning("Previously saved AI analysis could not be cleared from this device.")
-        return
-    st.session_state.legacy_analysis_storage_cleared = True
 
 
 def _clear_legacy_cloud_brokers_for_user() -> None:
@@ -477,9 +424,9 @@ def _render_header_tabs() -> str:
         if isinstance(current_navigation, str)
         else None
     )
-    selected_index = None
+    selected_route = None
     if legacy_target is not None:
-        selected_index = APP_TAB_LABELS.index(legacy_target.value)
+        selected_route = legacy_target.value
     elif isinstance(current_navigation, str):
         canonical_navigation = current_navigation
         for status_label in (" · Constructive", " · Review", " · Risk"):
@@ -488,73 +435,184 @@ def _render_header_tabs() -> str:
             canonical_navigation = canonical_navigation.replace(
                 f" {status_icon} ", " "
             )
-        if canonical_navigation in APP_TABS:
-            selected_index = APP_TABS.index(canonical_navigation)
-        elif canonical_navigation in APP_TAB_LABELS:
-            selected_index = APP_TAB_LABELS.index(canonical_navigation)
+        if canonical_navigation in APP_ROUTE_LABELS:
+            selected_route = canonical_navigation
+        elif canonical_navigation == "Portfolio":
+            selected_route = AppTab.HOME.value
+        elif canonical_navigation == "Positions":
+            selected_route = AppTab.TRADES.value
+        elif canonical_navigation == "Explore":
+            explore_route = st.session_state.get(
+                "_app_explore_navigation_control", AppTab.EQUITIES.value
+            )
+            selected_route = (
+                explore_route
+                if explore_route in APP_EXPLORE_TAB_LABELS
+                else AppTab.EQUITIES.value
+            )
+        elif canonical_navigation == "Debt":
+            selected_route = AppTab.DEBTS.value
+        elif canonical_navigation in APP_TABS:
+            selected_route = {
+                AppNavigation.HOME.value: AppTab.HOME.value,
+                AppNavigation.EQUITIES.value: AppTab.EQUITIES.value,
+                AppNavigation.TRADES.value: AppTab.TRADES.value,
+                AppNavigation.DERIVATIVES.value: AppTab.DERIVATIVES.value,
+                AppNavigation.MUTUAL_FUNDS.value: AppTab.MUTUAL_FUNDS.value,
+                AppNavigation.CART.value: AppTab.CART.value,
+            }[canonical_navigation]
     st.session_state["_run_seq"] = st.session_state.get("_run_seq", 0) + 1
     returning_home = st.session_state.pop("return_to_home", False)
     if returning_home:
-        selected_index = 0
+        selected_route = AppTab.HOME.value
 
-    if selected_index is None:
-        selected_index = 0
-    if returning_home or "_app_navigation_control" not in st.session_state:
-        st.session_state["_app_navigation_control"] = APP_TAB_LABELS[selected_index]
+    if selected_route not in APP_ROUTE_LABELS:
+        selected_route = AppTab.HOME.value
+    route_parent = {
+        AppTab.HOME.value: "Portfolio",
+        AppTab.TRADES.value: "Positions",
+        AppTab.EQUITIES.value: "Explore",
+        AppTab.DEBTS.value: "Explore",
+        AppTab.DERIVATIVES.value: "Explore",
+        AppTab.MUTUAL_FUNDS.value: "Explore",
+        AppTab.CART.value: "Cart",
+    }
+    current_parent = st.session_state.get("_app_navigation_control")
+    if returning_home or current_parent not in APP_TAB_LABELS:
+        st.session_state["_app_navigation_control"] = route_parent[selected_route]
+    if (
+        selected_route in APP_EXPLORE_TAB_LABELS
+        and "_app_explore_navigation_control" not in st.session_state
+    ):
+        st.session_state["_app_explore_navigation_control"] = selected_route
     cart_items = st.session_state.get("stock_cart", [])
     cart_count = len(cart_items) if isinstance(cart_items, (list, tuple)) else 0
     workspace_icons = {
-        AppTab.HOME.value: ":material/home:",
-        AppTab.EQUITIES.value: ":material/show_chart:",
-        AppTab.TRADES.value: ":material/swap_horiz:",
-        AppTab.DERIVATIVES.value: ":material/query_stats:",
-        AppTab.MUTUAL_FUNDS.value: ":material/savings:",
-        AppTab.CART.value: ":material/shopping_cart:",
+        "Portfolio": ":material/home:",
+        "Positions": ":material/swap_horiz:",
+        "Explore": ":material/explore:",
+        "Cart": ":material/shopping_cart:",
     }
 
     def workspace_label(value: str) -> str:
-        title = f"Cart ({cart_count})" if value == AppTab.CART.value else value
+        title = f"Cart ({cart_count})" if value == "Cart" else value
         return f"{workspace_icons[value]} {title}"
+
+    def explore_workspace_label(value: str) -> str:
+        return f"{APP_EXPLORE_TAB_ICONS[value]} {value}"
 
     with st.container(key="app_navigation_tabs"):
         st.html(
             """
             <style>
               div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"] {
-                border:1px solid rgba(192,148,62,.72);
-                border-radius:999px;
-                padding:.24rem;
-                background:rgba(120,130,145,.06);
+                border:1px solid rgba(192,148,62,.52);
+                border-radius:14px;
+                padding:5px;
+                background:linear-gradient(180deg,rgba(27,35,49,.96),rgba(13,19,29,.96));
+                box-shadow:0 8px 24px rgba(0,0,0,.22);
               }
               div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"] button {
-                border:1px solid transparent;
-                border-radius:999px;
-                transition:background .16s ease,border-color .16s ease;
+                min-height:48px !important;
+                border:1px solid rgba(255,255,255,.035);
+                border-radius:9px;
+                margin:0 3px;
+                padding:0 14px;
+                font-weight:600;
+                font-size:.96rem;
+                transition:background .16s ease,border-color .16s ease,color .16s ease;
+              }
+              div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"]
+              button [data-testid="stIconMaterial"] {
+                font-size:1.18rem !important;
               }
               div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"] button:hover {
-                border-color:rgba(192,148,62,.72);
+                border-color:rgba(192,148,62,.7);
+                background:rgba(192,148,62,.10);
               }
               div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"]
               button[aria-pressed="true"] {
-                border:1px solid #c0943e;
-                background:rgba(192,148,62,.18);
-                color:inherit;
-                font-weight:650;
+                border:1px solid rgba(192,148,62,.9);
+                background:linear-gradient(180deg,rgba(192,148,62,.28),rgba(192,148,62,.13));
+                color:#f8fafc;
+                font-weight:700;
+                box-shadow:inset 0 1px rgba(255,255,255,.10),0 4px 14px rgba(0,0,0,.18);
+              }
+              div[class*="st-key-app_navigation_tabs"] [data-testid="stSegmentedControl"] button:focus-visible {
+                outline:2px solid rgba(192,148,62,.9);
+                outline-offset:2px;
+              }
+              div[class*="st-key-app_explore_navigation_tabs"] [data-testid="stSegmentedControl"] {
+                border:1px solid rgba(192,148,62,.28);
+                border-radius:12px;
+                padding:5px;
+                background:rgba(15,21,32,.72);
+              }
+              div[class*="st-key-app_explore_navigation_tabs"] [data-testid="stSegmentedControl"] button {
+                min-height:44px !important;
+                border:1px solid transparent;
+                border-radius:8px;
+                margin:0 3px;
+                padding:0 12px;
+                font-weight:600;
+                font-size:.92rem;
+              }
+              div[class*="st-key-app_explore_navigation_tabs"] [data-testid="stSegmentedControl"]
+              button [data-testid="stIconMaterial"] {
+                font-size:1.12rem !important;
+              }
+              div[class*="st-key-app_explore_navigation_tabs"] [data-testid="stSegmentedControl"]
+              button[aria-pressed="true"] {
+                border:1px solid rgba(192,148,62,.82);
+                background:rgba(192,148,62,.16);
+                color:#f8fafc;
+                font-weight:700;
               }
             </style>
             """
         )
         st.segmented_control(
-            "Workspace",
+            "Main workspace",
             APP_TAB_LABELS,
             key="_app_navigation_control",
             format_func=workspace_label,
             label_visibility="collapsed",
             width="stretch",
         )
-    selected = str(st.session_state["_app_navigation_control"])
-    st.session_state["app_navigation"] = selected
-    return selected
+    parent = str(st.session_state["_app_navigation_control"])
+    if parent == "Explore":
+        if (
+            st.session_state.get("_app_explore_navigation_control")
+            not in APP_EXPLORE_TAB_LABELS
+        ):
+            st.session_state["_app_explore_navigation_control"] = (
+                AppTab.EQUITIES.value
+            )
+        with st.container(key="app_explore_navigation_tabs"):
+            st.segmented_control(
+                "Explore workspace",
+                APP_EXPLORE_TAB_LABELS,
+                key="_app_explore_navigation_control",
+                format_func=explore_workspace_label,
+                label_visibility="collapsed",
+                width="stretch",
+            )
+        explore_route = str(
+            st.session_state["_app_explore_navigation_control"]
+        )
+        selected_route = (
+            explore_route
+            if explore_route in APP_EXPLORE_TAB_LABELS
+            else AppTab.EQUITIES.value
+        )
+    else:
+        selected_route = {
+            "Portfolio": AppTab.HOME.value,
+            "Positions": AppTab.TRADES.value,
+            "Cart": AppTab.CART.value,
+        }.get(parent, AppTab.HOME.value)
+    st.session_state["app_navigation"] = selected_route
+    return selected_route
 
 
 def _render_broker_credential_field(
@@ -614,30 +672,6 @@ def _reset_dashboard_broker_credentials() -> None:
     st.session_state.pop("dashboard_broker_credentials_loaded_for", None)
 
 
-def _render_inline_help_label(label: str, explanation: str) -> None:
-    with st.container(
-        horizontal=True,
-        width="content",
-        vertical_alignment="center",
-        gap="xxsmall",
-    ):
-        st.markdown(label, width="content")
-        with st.popover(
-            ":material/help:",
-            type="tertiary",
-            help=explanation,
-        ):
-            st.write(explanation)
-
-
-def _is_trading_session() -> bool:
-    now = datetime.now(ZoneInfo(settings.timezone))
-    return (
-        now.weekday() < 5
-        and settings.trading_session_start
-        <= now.time()
-        <= settings.trading_session_end
-    )
 
 
 def _is_nse_market_hours_ist(now: datetime | None = None) -> bool:
@@ -778,7 +812,6 @@ def _clear_broker_login_inputs() -> None:
     st.session_state.broker_profile_identifier = ""
     st.session_state.profile_fetch_attempted = False
     st.session_state.buy_lock_until = None
-    st.session_state.chat_history = []
 
 
 def _authenticate_angel_one() -> None:
@@ -882,39 +915,27 @@ def _complete_broker_login(
     st.session_state.broker_profile_name = ""
     st.session_state.profile_fetch_attempted = False
     st.session_state.buy_lock_until = None
-    st.session_state.chat_history = []
     st.session_state.return_to_home = True
     st.session_state.last_sync = None
     st.session_state.last_sync_attempt = None
     st.session_state.broker_data_errors = {}
     st.session_state.alerted_risk_channels = []
     st.session_state.risk_high_water = {}
-    st.session_state.analysis_result = None
     st.session_state.analysis_results = {}
     st.session_state.analysis_timestamps = {}
     st.session_state.analysis_metadata = {}
     st.session_state.analysis_errors = {}
-    st.session_state.portfolio_overview_analysis = None
-    st.session_state.portfolio_overview_timestamp = None
-    st.session_state.portfolio_overview_metadata = None
     st.session_state.analysis_price_errors = {}
     st.session_state.analysis_price_error = None
     st.session_state.analysis_live_prices = {}
     st.session_state.analysis_live_prices_updated_at = None
     st.session_state.broker_profile_identifier = ""
-    st.session_state.approved_trades = []
     st.session_state.approved_trades_by_scope = {}
-    st.session_state.audit_trail = []
     st.session_state.audit_trails_by_scope = {}
     st.session_state.portfolio = pd.DataFrame(columns=PORTFOLIO_COLUMNS)
     st.session_state.equity_holdings = pd.DataFrame(columns=PORTFOLIO_COLUMNS)
     st.session_state.mutual_funds = pd.DataFrame(columns=MUTUAL_FUND_COLUMNS)
     st.session_state.balance = 0.0
-    st.session_state.mutual_fund_manual_import = broker_name in {
-        "Angel One",
-        "Dhan",
-    }
-    st.session_state.mutual_fund_error = None
     st.session_state.pending_broker_name = None
     st.session_state.pending_broker_adapter = None
     st.session_state.pending_login_url = None
@@ -1369,7 +1390,6 @@ def _show_login() -> None:
             _render_analysis_progress(run_every=None)
         if selected_workspace == AppTab.HOME.value:
             _render_broker_connection()
-            _render_portfolio_ai_review()
         elif selected_workspace == AppTab.CART.value:
             render_cart_workspace()
         else:
@@ -1419,8 +1439,7 @@ def _polling_sequence() -> None:
                     except BrokerCapabilityError as error:
                         if feed != "mutual_funds":
                             raise
-                        st.session_state.mutual_fund_error = str(error)
-                        st.session_state.mutual_fund_manual_import = True
+                        data_errors[feed] = str(error)
                     except (
                         BrokerAPIError,
                         requests.RequestException,
@@ -1436,8 +1455,6 @@ def _polling_sequence() -> None:
                             data_errors[feed] = (
                                 f"{diagnostic} The last successful data remains available."
                             )
-                            st.session_state.mutual_fund_error = diagnostic
-                            st.session_state.mutual_fund_manual_import = True
                         else:
                             data_errors[feed] = diagnostic
                     else:
@@ -1462,23 +1479,8 @@ def _polling_sequence() -> None:
                                 data_errors[feed] = (
                                     f"{diagnostic} The last successful data remains available."
                                 )
-                                st.session_state.mutual_fund_error = diagnostic
-                                st.session_state.mutual_fund_manual_import = True
                                 continue
                             st.session_state.mutual_funds = broker_funds
-                            st.session_state.mutual_fund_error = (
-                                "The connected broker returned no mutual-fund holdings. "
-                                "Confirm they are in this broker account or import a "
-                                "current statement CSV."
-                                if broker_funds.empty
-                                else None
-                            )
-                            st.session_state.mutual_fund_manual_import = (
-                                broker_funds.empty
-                            )
-                            st.session_state.mutual_fund_updated_at = datetime.now(
-                                ZoneInfo(settings.timezone)
-                            )
                             item_count = len(broker_funds)
                         log_success(
                             operations[feed],
@@ -1494,16 +1496,13 @@ def _polling_sequence() -> None:
 
         if data_refreshed:
             st.session_state.last_sync = datetime.now(ZoneInfo(settings.timezone))
-            sync_home_holdings_scanner_cache(
-                st.session_state.equity_holdings,
-                st.session_state.portfolio,
-                show_status=False,
-            )
+            sync_home_holdings_scanner_cache(st.session_state.portfolio)
             if not data_errors:
                 st.toast(
                     f"{broker_name} portfolio data refreshed.",
                     icon=":material/check_circle:",
                 )
+            st.rerun(scope="app")
 
     equity_holdings = st.session_state.equity_holdings
     portfolio = st.session_state.portfolio
@@ -1677,10 +1676,6 @@ def _record_analysis_failure(scope: str, message: str) -> None:
     st.session_state.analysis_timestamps.pop(scope, None)
     st.session_state.analysis_metadata.pop(scope, None)
     st.session_state.approved_trades_by_scope[scope] = []
-    if scope == "portfolio_overview":
-        st.session_state.portfolio_overview_analysis = None
-        st.session_state.portfolio_overview_timestamp = None
-        st.session_state.portfolio_overview_metadata = None
 
 
 def _complete_analysis_job(job: dict[str, Any]) -> None:
@@ -1773,17 +1768,6 @@ def _complete_analysis_job(job: dict[str, Any]) -> None:
         _record_analysis_failure(scope, f"Portfolio analysis failed: {error}")
         return
 
-    if job.get("portfolio_overview_only"):
-        st.session_state.portfolio_overview_analysis = analysis
-        analyzed_at = datetime.now(ZoneInfo(settings.timezone)).isoformat()
-        st.session_state.portfolio_overview_timestamp = analyzed_at
-        st.session_state.portfolio_overview_metadata = {
-            "provider": provider,
-            "model": selected_model,
-        }
-        st.session_state.analysis_errors.pop("portfolio_overview", None)
-        return
-
     engine = JevRuleEngine(
         {
             "cash_balance": min(
@@ -1816,11 +1800,6 @@ def _complete_analysis_job(job: dict[str, Any]) -> None:
         "selected_rule_numbers"
     ]
     st.session_state.analysis_errors.pop(scope, None)
-    if scope == "all":
-        st.session_state.analysis_result = analysis
-        st.session_state.approved_trades = trades
-        st.session_state.audit_trail = audit_trail
-
 def _render_analysis_progress_content() -> None:
     job = st.session_state.get("analysis_job")
     if not job:
@@ -1874,9 +1853,7 @@ def _submit_analysis_request(
         for ticker, price in live_prices.items()
     }
     st.session_state.analysis_price_errors[scope] = price_error
-    if scope == "all":
-        st.session_state.analysis_price_error = price_error
-    if scope in {"all", "equity", "trading"}:
+    if scope in {"equity", "trading"}:
         st.session_state.analysis_live_prices_updated_at = datetime.now(
             ZoneInfo(settings.timezone)
         )
@@ -1892,7 +1869,7 @@ def _submit_analysis_request(
         )
     )
     market_candidates = job["market_candidates"]
-    if scope in {"all", "equity", "trading"}:
+    if scope in {"equity", "trading"}:
         priced_candidates = [
             item
             for item in market_candidates
@@ -1917,7 +1894,8 @@ def _submit_analysis_request(
         candidate_tickers = []
     job["live_prices"] = live_prices
     job["stage"] = "ai"
-    job["future"] = submit_portfolio_analysis(
+    job["future"] = submit_analysis_task(
+        ask_llm_agent,
         portfolio_summary=job["summary"],
         available_cash=job["planning_budget"],
         market_context=context,
@@ -1930,9 +1908,8 @@ def _submit_analysis_request(
     )
 
 
-def _run_analysis(scope: str = "all") -> None:
+def _run_analysis(scope: str = "trading") -> None:
     scope_titles = {
-        "all": "entire portfolio",
         "equity": "equity holdings",
         "trading": "trading positions",
         "options": "options",
@@ -2028,11 +2005,6 @@ def _render_analysis_progress(
         [equity_holdings, positions], ignore_index=True
     ).drop_duplicates(subset=["Ticker", "Qty", "Avg_Price"], keep="last")
     summary_by_scope = {
-        "all": {
-            "long_term_equity_holdings": equity_holdings.to_dict(orient="records"),
-            "open_trading_positions": positions.to_dict(orient="records"),
-            "mutual_fund_holdings": mutual_funds.to_dict(orient="records"),
-        },
         "equity": {"equity_holdings": equity_holdings.to_dict(orient="records")},
         "trading": {"trading_positions": positions.to_dict(orient="records")},
         "options": {"options_positions": []},
@@ -2040,7 +2012,6 @@ def _render_analysis_progress(
         "mutual_funds": {"mutual_fund_holdings": mutual_funds.to_dict(orient="records")},
     }
     scoped_portfolio = {
-        "all": equity_and_positions,
         "equity": equity_holdings,
         "trading": positions,
     }.get(scope, pd.DataFrame(columns=PORTFOLIO_COLUMNS))
@@ -2065,7 +2036,7 @@ def _render_analysis_progress(
         if isinstance(item, dict) and item.get("Ticker")
     ]
     quote_tickers: list[str] = []
-    if scope in {"all", "equity", "trading"}:
+    if scope in {"equity", "trading"}:
         portfolio_tickers = (
             equity_and_positions["Ticker"].dropna().astype(str).str.strip().str.upper()
             .tolist()
@@ -2110,7 +2081,7 @@ def _render_analysis_progress(
     }
     adapter = st.session_state.get("broker_state")
     token = st.session_state.get("token")
-    if scope in {"all", "equity", "trading"} and adapter and token:
+    if scope in {"equity", "trading"} and adapter and token:
         job["broker_name"] = str(st.session_state.get("broker_name", "broker"))
         job["future"] = submit_analysis_task(
             adapter.fetch_live_prices,
@@ -2120,118 +2091,25 @@ def _render_analysis_progress(
     else:
         price_error = (
             f"No live broker quote feed is configured for {scope_titles[scope]}; "
-            "this run is portfolio review only."
-            if scope not in {"all", "equity", "trading"}
+            "this run uses only the supplied workspace data."
+            if scope not in {"equity", "trading"}
             else "No broker is connected, so live quotes and price-based deployments "
-            "are unavailable. Portfolio analysis can still run on the supplied data."
+            "are unavailable. Scoped analysis can still run on the supplied data."
         )
         _submit_analysis_request(job, {}, price_error)
     st.session_state["analysis_job"] = job
     st.rerun(scope="app")
 
 
-def _run_portfolio_overview() -> None:
-    active_job = st.session_state.get("analysis_job")
-    if active_job and not active_job["future"].done():
-        return
-
-    provider = str(
-        st.session_state.get("llm_provider", LLMProvider.GEMINI.value)
-    )
-    provider_slug = provider.lower().replace(" ", "_").replace("-", "_")
-    api_key_widget = (
-        "user_gemini_api_key"
-        if provider == LLMProvider.GEMINI
-        else f"user_llm_api_key_{provider_slug}"
-    )
-    api_key = str(st.session_state.get(api_key_widget) or "").strip()
-    model = str(
-        st.session_state.get(
-            f"llm_model_selection_{provider_slug}",
-            settings.llm_provider_models[provider][0]
-            if settings.llm_provider_models.get(provider)
-            else "",
-        )
-    ).strip()
-    if not api_key or not model:
-        _record_analysis_failure(
-            "portfolio_overview",
-            f"Set a {provider} API key and model in User settings before analysis.",
-        )
-        return
-
-    provider_base_url = (
-        str(
-            st.session_state.get("llm_custom_base_url")
-            or settings.llm_custom_base_url
-        ).strip()
-        if provider == LLMProvider.CUSTOM_OPENAI_COMPATIBLE
-        else None
-    )
-    if provider == LLMProvider.CUSTOM_OPENAI_COMPATIBLE and not provider_base_url:
-        _record_analysis_failure(
-            "portfolio_overview",
-            "Set the custom provider's API base URL before analysis.",
-        )
-        return
-
-    summary = json.dumps(
-        {
-            "long_term_equity_holdings": (
-                st.session_state.equity_holdings.to_dict(orient="records")
-            ),
-            "open_trading_positions": (
-                st.session_state.portfolio.to_dict(orient="records")
-            ),
-            "mutual_fund_holdings": (
-                st.session_state.mutual_funds.to_dict(orient="records")
-            ),
-            "reported_broker_cash_inr": float(st.session_state.balance),
-        },
-        ensure_ascii=True,
-    )
-    job = {
-        "scope": "portfolio_overview",
-        "stage": "overview",
-        "portfolio_overview_only": True,
-        "provider": provider,
-        "model": model,
-        "api_key": api_key,
-        "provider_base_url": provider_base_url,
-        "future": submit_portfolio_analysis(
-            portfolio_summary=summary,
-            available_cash=0.0,
-            market_context=(
-                "Only broker-reported holding quantities, prices, NAVs, and cash "
-                "were supplied; they may be stale. No external market scan, "
-                "deployment budget, or JEV rule data was supplied."
-            ),
-            live_prices={},
-            candidate_tickers=[],
-            api_key=api_key,
-            model=model,
-            provider=provider,
-            base_url=provider_base_url,
-            portfolio_only=True,
-        ),
-    }
-    st.session_state.analysis_errors.pop("portfolio_overview", None)
-    st.session_state["analysis_job"] = job
-    st.rerun(scope="app")
 
 
 def _request_analysis(scope: str) -> None:
-    if portfolio_analysis_is_configured():
+    if analysis_is_configured():
         _run_analysis(scope)
         return
     st.session_state.analysis_setup_dialog_scope = scope
 
 
-def _request_portfolio_overview() -> None:
-    if portfolio_analysis_is_configured():
-        _run_portfolio_overview()
-        return
-    st.session_state.analysis_setup_dialog_scope = "portfolio_overview"
 
 
 def _pending_analysis_setup_scope() -> str | None:
@@ -2475,10 +2353,7 @@ def _render_analysis_setup_dialog(scope: str) -> None:
         session_config_keys[str(configured_provider["id"])] = api_key
         st.session_state.analysis_setup_session_keys = session_config_keys
     st.session_state.pop("analysis_setup_dialog_scope", None)
-    if scope == "portfolio_overview":
-        _run_portfolio_overview()
-    else:
-        _run_analysis(scope)
+    _run_analysis(scope)
     st.rerun()
 
 
@@ -2510,8 +2385,6 @@ def _portfolio_for_scope(
         return equity_holdings
     if scope == "trading":
         return portfolio
-    if scope == "all":
-        return pd.concat([equity_holdings, portfolio], ignore_index=True)
     return pd.DataFrame(columns=PORTFOLIO_COLUMNS)
 
 
@@ -2691,12 +2564,6 @@ def _show_workspace() -> None:
     _render_sidebar_settings()
     _render_app_header()
     with st.container(border=True, gap="medium"):
-        profile_name = (
-            _fetch_broker_profile_name()
-            if st.session_state.get("last_sync")
-            or st.session_state.get("home_broker_auto_refresh")
-            else str(st.session_state.get("broker_profile_name") or "")
-        )
         selected_workspace = _render_header_tabs()
         if st.session_state.get("analysis_job"):
             _render_analysis_progress(
@@ -2712,6 +2579,12 @@ def _show_workspace() -> None:
                 float(st.session_state.balance), 1.0
             )
         if selected_workspace == AppTab.HOME.value:
+            profile_name = (
+                _fetch_broker_profile_name()
+                if st.session_state.get("last_sync")
+                or st.session_state.get("home_broker_auto_refresh")
+                else str(st.session_state.get("broker_profile_name") or "")
+            )
             _render_workspace_account_context("home", profile_name)
             polling_sequence(
                 settings.dashboard_poll_seconds
@@ -2725,20 +2598,10 @@ def _show_workspace() -> None:
                 st.session_state.equity_holdings,
                 st.session_state.portfolio,
                 st.session_state.mutual_funds,
-                live_prices=st.session_state.analysis_live_prices,
-                live_prices_updated_at=(
-                    st.session_state.analysis_live_prices_updated_at
-                ),
-                run_portfolio_analysis=_request_portfolio_overview,
-                render_portfolio_review=_render_portfolio_ai_review,
             )
         elif selected_workspace == AppTab.CART.value:
             render_cart_workspace()
         else:
-            _render_workspace_account_context(
-                selected_workspace.casefold().replace("&", "and").replace(" ", "_"),
-                profile_name,
-            )
             _render_asset_workspace(selected_workspace, broker_connected=True)
         render_footer()
 
@@ -2747,6 +2610,8 @@ def _render_workspace_account_context(
     scope: str,
     profile_name: str,
 ) -> None:
+    if scope != "home":
+        return
     with st.container(gap="small"):
         last_sync = st.session_state.last_sync
         account_status = f"{st.session_state.broker_name} connected"
@@ -2873,200 +2738,10 @@ def _fetch_broker_profile_name() -> str:
     return name
 
 
-def _portfolio_report() -> tuple[str, str]:
-    rows: list[dict[str, object]] = []
-    for asset, frame in (
-        ("Equity", st.session_state.equity_holdings),
-        ("Trades", st.session_state.portfolio),
-    ):
-        for item in frame.to_dict(orient="records"):
-            quantity = float(item.get("Qty", 0) or 0)
-            average = float(item.get("Avg_Price", 0) or 0)
-            price = float(item.get("LTP", 0) or 0)
-            rows.append(
-                {
-                    "Asset": asset,
-                    "Holding": str(item.get("Ticker", "")),
-                    "Quantity": quantity,
-                    "Value (INR)": quantity * price,
-                    "P&L (INR)": quantity * (price - average),
-                }
-            )
-    for item in st.session_state.mutual_funds.to_dict(orient="records"):
-        units = float(item.get("Units", 0) or 0)
-        average_nav = float(item.get("Avg_NAV", 0) or 0)
-        latest_nav = float(item.get("Latest_NAV", 0) or 0)
-        rows.append(
-            {
-                "Asset": "Mutual fund",
-                "Holding": str(item.get("Fund", "")),
-                "Quantity": units,
-                "Value (INR)": units * latest_nav,
-                "P&L (INR)": units * (latest_nav - average_nav),
-            }
-        )
-    report = pd.DataFrame(
-        rows,
-        columns=["Asset", "Holding", "Quantity", "Value (INR)", "P&L (INR)"],
-    )
-    cash = float(st.session_state.balance)
-    broker = str(st.session_state.broker_name or "No broker connected")
-    generated = datetime.now(ZoneInfo(settings.timezone)).strftime(
-        "%d %b %Y, %H:%M IST"
-    )
-    text = (
-        f"GGHP portfolio update · {generated}\n"
-        f"Broker: {broker} · Available cash: INR {cash:,.2f}\n"
-        f"Invested holdings shown: {len(report)}\n"
-        + (
-            report.to_string(index=False, max_rows=20)
-            if not report.empty
-            else "No holdings are currently available."
-        )
-    )
-    compact_text = text[:1500]
-    if len(text) > len(compact_text):
-        compact_text += "\n… Report shortened; email has the full report."
-    safe_broker = html.escape(broker)
-    safe_generated = html.escape(generated)
-    safe_table = (
-        report.to_html(index=False, border=0, escape=True, classes="holdings")
-        if not report.empty
-        else "<p>No holdings are currently available.</p>"
-    )
-    html_report = (
-        "<!doctype html><html><body style=\"font-family:Arial,sans-serif;"
-        "color:#172033;max-width:900px;margin:auto\">"
-        "<h1 style=\"color:#1d4ed8\">GGHP portfolio update</h1>"
-        f"<p>{safe_generated} · {safe_broker}</p>"
-        f"<p><strong>Available cash:</strong> ₹{cash:,.2f}</p>"
-        f"{safe_table}"
-        "<p style=\"color:#64748b;font-size:12px\">Informational only; "
-        "not investment advice. Market prices may be delayed.</p>"
-        "</body></html>"
-    )
-    return compact_text, html_report
 
 
-def _render_portfolio_share() -> None:
-    with st.popover(
-        ":material/share:",
-        help="Share a portfolio update",
-        type="tertiary",
-    ):
-        st.caption(
-            "Send a snapshot only when you choose. Delivery targets use the "
-            "email and phone saved in your profile. The app operator must "
-            "configure Resend and/or Twilio delivery."
-        )
-        email_recipient = str(
-            st.session_state.get("user_profile_email", "")
-        ).strip()
-        email_ready = bool(
-            email_recipient and settings.resend_api_key and settings.resend_sender
-        )
-        whatsapp_configuration = _session_whatsapp_configuration()
-        whatsapp_ready = whatsapp_update_is_configured(
-            whatsapp_configuration
-        )
-        email_column, whatsapp_column = st.columns(2)
-        with email_column:
-            if st.button(
-                "Email full portfolio report",
-                key="share_portfolio_email",
-                icon=":material/mail:",
-                disabled=not email_ready,
-            ):
-                try:
-                    _, report_html = _portfolio_report()
-                    send_resend_email(
-                        "Your GGHP portfolio update",
-                        report_html,
-                        email_recipient,
-                    )
-                except (
-                    OSError,
-                    requests.RequestException,
-                    RuntimeError,
-                    ValueError,
-                ) as error:
-                    log_failure("Portfolio email report", error)
-                    st.error("The portfolio email could not be delivered.")
-                else:
-                    st.success("Portfolio report sent to the configured email.")
-        with whatsapp_column:
-            if st.button(
-                "Share summary via WhatsApp",
-                key="share_portfolio_whatsapp",
-                icon=":material/chat:",
-                disabled=not whatsapp_ready,
-            ):
-                try:
-                    report_text, _ = _portfolio_report()
-                    send_whatsapp_update(
-                        report_text, whatsapp_configuration
-                    )
-                except (
-                    OSError,
-                    requests.RequestException,
-                    RuntimeError,
-                    ValueError,
-                ) as error:
-                    log_failure("Portfolio WhatsApp report", error)
-                    st.error("The WhatsApp portfolio summary could not be delivered.")
-                else:
-                    st.success("Portfolio summary sent to the configured WhatsApp.")
-        if not email_ready or not whatsapp_ready:
-            st.caption(
-                "Add an email address and/or phone number under User settings → "
-                "Profile. Email needs operator-configured Resend; WhatsApp needs "
-                "operator-configured Twilio."
-            )
 
 
-def _render_agent() -> None:
-    st.session_state.setdefault("chat_history", [])
-    with st.popover(
-        "Ask the AI guide",
-        icon=":material/smart_toy:",
-        help="Local app guide for GGHP No AI API key or external request required.",
-    ):
-        st.caption(
-            "Get guidance about app features, broker connections, workspaces, "
-            "research, analysis, risk controls, and notifications. This local "
-            "guide does not require an AI provider key."
-        )
-        for message in st.session_state.chat_history[-8:]:
-            with st.chat_message(message["role"]):
-                st.markdown(message["content"])
-        with st.form("wealth_home_chat_form", clear_on_submit=True):
-            question = st.text_input(
-                "Ask a question",
-                max_chars=2000,
-                placeholder="How do I connect a broker or use a workspace?",
-            )
-            submitted = st.form_submit_button(
-                "Send",
-                type="primary",
-                icon=":material/send:",
-            )
-        if not submitted:
-            return
-        try:
-            answer = answer_app_help_question(
-                question,
-                history=st.session_state.chat_history,
-            )
-        except ValueError as error:
-            st.error(str(error))
-            return
-        st.session_state.chat_history.extend(
-            [
-                {"role": "user", "content": question},
-                {"role": "assistant", "content": answer},
-            ]
-        )
-        st.rerun()
 
 
 def _workspace_symbols(*frames: pd.DataFrame) -> list[str]:
@@ -3082,49 +2757,28 @@ def _workspace_symbols(*frames: pd.DataFrame) -> list[str]:
 
 
 def _render_asset_workspace(asset: str, *, broker_connected: bool) -> None:
+    if asset in {
+        AppTab.TRADES.value,
+        AppTab.DEBTS.value,
+        AppTab.DERIVATIVES.value,
+        AppTab.MUTUAL_FUNDS.value,
+    }:
+        st.info("Coming soon.")
+        return
+    if asset != AppTab.EQUITIES.value:
+        return
+
     if not broker_connected:
         st.info(
             "No broker is connected. Account data and broker-dependent analysis "
             "will be available here after connecting from Home."
         )
 
-    if asset == "Equities":
-        render_equities_workspace(
-            st.session_state.equity_holdings,
-            st.session_state.broker_data_errors.get("equity"),
-            broker_connected=broker_connected,
-            symbols=_workspace_symbols(st.session_state.equity_holdings),
-            run_analysis=_request_analysis,
-            show_approved_trades=_show_approved_trades,
-            total_investments=calculate_allocation(
-                float(st.session_state.balance),
-                st.session_state.equity_holdings,
-                st.session_state.portfolio,
-                st.session_state.mutual_funds,
-            )["total_investments"],
-        )
-    elif asset == "Trades":
-        render_trades_workspace(
-            st.session_state.portfolio,
-            st.session_state.broker_data_errors.get("trading"),
-            broker_connected=broker_connected,
-            symbols=_workspace_symbols(st.session_state.portfolio),
-            run_analysis=_request_analysis,
-            show_approved_trades=_show_approved_trades,
-        )
-    elif asset == "F&O":
-        render_derivatives_workspace(_run_analysis, _show_approved_trades)
-    elif asset == "Mutual Funds":
-        render_mutual_funds_workspace(
-            st.session_state.mutual_funds,
-            st.session_state.broker_data_errors.get("mutual_funds")
-            or st.session_state.mutual_fund_error,
-            run_analysis=_request_analysis,
-            show_approved_trades=_show_approved_trades,
-            render_local_asset_research=render_local_asset_research_view,
-        )
-    else:
-        raise ValueError(f"Unsupported workspace: {asset}")
+    render_equities_workspace(
+        st.session_state.broker_data_errors.get("equity"),
+        broker_connected=broker_connected,
+        symbols=_workspace_symbols(st.session_state.equity_holdings),
+    )
 
 def _reevaluate_analysis_rules(
     scope: str, analysis: dict[str, Any], enabled_rules: list[int]
@@ -3160,81 +2814,7 @@ def _reevaluate_analysis_rules(
     approved, audit = engine.run()
     st.session_state.approved_trades_by_scope[scope] = approved
     st.session_state.audit_trails_by_scope[scope] = audit
-    if scope == "all":
-        st.session_state.approved_trades = approved
-        st.session_state.audit_trail = audit
 
-
-def _render_portfolio_ai_review() -> None:
-    with st.expander(
-        "Portfolio planning & safeguards",
-        icon=":material/shield_with_heart:",
-    ):
-        st.caption(
-            "Review equity, trading, and mutual-fund records together. "
-            "Recommendations are advisory and orders are never submitted automatically."
-        )
-        if not st.session_state.get("token"):
-            st.info(
-                "This planning panel works without a connected broker. Add portfolio "
-                "holdings in the relevant workspace for personalized analysis; live "
-                "prices, broker cash, and order execution require a broker connection."
-            )
-        if float(st.session_state.realized_daily_loss_pct) <= -3.0:
-            st.warning(
-                "Reported daily loss has reached the circuit-breaker threshold. "
-                "New app-issued buys will be blocked."
-            )
-        analysis_mode_descriptions = {
-            "Portfolio and cash review": (
-                "Reviews your holdings, diversification, and cash position. It does "
-                "not build an order deployment plan."
-            ),
-            "Risk-aware deployment review": (
-                "Reviews your portfolio and creates a hypothetical, risk-aware plan "
-                "within the scenario budget. It does not submit orders."
-            ),
-        }
-        mode_column, budget_column = st.columns([1, 1.25])
-        with mode_column:
-            _render_inline_help_label(
-                "Analysis mode",
-                "Choose whether AI reviews portfolio conditions only or also builds "
-                "a hypothetical deployment plan.",
-            )
-            selected_analysis_mode = st.selectbox(
-                "Analysis mode",
-                list(analysis_mode_descriptions),
-                key="analysis_mode",
-                label_visibility="collapsed",
-            )
-        with budget_column:
-            _render_inline_help_label(
-                "Scenario budget for recommendations (INR)",
-                "Used only to size a hypothetical recommendation plan. It does not "
-                "change your broker balance or authorize an order.",
-            )
-            st.number_input(
-                "Scenario budget for recommendations (INR)",
-                min_value=1.0,
-                max_value=100_000_000.0,
-                step=10_000.0,
-                format="%.2f",
-                key="planning_budget_inr",
-                label_visibility="collapsed",
-            )
-        st.caption(analysis_mode_descriptions[selected_analysis_mode])
-        st.caption(
-            f"Actual broker cash: ₹{float(st.session_state.balance):,.2f}. "
-            "Scenario budget is for planning only; live orders require sufficient "
-            "actual cash. Candidates below 70% confidence will not be approved."
-        )
-        render_analysis_panel(
-            "all",
-            "your full portfolio",
-            _request_analysis,
-            _show_approved_trades,
-        )
 
 def _request_broker_refresh() -> None:
     st.session_state["broker_refresh_backoff_until"] = None
@@ -3427,11 +3007,6 @@ def _logout() -> None:
         "portfolio",
         "equity_holdings",
         "mutual_funds",
-        "mutual_fund_error",
-        "mutual_fund_updated_at",
-        "mutual_fund_manual_import",
-        "mutual_fund_upload_digest",
-        "mutual_fund_upload_error",
         "last_sync",
         "last_sync_attempt",
         "sync_failed",
@@ -3439,11 +3014,7 @@ def _logout() -> None:
         "broker_profile_name",
         "broker_profile_identifier",
         "profile_fetch_attempted",
-        "analysis_result",
         "analysis_results",
-        "portfolio_overview_analysis",
-        "portfolio_overview_timestamp",
-        "portfolio_overview_metadata",
         "analysis_timestamps",
         "analysis_metadata",
         "analysis_errors",
@@ -3455,9 +3026,7 @@ def _logout() -> None:
         "market_ai_candidates",
         "market_ai_candidates_updated_at",
         "analysis_price_error",
-        "approved_trades",
         "approved_trades_by_scope",
-        "audit_trail",
         "audit_trails_by_scope",
         "analysis_error",
         "alerted_risk_channels",
@@ -3540,7 +3109,6 @@ def main() -> None:
         st.stop()
     _initialize_session()
     _load_user_settings_for_user()
-    _clear_legacy_analysis_storage()
     _clear_legacy_cloud_brokers_for_user()
     st.session_state.reevaluate_analysis_rules = _reevaluate_analysis_rules
     if st.session_state.token is None:
@@ -3551,11 +3119,3 @@ def main() -> None:
     if analysis_setup_scope:
         _render_analysis_setup_dialog(analysis_setup_scope)
     process_browser_storage_bridge()
-    stage0_state = st.session_state.get("_stage0_bootstrap", {})
-    if (
-        st.session_state.get("app_navigation") == AppTab.EQUITIES.value
-        and stage0_state.get("status") != "ready"
-    ):
-        _render_stage0_bootstrap_fragment(
-            "30s" if _is_nse_market_hours_ist() else None
-        )

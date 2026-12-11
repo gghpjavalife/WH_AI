@@ -20,6 +20,7 @@ class AppIdentity(StrEnum):
 class AppTab(StrEnum):
     HOME = "Home"
     EQUITIES = "Equities"
+    DEBTS = "Debts"
     TRADES = "Trades"
     DERIVATIVES = "F&O"
     MUTUAL_FUNDS = "Mutual Funds"
@@ -39,7 +40,8 @@ class LegacyAppNavigation(Enum):
     HOME = ("Home", AppTab.HOME)
     EQUITIES = ("Equities", AppTab.EQUITIES)
     EQUITY_DEBT = ("Equity / Debt", AppTab.EQUITIES)
-    DEBT = ("Debt", AppTab.EQUITIES)
+    DEBT = ("Debt", AppTab.DEBTS)
+    DEBTS = ("Debts", AppTab.DEBTS)
     TRADING = ("Trading", AppTab.TRADES)
     TRADES = ("Trades", AppTab.TRADES)
     OPTIONS = ("Options", AppTab.DERIVATIVES)
@@ -56,6 +58,7 @@ class LegacyAppNavigation(Enum):
     ICON_TRADES_ALT = (":material/swap_vert: Trades", AppTab.TRADES)
     ICON_DERIVATIVES = (AppNavigation.DERIVATIVES.value, AppTab.DERIVATIVES)
     ICON_MUTUAL_FUNDS = (AppNavigation.MUTUAL_FUNDS.value, AppTab.MUTUAL_FUNDS)
+    ICON_CART = (AppNavigation.CART.value, AppTab.CART)
 
     @property
     def label(self) -> str:

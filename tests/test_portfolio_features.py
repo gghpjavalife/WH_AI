@@ -11,10 +11,9 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
-from features.mutual_funds.workspace import validate_mutual_funds
+from features.mutual_funds.validation import validate_mutual_funds
 from features.shared.performance import style_returns
 from features.home.workspace import ALLOCATION_COLORS, build_allocation_chart
-from features.equities.workspace import build_equity_holdings_display
 from core.logging import diagnostic_summary, log_failure
 from features.portfolio.metrics import (
     calculate_allocation,
@@ -457,9 +456,7 @@ render_user_settings("registry-test-user")
                 app.text_input(key="settings_profile_email").set_value(
                     "updated@example.com"
                 ).run(timeout=20)
-                app.number_input(key="settings_max_allocation_pct").set_value(
-                    65.0
-                ).run(timeout=20)
+                self.assertNotIn("Risk", [tab.label for tab in app.tabs])
                 app.text_input(key="user_settings_Upstox_api_key").set_value(
                     "updated-api-key"
                 ).run(timeout=20)
@@ -496,10 +493,6 @@ render_user_settings("registry-test-user")
                 self.assertEqual(
                     app.session_state.settings_profile_email,
                     "updated@example.com",
-                )
-                self.assertEqual(
-                    app.session_state.settings_max_allocation_pct,
-                    65.0,
                 )
                 self.assertEqual(
                     app.session_state.user_settings_Upstox_api_key,
@@ -610,11 +603,16 @@ render_user_settings("registry-test-user")
                         "data loaded" in status.label for status in app.status
                     )
                     app.run()
-                    app.session_state["app_navigation"] = "F&O"
+                    app.session_state["app_navigation"] = "Equities"
                     app.run()
-                    fno_analysis_actions_present = {
-                        button.key for button in app.button
-                    }.issuperset({"run_analysis_options", "run_analysis_futures"})
+                    equities_page_selected = (
+                        app.segmented_control[0].value == "Explore"
+                        and not any(
+                            button.key.startswith("workspace_refresh_")
+                            or button.key.startswith("workspace_disconnect_")
+                            for button in app.button
+                        )
+                    )
                     app.session_state["app_navigation"] = "Home"
                     app.run()
 
@@ -631,23 +629,9 @@ render_user_settings("registry-test-user")
         self.assertFalse(app.sidebar.get("caption"))
         self.assertEqual(
             app.session_state["app_navigation"],
-            ":material/home: Home",
+            "Home",
         )
-        self.assertEqual(
-            [tab.label for tab in app.tabs],
-            [
-                ":material/home: Home",
-                "Equities · 0.0%",
-                "Trading · 0.0%",
-                "Mutual Funds · 0.0%",
-                "F&O · 0.0%",
-                ":material/show_chart: Equities",
-                ":material/swap_horiz: Trades",
-                ":material/query_stats: F&O",
-                ":material/savings: Mutual Funds",
-                ":material/shopping_cart: Cart (0)",
-            ],
-        )
+        self.assertFalse(app.tabs)
         self.assertFalse(
             any(
                 title.value == "Welcome to Wealth Home AI"
@@ -675,7 +659,7 @@ render_user_settings("registry-test-user")
         )
         self.assertIsNotNone(successful_sync_timestamp)
         self.assertFalse(persistent_sync_status_present)
-        self.assertTrue(fno_analysis_actions_present)
+        self.assertTrue(equities_page_selected)
         self.assertTrue(any(button.key == "open_user_settings" for button in app.button))
         self.assertFalse(
             any(button.label == "Finish Upstox sign-in" for button in app.button)
@@ -802,8 +786,6 @@ render_user_settings("registry-test-user")
         self.assertEqual(summary["allocation"]["Trading"], 40)
         self.assertEqual(summary["pnl_by_asset"]["Trading"], 10)
         self.assertEqual(summary["cash"], 200)
-        equity_display = build_equity_holdings_display(equity, 316)
-        self.assertEqual(equity_display.loc[0, "Allocation_%"], 240 / 316 * 100)
         chart = build_allocation_chart(summary)
         self.assertEqual(len(chart.data), 3)
         self.assertTrue(all(trace.type == "bar" for trace in chart.data))
@@ -1795,13 +1777,6 @@ render_user_settings("settings-test-user")
             any(
                 widget.label in {"SMTP server", "Twilio Account SID", "Email recipient"}
                 for widget in app.text_input
-            )
-        )
-        self.assertTrue(
-            {
-                widget.label for widget in app.number_input
-            }.issuperset(
-                {"Maximum scenario allocation (%)", "Realized daily loss (%)"}
             )
         )
         self.assertFalse(

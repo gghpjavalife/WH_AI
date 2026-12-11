@@ -93,8 +93,22 @@ def holding_research_metrics(
     source, payload = _feature_parts(feature)
     features = payload.get("features")
     features = features if isinstance(features, Mapping) else {}
+    scanner_fields = payload.get("scanner_fields")
+    scanner_fields = scanner_fields if isinstance(scanner_fields, Mapping) else {}
     quote = payload.get("quote")
     quote = quote if isinstance(quote, Mapping) else {}
+    research_maps = [
+        source,
+        quote,
+        payload,
+        features,
+        scanner_fields,
+        *(
+            candidate
+            for name in ("technical", "technicals", "indicators", "scan", "scanner")
+            if isinstance((candidate := payload.get(name)), Mapping)
+        ),
+    ]
     qty = _number(_first(holding, "Qty", "quantity")) or 0.0
     ltp = _number(_first(holding, "LTP", "ltp")) or 0.0
     avg_cost = _number(_first(holding, "Avg_Price", "avg_cost")) or 0.0
@@ -113,29 +127,58 @@ def holding_research_metrics(
         if total_portfolio_value > 0
         else 0.0
     )
-    daily_change = _number(
-        _first(
-            holding,
-            "Daily_Change_%",
-            "Change_%",
-            "day_change_pct",
-            "chg",
-        )
-    )
-    if daily_change == 0:
-        daily_change = None
-    if daily_change is None:
-        daily_change = _number(_first(source, "return_1d_pct"))
-    if daily_change is None:
-        source_change = _number(_first(source, "change_pct"))
-        daily_change = source_change if source_change else None
-    if daily_change is None:
-        quote_change = _number(
+    daily_candidates = [
+        _number(
+            _first(
+                holding,
+                "Daily_Change_%",
+                "Daily_change_%",
+                "Change_%",
+                "day_change_pct",
+                "chg",
+            )
+        ),
+        _number(_first(source, "return_1d_pct", "change_pct")),
+        _number(
             _first(quote, "change_pct", "daily_change_pct", "change_percent")
+        ),
+        *(
+            _number(
+                _first(
+                    research_map,
+                    "return_1d_pct",
+                    "daily_change_pct",
+                    "Daily_Change_%",
+                    "Daily_change_%",
+                    "change_pct",
+                )
+            )
+            for research_map in research_maps[2:]
+        ),
+    ]
+    daily_change = next(
+        (value for value in daily_candidates if value not in (None, 0.0)),
+        next((value for value in daily_candidates if value is not None), None),
+    )
+
+    def cached_return(period: str) -> float | None:
+        aliases = (
+            f"return_{period}_pct",
+            f"Return_{period}_%",
+            f"return_{period}",
         )
-        daily_change = quote_change if quote_change else None
-    if daily_change is None:
-        daily_change = _number(_first(features, "return_1d_pct", "daily_change_pct"))
+        return next(
+            (
+                number
+                for research_map in research_maps
+                if (number := _number(_first(research_map, *aliases)))
+                is not None
+            ),
+            None,
+        )
+
+    return_1m = cached_return("1m")
+    return_3m = cached_return("3m")
 
     positive = _number(_first(source, "positive_checks"))
     if positive is None:
@@ -260,8 +303,8 @@ def holding_research_metrics(
         "ai_review": review_text,
         "qty": qty,
         "invested_value": invested,
-        "return_1m_pct": _number(_first(features, "return_1m_pct")),
-        "return_3m_pct": _number(_first(features, "return_3m_pct")),
+        "return_1m_pct": return_1m,
+        "return_3m_pct": return_3m,
         "atr_14": atr,
         "atr_trailing_stop": atr_stop,
         "indicator_checks": indicator_checks,

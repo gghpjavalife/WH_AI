@@ -24,7 +24,7 @@ from yahooquery.base import FuturesSession
 
 from core.config import settings
 from core.logging import logger
-from .stock_context_models import (
+from .stock_context_models import (  # noqa: F401 - re-exported public context models
     AnalystConsensus, CompanyProfile, FundamentalRatios, FuturesMarketMetrics,
     GrowthAndEarningsQuality, IntradayMicrostructureMetrics, InvestmentHorizon,
     LocalGatekeeperResponse, MacroContext, NewsHeadline, NewsHeadlines,
@@ -36,7 +36,7 @@ from .stock_context_sources import (
 )
 from .stock_context_stream import UpstoxMicrostructureStream
 from .stock_context_technical import TechnicalDataError, calculate_technical_indicators
-from .stock_context_upstox import (
+from .stock_context_upstox import (  # noqa: F401 - re-exported integration helpers
     equity_isin, fetch_upstox_corporate_actions,
     fetch_upstox_news, fetch_upstox_quote, fetch_upstox_shareholdings,
     fetch_upstox_volume_baseline, parse_promoter_pledge, quote_fields, upcoming_corporate_action,
@@ -432,7 +432,6 @@ class ProviderRateLimitError(RuntimeError):
 
 
 def _retryable(error: Exception) -> bool:
-    response = getattr(error, "response", None)
     return (isinstance(error, (TimeoutError, requests.Timeout))
             or "timeout" in type(error).__name__.lower()
             or "timed out" in str(error).lower())

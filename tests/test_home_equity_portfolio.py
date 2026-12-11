@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import pandas as pd
@@ -11,6 +12,7 @@ from features.home.equity_portfolio import (
     build_portfolio_ai_payload,
     holding_research_metrics,
 )
+from ui import header as app_header
 
 
 def _feature(
@@ -90,6 +92,68 @@ def test_home_metrics_use_scanner_research_without_overwriting_broker_position_v
     assert metrics["atr_trailing_stop"] == 115.0
     assert metrics["is_fno"] is True
     assert len(metrics["indicator_checks"]) == 22
+
+
+def test_home_returns_prefer_nonzero_cached_returns_over_placeholder_zeroes():
+    feature = _feature()
+    feature.pop("return_1m_pct", None)
+    feature.pop("return_3m_pct", None)
+    feature.pop("return_1d_pct", None)
+    feature["row_payload"]["features"].pop("return_1m_pct")
+    feature["row_payload"]["features"].pop("return_3m_pct")
+    feature["row_payload"]["features"].pop("return_1d_pct", None)
+    feature["row_payload"].update(
+        return_1d_pct=1.75,
+        return_1m_pct=4.5,
+        return_3m_pct=-2.25,
+    )
+    feature["change_pct"] = 0.0
+    holding = _holding()
+    holding["Daily_Change_%"] = 0.0
+
+    metrics = holding_research_metrics(holding, feature, 1000.0)
+
+    assert metrics["daily_change_pct"] == 1.75
+    assert metrics["return_1m_pct"] == 4.5
+    assert metrics["return_3m_pct"] == -2.25
+
+
+def test_home_returns_read_alternate_cached_scanner_field_shapes():
+    feature = _feature()
+    feature["change_pct"] = 0.0
+    feature["row_payload"] = {
+        "features": {},
+        "scanner_fields": {
+            "return_1d_pct": 1.1,
+            "Return_1m_%": 3.2,
+            "return_3m_pct": -1.4,
+        },
+        "technicals": {"Return_1m_%": 4.8},
+    }
+
+    metrics = holding_research_metrics(_holding(), feature, 1000.0)
+
+    assert metrics["daily_change_pct"] == 1.1
+    assert metrics["return_1m_pct"] == 3.2
+    assert metrics["return_3m_pct"] == -1.4
+
+
+def test_feature_badges_include_ai_insights_control(monkeypatch):
+    badges = []
+    monkeypatch.setattr(app_header.st, "container", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(app_header.st, "popover", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(
+        app_header.st,
+        "badge",
+        lambda label, **kwargs: badges.append(label),
+    )
+    monkeypatch.setattr(app_header.st, "markdown", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app_header.st, "caption", lambda *args, **kwargs: None)
+
+    app_header.render_feature_badges()
+
+    assert "AI insights" in badges
+    assert "JEV guardrails" in badges
 
 
 def test_home_actions_respect_watch_and_reject_gates():
@@ -187,6 +251,9 @@ def test_home_holdings_render_db_only_table_without_external_stock_jobs():
     assert table.call_args.args[0][0]["average"] == 100.0
     assert table.call_args.args[0][0]["holdingValue"] == 248.0
     assert table.call_args.args[0][0]["pnl"] == 47.25
+    assert table.call_args.args[0][0]["chg"] == 1.25
+    assert table.call_args.args[0][0]["m1"] == 2.5
+    assert table.call_args.args[0][0]["m3"] == 7.5
     row = table.call_args.args[0][0]
     assert [tab["title"] for tab in row["homeTabs"]] == [
         "Position & Risk",
@@ -232,7 +299,6 @@ _render_home_equity_pipeline_bar(
     st.session_state["equity_holdings"],
     st.session_state["home_scanner_features"],
     1000.0,
-    "2026-12-05 15:30 IST",
     "batch-7",
     trading_positions=pd.DataFrame([{"symbol": "XYZ", "market_value": 75.0}]),
     mutual_funds=pd.DataFrame([{"Name": "Fund A", "Latest_NAV": 10.0, "Units": 10}]),

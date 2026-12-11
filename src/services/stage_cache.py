@@ -877,6 +877,25 @@ def backfill_equity_scanner_feature_data(
         quote = quote if isinstance(quote, Mapping) else {}
         features = payload.get("features")
         features = dict(features) if isinstance(features, Mapping) else {}
+
+        def existing_return(field: str) -> float | None:
+            numbers = []
+            for value in (
+                row.get(field),
+                payload.get(field),
+                features.get(field),
+            ):
+                try:
+                    number = float(value)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(number):
+                    numbers.append(number)
+            return next(
+                (number for number in numbers if number != 0),
+                numbers[0] if numbers else None,
+            )
+
         candles = histories.get(key, [])
         closes = []
         for candle in candles:
@@ -909,20 +928,28 @@ def backfill_equity_scanner_feature_data(
         except (TypeError, ValueError, OverflowError):
             daily = None
         if daily is None or not math.isfinite(daily) or daily == 0:
-            daily = (
+            calculated_daily = (
                 (closes[-1] - closes[-2]) / closes[-2] * 100
                 if len(closes) >= 2
-                else features.get("return_1d_pct")
+                else None
+            )
+            cached_daily = existing_return("return_1d_pct")
+            daily = (
+                calculated_daily
+                if calculated_daily is not None
+                else cached_daily
+                if cached_daily is not None
+                else daily
             )
         monthly = (
             (current_close - closes[-22]) / closes[-22] * 100
             if current_close is not None and len(closes) >= 22
-            else None
+            else existing_return("return_1m_pct")
         )
         quarterly = (
             (current_close - closes[-64]) / closes[-64] * 100
             if current_close is not None and len(closes) >= 64
-            else None
+            else existing_return("return_3m_pct")
         )
         features.update(
             return_1d_pct=daily,

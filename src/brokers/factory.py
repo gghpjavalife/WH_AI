@@ -1087,9 +1087,6 @@ class DhanAdapter(BrokerInterface):
             if tickers is not None
             else set(TICKER_MAP)
         )
-        unsupported = sorted(
-            requested_symbols - self._security_ids_by_ticker.keys()
-        )
         symbols = sorted(requested_symbols & self._security_ids_by_ticker.keys())
         if not symbols:
             return {}

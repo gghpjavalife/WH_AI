@@ -32,7 +32,7 @@ render_stock_holdings_table(pd.DataFrame([{
     "Ticker": "ABC", "Instrument_Key": "NSE_EQ|INE001", "Qty": 2,
     "Avg_Price": 100, "LTP": 110, "Market_Value": 220, "P&L": 20,
     "Returns_%": 10, "Allocation_%": 25,
-}]), key="matched_holdings", theme="dark", layout="home_equity",
+}]), key="matched_holdings", theme="dark", layout="equity",
 scanner_features={"NSE_EQ|INE001": {
     "instrument_key": "NSE_EQ|INE001", "ticker": "ABC", "exchange": "NSE",
     "positive_checks": 15, "horizon_tag": "SHORT + LONG", "row_payload": {},

@@ -1,7 +1,5 @@
 import math
 import unittest
-from concurrent.futures import Future
-from datetime import date
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -30,28 +28,31 @@ from features.equities.market_data import (
     matches_scanner_filters,
     normalize_symbol,
 )
-from features.mutual_funds.research import _fund_frame
 from ui.helpers import brand_lockup_html
 
 
-def _equity_master(*symbols: str) -> pd.DataFrame:
-    return pd.DataFrame(
-        [
+def _stage0_snapshot(*symbols: str) -> dict[str, object]:
+    return {
+        "server_epoch": 1,
+        "updated_at": 1.0,
+        "macro": {},
+        "universe": [
             {
-                "Symbol": symbol,
-                "Company": symbol,
-                "ISIN": f"INE{index:09d}",
-                "Exchange": "NSE",
+                "symbol": symbol,
+                "name": symbol,
+                "isin": f"INE{index:09d}",
+                "segment": "NSE_EQ",
+                "instrument_key": f"NSE_EQ|INE{index:09d}",
             }
             for index, symbol in enumerate(symbols, start=1)
-        ]
-    )
+        ],
+    }
 
 
 class MarketResearchTests(unittest.TestCase):
     def test_analysis_setup_waits_for_existing_settings_dialog(self):
         state = {
-            "analysis_setup_dialog_scope": "portfolio_overview",
+            "analysis_setup_dialog_scope": "equity",
             "user_settings_dialog_open": True,
         }
         with patch("application.dashboard.st.session_state", state):
@@ -65,11 +66,11 @@ class MarketResearchTests(unittest.TestCase):
         state.pop("user_settings_feedback")
         with patch("application.dashboard.st.session_state", state):
             self.assertEqual(
-                _pending_analysis_setup_scope(), "portfolio_overview"
+                _pending_analysis_setup_scope(), "equity"
             )
 
     def test_dismissing_analysis_setup_clears_its_pending_scope(self):
-        state = {"analysis_setup_dialog_scope": "portfolio_overview"}
+        state = {"analysis_setup_dialog_scope": "equity"}
         with patch("application.dashboard.st.session_state", state):
             _close_analysis_setup_dialog()
             self.assertIsNone(_pending_analysis_setup_scope())
@@ -84,140 +85,6 @@ class MarketResearchTests(unittest.TestCase):
             "🔴",
         )
         self.assertEqual(analysis_status_icon({"assessment": {}}), None)
-
-    def test_home_shows_categorized_analysis_without_sentiment_tab_labels(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        current_time = pd.Timestamp.now(tz="Asia/Kolkata").to_pydatetime()
-        analysis = {
-            "analysis": "The portfolio is concentrated and should retain cash.",
-            "assessment": {
-                "sentiment": "cautious",
-                "summary": "Concentration is elevated; avoid unverified deployment.",
-                "strengths": ["No unverified deployment was made."],
-                "warnings": ["One holding dominates portfolio value."],
-                "suggestions": ["Review position sizing before adding capital."],
-                "scenarios": [
-                    {
-                        "title": "Downside case",
-                        "condition": "The largest holding weakens further.",
-                        "implication": "Reassess concentration and risk limits.",
-                    }
-                ],
-            },
-            "cash_deployment_list": [],
-        }
-        app.session_state["token"] = "test-token"
-        app.session_state["broker_state"] = Mock()
-        app.session_state["broker_name"] = "Upstox"
-        app.session_state["last_sync_attempt"] = current_time
-        app.session_state["profile_fetch_attempted"] = True
-        equity_analysis = {
-            **analysis,
-            "assessment": {
-                **analysis["assessment"],
-                "sentiment": "positive",
-            },
-        }
-        app.session_state["analysis_results"] = {
-            "all": analysis,
-            "equity": equity_analysis,
-            "options": equity_analysis,
-        }
-        app.session_state["app_navigation"] = "Home"
-        app.run(timeout=20)
-
-        self.assertFalse(app.exception)
-        tab_labels = [tab.label for tab in app.tabs]
-        self.assertTrue(any("Home" in label for label in tab_labels))
-        self.assertTrue(any("Equities" in label for label in tab_labels))
-        self.assertTrue(any("F&O" in label for label in tab_labels))
-        self.assertFalse(
-            any(
-                status in label
-                for label in tab_labels
-                for status in ("Review", "Constructive", "Risk")
-            )
-        )
-        self.assertTrue(
-            any("Concentration is elevated" in item.value for item in app.markdown)
-        )
-        self.assertTrue(
-            any("One holding dominates" in item.value for item in app.markdown)
-        )
-        self.assertTrue(any("Suggestions" in item.value for item in app.markdown))
-        self.assertFalse(any("Downside case" in item.value for item in app.markdown))
-        app.session_state["app_navigation"] = ":material/show_chart: 🔴 Equities"
-        app.session_state["analysis_results"]["equity"]["assessment"][
-            "sentiment"
-        ] = "cautious"
-        app.run(timeout=20)
-        self.assertFalse(app.exception)
-        self.assertEqual(
-            app.session_state["app_navigation"],
-            ":material/show_chart: Equities",
-        )
-        app.session_state["analysis_results"]["all"]["assessment"][
-            "sentiment"
-        ] = "positive"
-        app.session_state["analysis_results"]["equity"]["assessment"][
-            "sentiment"
-        ] = "positive"
-        app.run(timeout=20)
-        self.assertFalse(app.exception)
-        self.assertFalse(
-            any(
-                status in tab.label
-                for tab in app.tabs
-                for status in ("Review", "Constructive", "Risk")
-            )
-        )
-        self.assertEqual(
-            app.session_state["app_navigation"],
-            ":material/show_chart: Equities",
-        )
-
-    def test_equities_tab_shows_its_scoped_ai_brief(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        app.session_state["analysis_results"] = {
-            "equity": {
-                "analysis": "Equity positions show mixed performance.",
-                "assessment": {
-                    "sentiment": "cautious",
-                    "summary": "Concentration and drawdowns need attention.",
-                    "strengths": ["Several positions remain profitable."],
-                    "warnings": ["Loss-making holdings remain in the portfolio."],
-                    "suggestions": ["Review each position against its thesis."],
-                    "scenarios": [],
-                },
-                "cash_deployment_list": [],
-            }
-        }
-        app.session_state["app_navigation"] = "Equities"
-        app.run(timeout=20)
-
-        self.assertFalse(app.exception)
-        self.assertFalse(
-            any(
-                status in tab.label
-                for tab in app.tabs
-                for status in ("Review", "Constructive", "Risk")
-            )
-        )
-        self.assertEqual(
-            app.session_state["app_navigation"],
-            ":material/show_chart: Equities",
-        )
-        self.assertTrue(
-            any("Concentration and drawdowns" in item.value for item in app.markdown)
-        )
-        self.assertTrue(
-            any("Loss-making holdings" in item.value for item in app.markdown)
-        )
-
 
     def test_public_chart_response_is_normalized_to_daily_history(self):
         timestamps = [1_700_000_000 + day * 86_400 for day in range(60)]
@@ -482,25 +349,6 @@ class MarketResearchTests(unittest.TestCase):
             calculate_indicators(pd.DataFrame({"Close": [100.0] * 49}))
         with self.assertRaises(MarketDataError):
             calculate_indicators(pd.DataFrame({"Close": [0.0] * 50}))
-
-    def test_fund_research_calculates_asset_specific_values(self):
-        funds = _fund_frame(
-            pd.DataFrame(
-                [
-                    {
-                        "Fund": "Example fund",
-                        "Units": 10.0,
-                        "Avg_NAV": 100.0,
-                        "Latest_NAV": 120.0,
-                        "NAV_Date": date.today().isoformat(),
-                        "ISIN": "INF000000000",
-                    }
-                ]
-            )
-        )
-        self.assertEqual(funds.iloc[0]["Current_Value"], 1200.0)
-        self.assertEqual(funds.iloc[0]["Returns_%"], 20.0)
-        self.assertEqual(funds.iloc[0]["NAV_age_days"], 0)
 
     def test_recommendation_has_explicit_bullish_and_bearish_reasons(self):
         buy = assess_stock(
@@ -788,43 +636,16 @@ class MarketResearchTests(unittest.TestCase):
             str(Path(__file__).resolve().parents[1] / "app.py")
         )
         app.session_state["app_navigation"] = "Equities"
-        master = pd.DataFrame(
-            [
-                {
-                    "Symbol": "ALPHA",
-                    "Company": "Alpha Limited",
-                    "ISIN": "INE000A01001",
-                    "Exchange": "NSE",
-                },
-                {
-                    "Symbol": "BETA",
-                    "Company": "Beta Limited",
-                    "ISIN": "INE000A01002",
-                    "Exchange": "BSE",
-                },
-            ]
-        )
         with patch(
-            "features.equities.scanner.fetch_indian_equity_master",
-            return_value=master,
+            "features.equities.scanner.read_stage0_cache",
+            return_value=_stage0_snapshot("ALPHA", "BETA"),
         ):
             app.run()
 
         self.assertFalse(app.exception)
-        self.assertEqual(
-            [tab.label for tab in app.tabs],
-            [
-                ":material/home: Home",
-                ":material/show_chart: Equities",
-                "Holdings · 0.0%",
-                "Market Scanner",
-                ":material/swap_horiz: Trades",
-                ":material/query_stats: F&O",
-                ":material/savings: Mutual Funds",
-                ":material/shopping_cart: Cart (0)",
-            ],
-        )
-        self.assertGreaterEqual(len(app.get("popover")), 2)
+        self.assertEqual(app.segmented_control[0].value, "Explore")
+        self.assertFalse(app.tabs)
+        self.assertGreaterEqual(len(app.get("popover")), 1)
         self.assertFalse(app.exception)
         self.assertTrue(
             any(
@@ -842,31 +663,18 @@ class MarketResearchTests(unittest.TestCase):
         self.assertTrue(
             any("JEV guardrails" in item.value for item in app.markdown)
         )
-        self.assertTrue(
-            any("AI insights" in item.value for item in app.markdown)
-        )
         feature_popover_help = {
             item.proto.popover.help
             for item in app.get("popover")
             if item.proto.HasField("popover")
         }
         self.assertIn(
-            "What AI insights do and when to use them.",
-            feature_popover_help,
-        )
-        self.assertIn(
             "How the deterministic JEV checks protect app-issued buys.",
             feature_popover_help,
         )
         self.assertEqual(
             app.session_state["app_navigation"],
-            ":material/show_chart: Equities",
-        )
-        self.assertTrue(
-            any(
-                tab.label.endswith("Equities")
-                for tab in app.tabs
-            )
+            "Equities",
         )
         self.assertTrue(
             any("No broker is connected" in item.value for item in app.info)
@@ -874,13 +682,7 @@ class MarketResearchTests(unittest.TestCase):
         self.assertTrue(
             any(widget.label == "Choose which stocks to scan" for widget in app.selectbox)
         )
-        self.assertFalse(
-            any(tab.label == "Market research" for tab in app.tabs)
-        )
-        self.assertIn(
-            "Market Scanner",
-            [tab.label for tab in app.tabs],
-        )
+        self.assertFalse(any(tab.label == "Market research" for tab in app.tabs))
 
     def test_broker_connection_home_uses_the_compact_account_title(self):
         app = AppTest.from_file(
@@ -914,59 +716,12 @@ class MarketResearchTests(unittest.TestCase):
         self.assertTrue(
             any(item.key == "settings_profile_name" for item in app.text_input)
         )
-        self.assertIn("run_analysis_all", {item.key for item in app.button})
+        self.assertNotIn("run_analysis_all", {item.key for item in app.button})
         self.assertTrue(
             any(item.key == "selected_broker" for item in app.selectbox)
         )
 
-    def test_user_settings_remains_available_during_analysis(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        current_time = pd.Timestamp.now(tz="Asia/Kolkata").to_pydatetime()
-        broker = Mock()
-        broker.fetch_live_prices.return_value = {}
-        app.session_state["token"] = "test-token"
-        app.session_state["broker_state"] = broker
-        app.session_state["broker_name"] = "Upstox"
-        app.session_state["last_sync_attempt"] = current_time
-        app.session_state["profile_fetch_attempted"] = True
-        app.session_state["user_gemini_api_key"] = "test-api-key"
-        app.session_state["llm_model_selection_gemini"] = "gemini-2.5-flash"
-        quote_future = Future()
-        quote_future.set_result({})
-        analysis_future = Future()
-        with patch(
-            "services.analysis_jobs.submit_analysis_task",
-            return_value=quote_future,
-        ) as quote_submit, patch(
-            "services.analysis_jobs.submit_portfolio_analysis",
-            return_value=analysis_future,
-        ) as analysis_submit:
-            app.run(timeout=20)
-            app.button(key="run_analysis_home").click().run(timeout=20)
-            app.button(key="open_user_settings").click().run(timeout=20)
-
-        quote_submit.assert_called_once()
-        analysis_submit.assert_called_once()
-        self.assertFalse(app.exception)
-        self.assertTrue(any(item.type == "dialog" for item in app))
-        self.assertTrue(
-            any(item.key == "settings_profile_name" for item in app.text_input)
-        )
-        self.assertFalse(
-            any("AI analysis is running" in item.value for item in app.info)
-        )
-        self.assertTrue(
-            any(
-                item.key == "run_analysis_home"
-                and item.label == "Analyzing portfolio..."
-                and item.disabled
-                for item in app.button
-            )
-        )
-
-    def test_connected_account_context_is_available_in_home_and_equities_tabs(self):
+    def test_connected_account_context_is_available_only_in_home_tab(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")
         )
@@ -981,16 +736,7 @@ class MarketResearchTests(unittest.TestCase):
         app.run(timeout=10)
 
         self.assertFalse(app.exception)
-        self.assertEqual(app.segmented_control[0].value, "Home")
-        self.assertEqual(
-            [tab.label for tab in app.tabs],
-            [
-                "Equities · 0.0%",
-                "Trading · 0.0%",
-                "Mutual Funds · 0.0%",
-                "F&O · 0.0%",
-            ],
-        )
+        self.assertEqual(app.segmented_control[0].value, "Portfolio")
         self.assertFalse(
             any("Last broker sync:" in item.value for item in app.caption)
         )
@@ -999,10 +745,9 @@ class MarketResearchTests(unittest.TestCase):
             "home_broker_auto_refresh", {item.key for item in app.toggle}
         )
         self.assertIn("workspace_disconnect_home", {item.key for item in app.button})
-        self.assertIn("run_analysis_home", {item.key for item in app.button})
-        self.assertIn("run_analysis_all", {item.key for item in app.button})
+        self.assertNotIn("run_analysis_home", {item.key for item in app.button})
+        self.assertNotIn("run_analysis_all", {item.key for item in app.button})
         with (
-            patch("application.dashboard._render_stage0_bootstrap_fragment"),
             patch(
                 "features.equities.pipeline.read_equity_scanner_meta",
                 return_value=None,
@@ -1011,22 +756,59 @@ class MarketResearchTests(unittest.TestCase):
                 "features.equities.pipeline.read_stage0_cache",
                 return_value=None,
             ),
+            patch(
+                "services.stage0_bootstrap.request_stage0_refresh"
+            ) as request_refresh,
+            patch(
+                "services.stage0_bootstrap.enqueue_fundamentals"
+            ) as enqueue_fundamentals,
         ):
-            app.segmented_control[0].set_value("Equities").run(timeout=10)
+            app.segmented_control[0].set_value("Explore").run(timeout=10)
 
+        request_refresh.assert_not_called()
+        enqueue_fundamentals.assert_not_called()
         self.assertFalse(app.exception)
-        self.assertEqual(app.segmented_control[0].value, "Equities")
-        self.assertIn("Holdings · 0.0%", [tab.label for tab in app.tabs])
-        self.assertIn("Market Scanner", [tab.label for tab in app.tabs])
+        self.assertEqual(app.segmented_control[0].value, "Explore")
+        self.assertFalse(app.tabs)
         self.assertFalse(
             any("Last broker sync:" in item.value for item in app.caption)
         )
-        self.assertIn("workspace_refresh_equities", {item.key for item in app.button})
-        self.assertIn(
-            "workspace_disconnect_equities", {item.key for item in app.button}
+        self.assertFalse(
+            any(
+                item.key in {"workspace_refresh_equities", "workspace_disconnect_equities"}
+                for item in app.button
+            )
         )
-        self.assertNotIn("run_analysis_home", {item.key for item in app.button})
-        self.assertNotIn("run_analysis_all", {item.key for item in app.button})
+        self.assertEqual(
+            [widget.label for widget in app.selectbox],
+            ["Choose which stocks to scan"],
+        )
+
+    def test_scanner_catalog_load_is_cache_only(self):
+        from features.equities import scanner
+
+        with (
+            patch.object(scanner.st, "session_state", {}),
+            patch.object(
+                scanner,
+                "read_stage0_cache",
+                return_value=_stage0_snapshot("ALPHA"),
+            ),
+            patch.object(
+                scanner,
+                "request_stage0_refresh",
+                side_effect=AssertionError("unexpected external refresh"),
+            ) as refresh,
+            patch(
+                "features.equities.market_data.requests.get",
+                side_effect=AssertionError("unexpected HTTP call"),
+            ) as http_get,
+        ):
+            master = scanner._load_indian_equity_master()
+
+        self.assertEqual(master["Symbol"].tolist(), ["ALPHA"])
+        refresh.assert_not_called()
+        http_get.assert_not_called()
 
     def test_broker_refresh_requires_manual_request_or_enabled_auto_refresh(self):
         from application import dashboard
@@ -1043,129 +825,6 @@ class MarketResearchTests(unittest.TestCase):
             self.assertFalse(dashboard._should_sync_broker_data())
             dashboard._request_broker_refresh()
             self.assertTrue(dashboard._should_sync_broker_data())
-
-    def test_portfolio_analysis_opens_setup_dialog_when_provider_key_is_missing(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        current_time = pd.Timestamp.now(tz="Asia/Kolkata").to_pydatetime()
-        app.session_state["token"] = "test-token"
-        app.session_state["broker_state"] = Mock()
-        app.session_state["broker_name"] = "Upstox"
-        app.session_state["last_sync_attempt"] = current_time
-        app.session_state["last_sync"] = current_time
-        app.session_state["profile_fetch_attempted"] = True
-        app.session_state["broker_profile_name"] = "Test Investor"
-        app.session_state["llm_model_selection_gemini"] = ""
-        app.run(timeout=10)
-
-        analysis_buttons = [
-            item
-            for item in app.button
-            if item.key in {"run_analysis_home", "run_analysis_all"}
-        ]
-        self.assertEqual(len(analysis_buttons), 2)
-        self.assertTrue(all(not item.disabled for item in analysis_buttons))
-
-        next(
-            item for item in analysis_buttons if item.key == "run_analysis_all"
-        ).click().run(timeout=10)
-
-        self.assertFalse(app.exception)
-        self.assertTrue(any(item.type == "dialog" for item in app))
-        self.assertTrue(
-            any(item.label == "Gemini API key" for item in app.text_input)
-        )
-        self.assertTrue(any(item.label == "Model ID" for item in app.text_input))
-        app.selectbox(key="analysis_setup_provider_all").select(
-            "Custom OpenAI-compatible"
-        ).run(timeout=10)
-        self.assertTrue(
-            any(item.label == "Provider name" for item in app.text_input)
-        )
-        self.assertTrue(
-            any(item.label == "API base URL" for item in app.text_input)
-        )
-
-    def test_analysis_setup_waits_until_user_settings_dialog_is_closed(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        ).run(timeout=20)
-        app.session_state["analysis_setup_dialog_scope"] = "all"
-        app.session_state["user_settings_dialog_open"] = True
-        app.run(timeout=20)
-
-        self.assertFalse(app.exception)
-        self.assertTrue(any(item.type == "dialog" for item in app))
-        self.assertTrue(
-            any(item.key == "settings_profile_name" for item in app.text_input)
-        )
-        self.assertFalse(
-            any(item.key == "analysis_setup_api_key_all_gemini" for item in app.text_input)
-        )
-
-        app.session_state["user_settings_dialog_open"] = False
-        app.run(timeout=20)
-        self.assertFalse(app.exception)
-        self.assertTrue(
-            any(item.key == "analysis_setup_api_key_all_gemini" for item in app.text_input)
-        )
-
-    def test_analysis_setup_lists_saved_provider_configurations(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        current_time = pd.Timestamp.now(tz="Asia/Kolkata").to_pydatetime()
-        app.session_state["token"] = "test-token"
-        app.session_state["broker_state"] = Mock()
-        app.session_state["broker_name"] = "Upstox"
-        app.session_state["last_sync_attempt"] = current_time
-        app.session_state["last_sync"] = current_time
-        app.session_state["profile_fetch_attempted"] = True
-        app.session_state["broker_profile_name"] = "Test Investor"
-        app.session_state["llm_provider"] = "Gemini"
-        app.session_state["settings_ai_provider_configs"] = [
-            {
-                "id": "openai-profile",
-                "provider": "OpenAI",
-                "name": "OpenAI primary",
-                "model": "gpt-4o-mini",
-                "base_url": "",
-            },
-            {
-                "id": "groq-profile",
-                "provider": "Groq",
-                "name": "Groq backup",
-                "model": "llama-3.3-70b-versatile",
-                "base_url": "",
-            },
-        ]
-        app.session_state["settings_ai_provider_config_keys"] = {
-            "openai-profile": "",
-            "groq-profile": "",
-        }
-        app.session_state["settings_ai_active_config_id"] = "openai-profile"
-        app.run(timeout=10)
-        app.session_state["user_llm_api_key_openai"] = ""
-
-        next(
-            item for item in app.button if item.key == "run_analysis_home"
-        ).click().run(timeout=10)
-
-        provider_select = next(
-            item
-            for item in app.selectbox
-            if item.label == "Configured AI provider"
-        )
-        self.assertTrue(
-            any("OpenAI primary" in option for option in provider_select.options)
-        )
-        self.assertTrue(
-            any("Groq backup" in option for option in provider_select.options)
-        )
-        self.assertTrue(
-            any(item.label == "OpenAI primary API key" for item in app.text_input)
-        )
 
     def test_user_settings_deletes_provider_configuration_in_one_action(self):
         config = {
@@ -1220,8 +879,8 @@ _render_ai_provider_configurations("delete-test-user")
         )
         app.session_state["app_navigation"] = "Equities"
         with patch(
-            "features.equities.scanner.fetch_indian_equity_master",
-            return_value=_equity_master("ALPHA"),
+            "features.equities.scanner.read_stage0_cache",
+            return_value=_stage0_snapshot("ALPHA"),
         ):
             app.run(timeout=10)
 
@@ -1233,14 +892,14 @@ _render_ai_provider_configurations("delete-test-user")
             )
         )
 
-    def test_disconnected_combined_workspace_shows_research_and_screeners(self):
+    def test_disconnected_equities_workspace_shows_scanner(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")
         )
         app.session_state["app_navigation"] = "Equities"
         with patch(
-            "features.equities.scanner.fetch_indian_equity_master",
-            return_value=_equity_master("RELIANCE"),
+            "features.equities.scanner.read_stage0_cache",
+            return_value=_stage0_snapshot("RELIANCE"),
         ):
             app.run()
 
@@ -1252,36 +911,9 @@ _render_ai_provider_configurations("delete-test-user")
                 for item in app.info
             )
         )
-        self.assertEqual(len(app.segmented_control), 0)
+        self.assertEqual(app.segmented_control[0].value, "Explore")
         self.assertTrue(
             any(widget.label == "Choose which stocks to scan" for widget in app.selectbox)
-        )
-
-    def test_portfolio_scan_universe_uses_equity_holding_tickers(self):
-        from features.equities import scanner as market
-
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        app.session_state["app_navigation"] = "Trades"
-        app.session_state["portfolio"] = pd.DataFrame(
-            {
-                "Ticker": ["ALPHA", "BETA"],
-                "Qty": [1, 2],
-                "Avg_Price": [10.0, 20.0],
-                "LTP": [11.0, 21.0],
-            }
-        )
-        app.session_state["market_trading_scan_universe"] = "Portfolio holdings"
-        with patch(
-            "features.equities.scanner.fetch_indian_equity_master",
-            return_value=_equity_master("ALPHA", "BETA", "GAMMA"),
-        ), patch.object(market, "_scan_stocks", return_value=([], [])):
-            app.run(timeout=10)
-
-        self.assertFalse(app.exception)
-        self.assertTrue(
-            any("2 portfolio holdings available to scan" in item.value for item in app.caption)
         )
 
     def test_equities_workspace_has_no_equities_or_equity_analysis_headings(self):
@@ -1290,8 +922,8 @@ _render_ai_provider_configurations("delete-test-user")
         )
         app.session_state["app_navigation"] = "Equities"
         with patch(
-            "features.equities.scanner.fetch_indian_equity_master",
-            return_value=_equity_master("ALPHA"),
+            "features.equities.scanner.read_stage0_cache",
+            return_value=_stage0_snapshot("ALPHA"),
         ):
             app.run(timeout=10)
 
@@ -1321,7 +953,8 @@ _render_ai_provider_configurations("delete-test-user")
         payload, config = _scan_table_payload([row], {"ABC.BO": "ABC \u00b7 Alpha"})
         html = render_scan_table(payload, config)
 
-        self.assertEqual(payload[0]["displayTicker"], "ABC.BO")
+        self.assertEqual(payload[0]["displayTicker"], "ABC")
+        self.assertEqual(payload[0]["cartTicker"], "ABC.BO")
         self.assertEqual(payload[0]["ind"]["SMA_20"], ["\u20b9100.00", "pos"])
         self.assertEqual(payload[0]["ind"]["ADX_14"][0], "31.2")
         self.assertEqual(
@@ -1332,67 +965,6 @@ _render_ai_provider_configurations("delete-test-user")
         self.assertIn("Records per page", html)
         self.assertIn(json.dumps("ABC.BO", ensure_ascii=False), html)
 
-
-    def test_trades_workspace_does_not_render_custom_scanner_filters(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        app.session_state["app_navigation"] = "Trades"
-        app.run(timeout=10)
-
-        self.assertFalse(app.exception)
-        self.assertFalse(
-            any(widget.label == "Use custom filters" for widget in app.toggle)
-        )
-        self.assertFalse(
-            any(
-                widget.label
-                in {
-                    "Minimum price (₹)",
-                    "Maximum price (₹)",
-                    "Minimum 20-day average volume",
-                    "Minimum RSI",
-                    "Maximum RSI",
-                    "Minimum volume / 20-day average",
-                    "Minimum ATR / price (%)",
-                }
-                for widget in app.number_input
-            )
-        )
-
-    def test_mutual_fund_workspace_uses_nav_and_return_filters(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        app.session_state["app_navigation"] = "Mutual Funds"
-        app.run()
-
-        self.assertFalse(app.exception)
-        self.assertTrue(
-            any(widget.label == "Find a mutual fund" for widget in app.text_input)
-        )
-        self.assertTrue(
-            any(widget.label == "Minimum return (%)" for widget in app.number_input)
-        )
-        self.assertTrue(
-            any(widget.label == "Maximum NAV age (days)" for widget in app.number_input)
-        )
-
-    def test_derivatives_workspace_discloses_missing_quote_feed(self):
-        app = AppTest.from_file(
-            str(Path(__file__).resolve().parents[1] / "app.py")
-        )
-        app.session_state["app_navigation"] = "F&O"
-        app.run()
-
-        self.assertFalse(app.exception)
-        self.assertEqual(app.segmented_control[0].value, "F&O")
-        self.assertTrue(
-            any("option-chain and futures-contract quotes" in item.value for item in app.info)
-        )
-        self.assertTrue(
-            any(widget.label == "Minimum open interest" for widget in app.number_input)
-        )
 
 
 if __name__ == "__main__":

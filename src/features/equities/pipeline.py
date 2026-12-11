@@ -64,8 +64,6 @@ from services.stage4_ai_thesis import (
 )
 from services.stage_cache import (
     backfill_equity_scanner_feature_data,
-    merge_equity_stock_enrichment,
-    read_equity_stock_enrichment_records,
     read_equity_scanner_features,
     read_equity_scanner_meta,
     read_equity_scanner_snapshot,
@@ -88,9 +86,6 @@ _HISTORY_EXECUTOR = ThreadPoolExecutor(
 _LOGGER = logging.getLogger(__name__)
 _STAGE4_EXECUTOR = ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="equity-ai-thesis"
-)
-_VISIBLE_ENRICHMENT_EXECUTOR = ThreadPoolExecutor(
-    max_workers=1, thread_name_prefix="equity-visible-enrichment"
 )
 _STAGE3_MAX_CONCURRENCY = 10
 _STAGE3_TIER_ORDER = {
@@ -121,10 +116,9 @@ _STAGE_DESCRIPTIONS = (
     "ROC, and 52-week distance), then Jev price, spread, volume, trend, solvency, "
     "pledge, and history rules. The latest scanner feature batch can hydrate "
     "persisted decisions. Missing inputs remain unavailable, not zero.",
-    "INPUT: Stage 2 passes (and all available portfolio listings). READS: persisted "
-    "Turso option-chain metrics, analyst consensus, and recent headlines embedded "
-    "in the scanner payload. Scheduled producers own Upstox/Yahoo refreshes; missing "
-    "data is displayed as unavailable without a live request.",
+    "INPUT: the currently filtered Stage 2-passed stocks. ON CLICK ONLY: loads "
+    "cached Turso option-chain metrics, analyst consensus, and recent headlines, "
+    "refreshing missing or stale enrichment for those stocks.",
     "INPUT: every Stage 2-passed stock with its quote, technicals, macro, "
     "fundamentals, Stage 3 context, and a compact comparison of the full Stage 2 "
     "final list. ON CLICK ONLY: generates one governed Gemini thesis for every "
@@ -159,9 +153,6 @@ def _cached_scanner_features(
         batch_id, universe_key, list(instrument_keys)
     )
     records = backfill_equity_scanner_feature_data(records)
-    records = merge_equity_stock_enrichment(
-        records, read_equity_stock_enrichment_records()
-    )
     frame = pd.DataFrame.from_records(records)
     frame.attrs["refresh_nonce"] = refresh_nonce
     return frame
@@ -669,7 +660,6 @@ def _stage0_prepare(
             }
 
     cached_universe = snapshot.get("universe") or [] if isinstance(snapshot, dict) else []
-    selected_instruments = _selected_instruments(symbols, cached_universe)
     if not isinstance(snapshot, dict) or not cached_universe:
         if hydrate_fundamentals:
             refresh_future = request_stage0_refresh(force=True)
@@ -788,9 +778,6 @@ def _new_pipeline_state(signature: str) -> dict[str, Any]:
         "stage4_errors": {},
         "stage4_future": None,
         "stage4_auto_signature": None,
-        "visible_stage3_future": None,
-        "visible_stage3_symbols": set(),
-        "visible_stage3_progress_events": None,
         "scanner_snapshot_batch_id": None,
         "scanner_snapshot_config": None,
         "stage4_progress_events": None,
@@ -1643,41 +1630,6 @@ def _final_filtered_dataframe(
         .replace(":", "|")
     )
     return passed_df.loc[normalized_keys.isin(selected_keys)].copy()
-
-
-def _visible_stage3_instrument_keys(
-    table_key: str,
-    filtered_df: pd.DataFrame,
-    page_size: int = 500,
-) -> tuple[str, ...]:
-    """Return the browser's visible page keys, bounded by its 500-row maximum."""
-    component_state = st.session_state.get(table_key)
-    raw_keys = (
-        component_state.get("visible_instrument_keys")
-        if isinstance(component_state, dict)
-        else None
-    )
-    if isinstance(raw_keys, str):
-        try:
-            raw_keys = json.loads(raw_keys)
-        except json.JSONDecodeError:
-            raw_keys = []
-    if not isinstance(raw_keys, list):
-        return ()
-    available = {
-        str(key).strip().upper().replace(":", "|")
-        for key in filtered_df.get("Instrument_key", pd.Series(dtype=str))
-        if str(key).strip()
-    }
-    return tuple(
-        dict.fromkeys(
-            normalized
-            for key in raw_keys
-            if isinstance(key, str)
-            and key.strip()
-            and (normalized := key.strip().upper().replace(":", "|")) in available
-        )
-    )[: max(0, page_size)]
 
 
 def _hydrate_stage3_cache_for_keys(
@@ -3034,7 +2986,6 @@ def _consume_stage2_future(
     feature_count = sum(bool(decision.features) for decision in decisions)
     passed_count = len(passed_decisions)
     quote_count = sum(decision.instrument_key in quotes for decision in decisions)
-    stage1 = state.get("stage1_result")
     if (
         feature_count == len(decisions)
         and quote_count == len(decisions)
@@ -3285,82 +3236,23 @@ def _stage3_batch_worker(
     return results, errors
 
 
-def _consume_visible_stage3_future(state: dict[str, Any]) -> None:
-    _consume_visible_stage3_events(state)
-    future = state.get("visible_stage3_future")
-    if not isinstance(future, Future) or not future.done():
-        return
-    state["visible_stage3_future"] = None
-    try:
-        results, errors = future.result()
-    except Exception as error:
-        _LOGGER.exception("Visible-page Stage 3 enrichment failed.")
-        state["stage3_errors"] = {
-            **state.get("stage3_errors", {}),
-            "visible_page": str(error),
-        }
-        state["visible_stage3_symbols"] = set()
-        state["visible_stage3_progress_events"] = None
-        _set_stage(
-            state,
-            3,
-            "refresh_required",
-            f"Visible-page enrichment failed: {_friendly_error(3, error)}",
-        )
-        return
-    if isinstance(results, dict):
-        state.setdefault("stage3_results", {}).update(results)
-    if isinstance(errors, dict):
-        state.setdefault("stage3_errors", {}).update(errors)
-    pending = state.get("visible_stage3_symbols")
-    state["visible_stage3_symbols"] = set()
-    state["visible_stage3_progress_events"] = None
-    if not errors:
-        _set_stage(
-            state,
-            3,
-            "success",
-            "Enrichment is ready for the visible scanner page.",
-        )
-    elif pending:
-        _set_stage(
-            state,
-            3,
-            "refresh_required",
-            f"Visible-page enrichment completed with {len(errors)} unavailable item(s).",
-        )
-
-
-def _consume_visible_stage3_events(state: dict[str, Any]) -> bool:
-    events = state.get("visible_stage3_progress_events")
-    if not isinstance(events, Queue):
-        return False
-    changed = False
-    while True:
-        try:
-            event = events.get_nowait()
-        except Empty:
-            return changed
-        key = event.get("result_key")
-        result = event.get("result")
-        if isinstance(key, str) and isinstance(result, dict):
-            state.setdefault("stage3_results", {})[key] = result
-            _record_stage_db_timestamp(state, 3, result.get("fetched_at"))
-            changed = True
-
-
 def _start_stage3_batch(
     state: dict[str, Any],
     instruments: list[dict[str, Any]],
     *,
     include_rejected: bool = False,
+    instrument_keys: set[str] | None = None,
 ) -> None:
     state["stage3_attempted"] = True
     state["stage3_include_rejected"] = include_rejected
     passed = [
         decision
         for decision in state.get("stage2_decisions", {}).values()
-        if include_rejected or decision.passed and decision.features
+        if (include_rejected or decision.passed and decision.features)
+        and (
+            instrument_keys is None
+            or decision.instrument_key in instrument_keys
+        )
     ]
     if not passed:
         if include_rejected and state.get("selected_symbols"):
@@ -3604,6 +3496,22 @@ def _consume_stage3_future(state: dict[str, Any]) -> None:
                 f"Enrichment loaded for all {len(results)} selected stocks.",
             )
     state["stage3_future"] = None
+
+
+def _render_stage3_progress(state: dict[str, Any]) -> None:
+    _consume_stage3_future(state)
+    if not isinstance(state.get("stage3_future"), Future):
+        st.rerun()
+    progress = state.get("stage3_progress") or {}
+    st.caption(
+        f"Enrichment: processed {progress.get('completed', 0)} of "
+        f"{progress.get('total', 0)} passed stocks"
+        + (
+            f"; currently loading {progress['current']}."
+            if progress.get("current")
+            else "."
+        )
+    )
 
 
 def _stage4_batch_worker(
@@ -4867,9 +4775,10 @@ def _render_equity_pipeline(
                             else _STAGE_DESCRIPTIONS[index]
                         ),
                         disabled=(
-                            index < 4
+                            index < 3
                             or status == "running"
-                            or (index == 4 and passed_count == 0)
+                            or (index in {3, 4} and passed_count == 0)
+                            or (index == 4 and state["statuses"][3] == "running")
                         ),
                         use_container_width=True,
                     )
@@ -5088,6 +4997,15 @@ def _render_equity_pipeline(
         else {}
     )
     _consume_stage4_future(state)
+    if clicks[3]:
+        _start_stage3_batch(
+            state,
+            instruments,
+            instrument_keys=active_filtered_keys,
+        )
+        _consume_stage3_future(state)
+    if isinstance(state.get("stage3_future"), Future):
+        st.fragment(run_every=1)(_render_stage3_progress)(state)
     if clicks[4]:
         stage1_fetched_at = (
             stage1_result.get("fetched_at")

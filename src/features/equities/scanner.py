@@ -7,7 +7,6 @@ from collections.abc import Callable
 from concurrent.futures import CancelledError, FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
 from datetime import datetime, timezone
-from html import escape
 import json
 import re
 import sqlite3
@@ -47,10 +46,7 @@ from .market_data import (
     MarketDataError,
     assess_stock,
     calculate_indicators,
-    fetch_bse_equity_master,
     fetch_daily_history,
-    fetch_indian_equity_master,
-    fetch_nse_equity_master,
     matches_scanner_filters,
     normalize_symbol,
     style_recommendations,
@@ -99,61 +95,46 @@ DEFAULT_SCAN_SYMBOLS = [
 def _load_indian_equity_master(*, refresh: bool = False) -> pd.DataFrame:
     if refresh:
         future = request_stage0_refresh(force=True)
-        stage0_session = st.session_state.get("_stage0_bootstrap")
-        if isinstance(stage0_session, dict):
-            stage0_session["status"] = "refreshing"
-            stage0_session["refresh_future"] = future
-            stage0_session["refresh_after"] = (
-                datetime.now(timezone.utc).timestamp() + 60
-            )
-    stage0_state = st.session_state.get("_stage0_bootstrap")
+        if future is not None:
+            try:
+                future.result()
+            except Exception as error:
+                st.warning(log_failure("Stage 0 catalog refresh", error))
+
+    stage0_state = (
+        None
+        if refresh
+        else st.session_state.get("_stage0_bootstrap")
+    )
+    if not isinstance(stage0_state, dict) or not isinstance(
+        stage0_state.get("universe"), list
+    ):
+        try:
+            stage0_state = read_stage0_cache()
+        except sqlite3.Error as error:
+            st.warning(log_failure("Stage 0 catalog cache read", error))
+            stage0_state = None
+        if isinstance(stage0_state, dict):
+            st.session_state["_stage0_bootstrap"] = stage0_state
     session_universe = (
         stage0_state.get("universe")
         if isinstance(stage0_state, dict)
         else None
     )
-    staged_master = universe_frame(session_universe) if session_universe else universe_frame()
+    staged_master = universe_frame(session_universe or [])
     if not staged_master.empty:
         return staged_master
-    if isinstance(stage0_state, dict):
-        return pd.DataFrame(
-            [
-                {
-                    "Symbol": symbol,
-                    "Company": symbol,
-                    "ISIN": "",
-                    "Exchange": "Broker map",
-                }
-                for symbol in sorted(TICKER_MAP)
-            ]
-        )
-    if refresh:
-        fetch_indian_equity_master.clear()
-        fetch_nse_equity_master.clear()
-        fetch_bse_equity_master.clear()
-    try:
-        master = fetch_indian_equity_master()
-    except MarketDataError as error:
-        diagnostic = log_failure("Indian equity lists", error)
-        st.warning(
-            f"{diagnostic} Only the app's broker-mapped symbols are available "
-            "until an exchange list can be refreshed."
-        )
-        master = pd.DataFrame(
-            [
-                {
-                    "Symbol": symbol,
-                    "Company": symbol,
-                    "ISIN": "",
-                    "Exchange": "Broker map",
-                }
-                for symbol in sorted(TICKER_MAP)
-            ]
-        )
-    source_warning = master.attrs.get("source_warning")
-    if source_warning:
-        st.warning(str(source_warning))
-    return master
+    return pd.DataFrame(
+        [
+            {
+                "Symbol": symbol,
+                "Company": symbol,
+                "ISIN": "",
+                "Exchange": "Broker map",
+            }
+            for symbol in sorted(TICKER_MAP)
+        ]
+    )
 
 
 def _equity_labels(master: pd.DataFrame) -> dict[str, str]:
@@ -1605,8 +1586,8 @@ def _render_scanner(
                 )
                 st.info(
                     f"Started a manual history sync for {len(instrument_keys):,} "
-                    "selected equity listing(s). Completed symbols checkpoint in "
-                    "SQLite as the sync runs."
+                    "selected equity listing(s). Completed symbols are checkpointed "
+                    "in the configured cache as the sync runs."
                 )
     elif history_job is not None and not history_job.done():
         st.info(
@@ -1760,11 +1741,6 @@ def _render_scanner(
                 )
                 if row is None:
                     return
-                identity = (
-                    context_keys.get(ticker)
-                    if isinstance(context_keys, dict)
-                    else None
-                )
                 enrichment = row.get("Stage3_enrichment")
                 if not isinstance(enrichment, dict):
                     enrichment = {

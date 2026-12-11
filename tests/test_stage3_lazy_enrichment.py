@@ -1,8 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-import json
-import sqlite3
 from unittest.mock import AsyncMock
 import tempfile
 import threading
@@ -309,58 +307,14 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
         self.assertEqual(result["cache_source"], "TURSO_CACHE")
         self.assertEqual(result["symbol"], "ABC")
 
-    def test_legacy_local_enrichment_snapshot_prevents_provider_refresh(self):
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            database = Path(temporary_directory) / "legacy.sqlite3"
-            connection = sqlite3.connect(database)
-            cache_key = stage3._cache_key(
-                "NSE_EQ|INE000A01001", "ABC", "NSE", "token"
-            )
-            fetched_at = time.time()
-            payload = {
-                "instrument_key": "NSE_EQ|INE000A01001",
-                "symbol": "ABC",
-                "fetched_at": fetched_at,
-                "derivatives": {"status": "NOT_FNO"},
-                "news_and_consensus": {"status": "OK"},
-            }
-            try:
-                connection.execute(
-                    "CREATE TABLE stage3_stock_cache ("
-                    "cache_key TEXT PRIMARY KEY, instrument_key TEXT NOT NULL, "
-                    "symbol TEXT NOT NULL, payload_json TEXT NOT NULL, "
-                    "fetched_at REAL NOT NULL)"
-                )
-                connection.execute(
-                    "INSERT INTO stage3_stock_cache VALUES(?, ?, ?, ?, ?)",
-                    (
-                        cache_key,
-                        "NSE_EQ|INE000A01001",
-                        "ABC",
-                        json.dumps(payload),
-                        fetched_at,
-                    ),
-                )
-                connection.commit()
-            finally:
-                connection.close()
+    def test_stage3_cache_does_not_read_legacy_local_sqlite(self):
+        cache_key = stage3._cache_key(
+            "NSE_EQ|INE000A01001", "ABC", "NSE", "token"
+        )
+        with patch("sqlite3.connect", side_effect=AssertionError("unexpected SQLite read")):
+            result = stage3._read_cache(stage3.STAGE0_DB_PATH, cache_key)
 
-            with (
-                patch.object(stage3, "LEGACY_STAGE0_DB_PATH", database),
-                patch.object(
-                    stage3,
-                    "fetch_single_stock_enrichment",
-                    side_effect=AssertionError("unexpected provider refresh"),
-                ),
-            ):
-                result = stage3.get_stage3_enrichment_cached(
-                    instrument_key="NSE_EQ|INE000A01001",
-                    symbol="ABC",
-                    access_token="token",
-                )
-
-        self.assertEqual(result["cache_source"], "CACHE")
-        self.assertEqual(result["news_and_consensus"]["status"], "OK")
+        self.assertIsNone(result)
 
     def test_option_context_uses_nearest_nonexpired_contract(self):
         today = datetime.now(IST).date()

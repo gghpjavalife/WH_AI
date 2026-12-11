@@ -19,8 +19,7 @@ render_stock_holdings_table(pd.DataFrame([{
     "Ticker": "ABC", "Qty": 1, "Avg_Price": 100, "LTP": 101,
     "Investment": 100, "Market_Value": 101, "P&L": 1,
     "Returns_%": 1, "Allocation_%": 100,
-}]), key="example", theme="dark", layout="home_equity",
-    scanner_published_at_ist="2026-12-03 21:11:29.168+05:30")
+}]), key="example", theme="dark", layout="equity")
 """)
         with patch("features.equities.scan_table.show_scan_table") as table:
             app.run()

@@ -1,4 +1,4 @@
-"""Portfolio home summary and interactive allocation visualization."""
+﻿"""Portfolio home summary and interactive allocation visualization."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from ..analysis.panel import render_analysis_brief
 from ..analysis.holdings import render_stock_holdings_table
 from ..analysis.stock_context import holding_identity
 from ..equities.workspace import build_equity_holdings_display
@@ -244,7 +243,6 @@ def _render_home_equity_pipeline_bar(
     equity_holdings: pd.DataFrame,
     scanner_features: dict[str, dict[str, Any]],
     total_portfolio_value: float,
-    published_at_ist: str | None,
     batch_id: str | None,
     trading_positions: pd.DataFrame | None = None,
     mutual_funds: pd.DataFrame | None = None,
@@ -252,38 +250,6 @@ def _render_home_equity_pipeline_bar(
 ) -> None:
     broker = str(st.session_state.get("broker_name") or "")
     records = equity_holdings.to_dict("records")
-    matched = sum(
-        holding_cache_key(row, broker) in scanner_features
-        for row in records
-        if holding_cache_key(row, broker)
-    )
-    action_counts = {"strong": 0, "watch": 0, "trim": 0}
-    enriched = 0
-    for row in records:
-        feature = scanner_features.get(holding_cache_key(row, broker))
-        metrics = holding_research_metrics(row, feature, total_portfolio_value)
-        if metrics["action"] in {"ADD / STRONG BUY", "BUY"}:
-            action_counts["strong"] += 1
-        elif metrics["action"] == "WATCH":
-            action_counts["watch"] += 1
-        elif metrics["action"] == "TRIM / EXIT":
-            action_counts["trim"] += 1
-        enriched += metrics["stage3_enrichment"] is not None
-    enrichment_timestamps = [
-        float(enrichment["fetched_at"])
-        for feature in scanner_features.values()
-        if isinstance(feature, dict)
-        and isinstance((enrichment := feature.get("stage3_enrichment")), dict)
-        and isinstance(enrichment.get("fetched_at"), (int, float))
-        and enrichment["fetched_at"] > 0
-    ]
-    enrichment_updated = (
-        datetime.fromtimestamp(max(enrichment_timestamps), _IST).strftime(
-            "DB updated · %d %b %Y, %H:%M IST"
-        )
-        if enrichment_timestamps
-        else "Database timestamp unavailable"
-    )
     trading_records = (
         trading_positions.to_dict("records")
         if isinstance(trading_positions, pd.DataFrame)
@@ -308,36 +274,8 @@ def _render_home_equity_pipeline_bar(
     )
     result_hash = portfolio_payload_hash(payload, batch_id)
     st.session_state["home_portfolio_ai_current_hash"] = result_hash
-    with st.container(key="home_portfolio_pipeline_bar"):
-        st.html(
-            """
-            <style>
-              div[class*="st-key-home_portfolio_pipeline_bar"] [data-testid="stColumn"] > div {
-                border:1px solid rgba(192,148,62,.35);
-                border-radius:10px;
-                padding:.35rem .65rem;
-                background:rgba(201,162,39,.05);
-                min-height:3.2rem;
-              }
-              div[class*="st-key-home_portfolio_pipeline_bar"] [data-testid="stButton"] button {
-                border-radius:8px;
-              }
-            </style>
-            """
-        )
-        columns = st.columns([1.1, 1.5, 1.0, 1.8], vertical_alignment="center")
-        columns[0].markdown("**DB Sync**")
-        columns[0].write(f"Matched {matched}/{len(records)}")
-        columns[0].caption(published_at_ist or "Published timestamp unavailable")
-        columns[1].markdown(
-            f"**Portfolio Health**  \nStrong {action_counts['strong']} • "
-            f"Watch {action_counts['watch']} • Trim {action_counts['trim']}"
-        )
-        columns[2].markdown(
-            f"**Enrichment**  \n{enriched}/{len(records)}"
-        )
-        columns[2].caption(enrichment_updated)
-        run_clicked = columns[3].button(
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        run_clicked = st.button(
             "Portfolio AI Thesis",
             key="home_portfolio_ai_thesis_button",
             type="primary",
@@ -386,53 +324,6 @@ def _render_home_equity_pipeline_bar(
         _render_portfolio_thesis_result(
             payload, cached["thesis"], equity_holdings
         )
-
-
-def _scanner_quote_updated_at(
-    scanner_features: dict[str, dict[str, Any]],
-) -> datetime | None:
-    timestamps = []
-    for feature in scanner_features.values():
-        if not isinstance(feature, dict):
-            continue
-        payload = feature.get("row_payload")
-        quote = payload.get("quote") if isinstance(payload, dict) else None
-        if not isinstance(quote, dict):
-            continue
-        value = quote.get("timestamp") or quote.get("last_trade_time")
-        if value is None or isinstance(value, bool):
-            continue
-        try:
-            if isinstance(value, (int, float)) or (
-                isinstance(value, str) and value.strip().isdigit()
-            ):
-                epoch = float(value)
-                if epoch > 1e12:
-                    epoch /= 1000
-                updated_at = datetime.fromtimestamp(epoch, _IST)
-            elif isinstance(value, str):
-                updated_at = datetime.fromisoformat(
-                    value.strip().replace("Z", "+00:00")
-                )
-                if updated_at.tzinfo is None:
-                    updated_at = updated_at.replace(tzinfo=_IST)
-                updated_at = updated_at.astimezone(_IST)
-            else:
-                continue
-        except (OverflowError, OSError, TypeError, ValueError):
-            continue
-        timestamps.append(updated_at)
-    return max(timestamps) if timestamps else None
-
-
-def _market_data_refresh_label(value: datetime | None) -> str | None:
-    if not isinstance(value, datetime):
-        return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=_IST)
-    return value.astimezone(_IST).strftime(
-        "Market data updated · %d %b %Y, %H:%M IST"
-    )
 
 
 def _apply_current_scanner_decisions(
@@ -703,7 +594,6 @@ def _render_home_holdings_content(
         sync_home_holdings_scanner_cache(equity_holdings, trading_positions)
     scanner_features = st.session_state.get("home_scanner_features", {})
     scanner_features = scanner_features if isinstance(scanner_features, dict) else {}
-    scanner_market_data_at = st.session_state.get("home_scanner_market_data_at")
     scanner_published_at_ist = st.session_state.get(
         "home_scanner_published_at_ist"
     )
@@ -743,7 +633,6 @@ def _render_home_holdings_content(
         equity_holdings,
         scanner_features,
         total_portfolio_value,
-        scanner_published_at_ist,
         st.session_state.get("home_scanner_batch_id"),
         trading_positions=trading_positions,
         mutual_funds=mutual_funds,
@@ -761,11 +650,6 @@ def _render_home_holdings_content(
                 equity_display = build_equity_holdings_display(
                     equity_holdings, total_portfolio_value
                 )
-                refresh_label = _market_data_refresh_label(
-                    scanner_market_data_at
-                )
-                if refresh_label:
-                    st.caption(refresh_label)
                 render_stock_holdings_table(
                     equity_display,
                     key="home_equity_holdings_table",
@@ -926,13 +810,13 @@ def _render_home_holdings(
 
 def sync_home_holdings_scanner_cache(
     equity_holdings: pd.DataFrame,
-    trading_positions: pd.DataFrame,
+    trading_positions: pd.DataFrame | None = None,
     *,
     show_status: bool = True,
 ) -> None:
     holdings = []
     for frame in (equity_holdings, trading_positions):
-        if not frame.empty:
+        if isinstance(frame, pd.DataFrame) and not frame.empty:
             holdings.extend(frame.to_dict("records"))
     broker = str(st.session_state.get("broker_name") or "")
     holding_keys = sorted(
@@ -941,11 +825,6 @@ def sync_home_holdings_scanner_cache(
         if (key := holding_cache_key(holding, broker))
     )
     previous_keys = st.session_state.get("home_scanner_holding_keys")
-    if (
-        st.session_state.get("home_scanner_cache_initialized")
-        and previous_keys == holding_keys
-    ):
-        return
     try:
         meta = (
             read_equity_scanner_meta("ALL_NSE_BSE")
@@ -973,18 +852,12 @@ def sync_home_holdings_scanner_cache(
         st.session_state["home_scanner_cache_initialized"] = True
         scanner_features = st.session_state.get("home_scanner_features", {})
         if isinstance(scanner_features, dict):
-            st.session_state["home_scanner_market_data_at"] = (
-                _scanner_quote_updated_at(scanner_features)
-            )
             _apply_current_scanner_decisions(scanner_features, batch_id)
         return
     features = load_scanner_features_for_holdings(
         holdings, active_batch_id=batch_id, broker=broker
     )
     st.session_state["home_scanner_features"] = features
-    st.session_state["home_scanner_market_data_at"] = (
-        _scanner_quote_updated_at(features)
-    )
     _apply_current_scanner_decisions(features, batch_id)
     st.session_state["home_scanner_holding_keys"] = holding_keys
     st.session_state["home_scanner_batch_id"] = batch_id
@@ -997,11 +870,6 @@ def render_home_workspace(
     equity_holdings: pd.DataFrame,
     trading_positions: pd.DataFrame,
     mutual_funds: pd.DataFrame,
-    *,
-    live_prices: dict[str, float],
-    live_prices_updated_at: datetime | None,
-    run_portfolio_analysis: Callable[[], None],
-    render_portfolio_review: Callable[[], None],
 ) -> None:
     _render_home_summary(
         balance, equity_holdings, trading_positions, mutual_funds
@@ -1011,33 +879,3 @@ def render_home_workspace(
         trading_positions,
         mutual_funds,
     )
-    if live_prices:
-        with st.expander("Live NSE quotes used for AI recommendations"):
-            if live_prices_updated_at:
-                st.caption(
-                    "Broker-reported last traded prices, fetched for this analysis "
-                    "at "
-                    + live_prices_updated_at.strftime("%d %b %Y, %H:%M:%S IST")
-                    + ". Prices are API quotes, not calculated estimates."
-                )
-            prices = pd.DataFrame(
-                [
-                    {"Ticker": ticker, "Live_Price": price}
-                    for ticker, price in sorted(live_prices.items())
-                ]
-            )
-            st.dataframe(prices, hide_index=True)
-    render_analysis_brief(
-        st.session_state.get("portfolio_overview_analysis"),
-        title="AI Portfolio Analysis",
-        placeholder=True,
-        collapsible=True,
-        portfolio_overview=True,
-        run_analysis=run_portfolio_analysis,
-        last_analyzed_at=st.session_state.get("portfolio_overview_timestamp"),
-        analysis_metadata=st.session_state.get("portfolio_overview_metadata"),
-        analysis_error=st.session_state.get("analysis_errors", {}).get(
-            "portfolio_overview"
-        ),
-    )
-    render_portfolio_review()

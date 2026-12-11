@@ -434,6 +434,54 @@ def test_history_and_fundamentals_backfill_preserves_missing_scores_as_null(monk
     assert result["row_payload"]["fundamentals"]["altman_z_score"] == 3.2
 
 
+def test_backfill_preserves_published_returns_when_cached_history_is_insufficient():
+    key = "NSE_EQ|ABC"
+
+    def query(statement, arguments=()):
+        if "daily_equity_history" in statement:
+            return [
+                {
+                    "instrument_key": key,
+                    "candles_json": json.dumps([{"close": 63}]),
+                }
+            ]
+        if "equity_fundamentals" in statement:
+            return []
+        raise AssertionError(f"Unexpected query: {statement}")
+
+    with (
+        patch.object(stage_cache, "turso_is_configured", return_value=True),
+        patch.object(stage_cache, "_ensure_auxiliary_table"),
+        patch.object(stage_cache, "execute_turso_query", side_effect=query),
+    ):
+        result = stage_cache.backfill_equity_scanner_feature_data(
+            [
+                {
+                    "instrument_key": key,
+                    "ticker": "ABC",
+                    "change_pct": 0.0,
+                    "return_1d_pct": 0.0,
+                    "return_1m_pct": 4.5,
+                    "return_3m_pct": -2.0,
+                    "row_payload": {
+                        "quote": {"last_price": 64},
+                        "features": {
+                            "return_1d_pct": 1.25,
+                            "return_1m_pct": 4.5,
+                            "return_3m_pct": -2.0,
+                        },
+                    },
+                }
+            ]
+        )[0]
+
+    assert result["return_1d_pct"] == 1.25
+    assert result["return_1m_pct"] == 4.5
+    assert result["return_3m_pct"] == -2.0
+    assert result["row_payload"]["features"]["return_1m_pct"] == 4.5
+    assert result["row_payload"]["features"]["return_3m_pct"] == -2.0
+
+
 def test_signal_mapping_uses_positive_checks_horizon_and_jev_gates():
     assert map_jev_signal(15, 0.5, "LONG-TERM", True) == "STRONG BUY"
     assert map_jev_signal(14, 1.19, "SHORT + LONG", True) == "BUY"

@@ -5,10 +5,8 @@ from __future__ import annotations
 import gzip
 import json
 import logging
-import os
 import random
 import re
-import sqlite3
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -18,8 +16,6 @@ from uuid import uuid4
 
 import pandas as pd
 import requests
-
-from core.constants import ProjectPath
 from features.equities.market_data import MarketDataError, fetch_bse_equity_master
 from services.cloud import turso_is_configured
 from services.stage_cache import (
@@ -50,12 +46,6 @@ RATE_LIMIT_PAUSE_SECONDS = 60
 BOOTSTRAP_LEASE_SECONDS = 600
 # Kept as a compatibility argument for callers; stage caches no longer use local files.
 STAGE0_DB_PATH = Path(":memory:")
-LEGACY_STAGE0_DB_PATH = Path(
-    os.environ.get(
-        "STAGE0_CACHE_PATH",
-        str(ProjectPath.ROOT.value / ".stage0-cache.sqlite3"),
-    )
-).expanduser()
 
 _bootstrap_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage0-bootstrap")
 _fundamentals_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage0-fundamentals")
@@ -1069,39 +1059,6 @@ def get_fundamental_snapshots(symbols: list[str]) -> dict[str, dict[str, Any]]:
         if f"fundamentals:{symbol}" in cached
         and isinstance(cached[f"fundamentals:{symbol}"]["payload"].get("data"), dict)
     }
-    missing = [symbol for symbol in normalized if symbol not in results]
-    if missing and LEGACY_STAGE0_DB_PATH.is_file():
-        connection = sqlite3.connect(
-            f"file:{LEGACY_STAGE0_DB_PATH.as_posix()}?mode=ro",
-            uri=True,
-        )
-        try:
-            placeholders = ",".join("?" for _ in missing)
-            rows = connection.execute(
-                "SELECT symbol, data_json FROM fundamentals_queue "
-                f"WHERE status = 'COMPLETED' AND data_json IS NOT NULL "
-                f"AND symbol IN ({placeholders})",
-                missing,
-            ).fetchall()
-        except sqlite3.Error:
-            logger.exception(
-                "Could not read legacy local fundamentals cache at %s.",
-                LEGACY_STAGE0_DB_PATH,
-            )
-        else:
-            for symbol, data_json in rows:
-                try:
-                    data = json.loads(data_json)
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    logger.warning(
-                        "Ignoring invalid legacy fundamentals payload for %s.",
-                        symbol,
-                    )
-                    continue
-                if isinstance(data, dict):
-                    results[str(symbol)] = data
-        finally:
-            connection.close()
     return results
 
 

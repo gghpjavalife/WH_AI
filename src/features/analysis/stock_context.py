@@ -585,7 +585,7 @@ def append_context_to_row(item: dict[str, Any], config: dict[str, Any], result: 
     status = ("Eligible" if gate["is_eligible_for_llm"] else "Blocked") if "is_eligible_for_llm" in gate else "Unavailable"
     notes = [
         f"Phase 1: {status}. Updated {result.get('updated_at', 'at an unknown time')}. "
-        "This is a snapshot, not an intraday stream. Existing portfolio AI analysis uses a separate workflow."
+        "This is a snapshot, not an intraday stream."
     ]
     if result.get("notice"):
         notes.append(result["notice"])

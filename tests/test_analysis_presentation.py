@@ -1,10 +1,8 @@
 import unittest
 
-import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from features.analysis.panel import (
-    analysis_mentions_equity_holdings,
     analysis_sentiment,
     format_analysis_time,
 )
@@ -20,14 +18,6 @@ class AnalysisPresentationTests(unittest.TestCase):
         self.assertIn("Signed in as", markup)
         self.assertIn("CHINNA KRISHNAIA GARI GURUSWAMY", markup)
 
-    def test_full_portfolio_analysis_matches_held_equity_ticker(self):
-        holdings = pd.DataFrame({"Ticker": ["UJJIVANSFB", "SUZLON"]})
-        analysis = {
-            "analysis": "Portfolio gains are concentrated in UJJIVANSFB.",
-            "assessment": {"warnings": ["SUZLON is underperforming."]},
-        }
-
-        self.assertTrue(analysis_mentions_equity_holdings(analysis, holdings))
 
     def test_analysis_time_is_formatted_for_the_configured_timezone(self):
         rendered_time = format_analysis_time("2026-11-01T10:00:00+05:30")
@@ -36,23 +26,12 @@ class AnalysisPresentationTests(unittest.TestCase):
         self.assertIn(":", rendered_time)
         self.assertNotEqual("Analysis time unavailable", rendered_time)
 
-    def test_recommendation_ticker_alone_does_not_match_equity_holdings(self):
-        holdings = pd.DataFrame({"Ticker": ["RELIANCE"]})
-        analysis = {
-            "analysis": "No current holdings were discussed.",
-            "cash_deployment_list": [{"Ticker": "RELIANCE"}],
-        }
-
-        self.assertFalse(analysis_mentions_equity_holdings(analysis, holdings))
 
     def test_analysis_summary_stays_visible_with_details_collapsed(self):
         app = AppTest.from_string(
             """
 import streamlit as st
 from features.analysis.panel import render_analysis_brief
-
-def run_analysis():
-    pass
 
 st.session_state["analysis_timestamps"] = {
     "all": "2026-11-01T10:00:00+05:30",
@@ -78,9 +57,8 @@ render_analysis_brief(
             ],
         },
     },
-    title="AI Portfolio Analysis",
+    title="Equities AI brief",
     collapsible=True,
-    run_analysis=run_analysis,
     last_analyzed_at=st.session_state["analysis_timestamps"]["all"],
     analysis_metadata=st.session_state["analysis_metadata"]["all"],
 )
@@ -91,9 +69,9 @@ render_analysis_brief(
             "Portfolio performance is mixed.",
             [element.value for element in app.markdown],
         )
-        self.assertEqual(app.expander[0].label, "AI Portfolio Analysis")
+        self.assertEqual(app.expander[0].label, "Equities AI brief")
         self.assertFalse(app.expander[0].proto.expanded)
-        self.assertIn("Refresh AI analysis", [button.label for button in app.button])
+        self.assertEqual(app.button, [])
         rendered_text = [element.value for element in app.markdown]
         self.assertFalse(any("AI-powered portfolio review" in item for item in rendered_text))
         self.assertFalse(any("decision-support view" in item for item in rendered_text))
@@ -118,47 +96,23 @@ render_analysis_brief(
             "cautious",
         )
 
-    def test_analysis_button_runs_from_the_analysis_panel(self):
+    def test_analysis_brief_has_no_run_button(self):
         app = AppTest.from_string(
             """
 import streamlit as st
 from features.analysis.panel import render_analysis_brief
 
-def run_analysis():
-    st.session_state["analysis_clicked"] = True
-
 render_analysis_brief(
     None,
-    title="AI Portfolio Analysis",
+    title="Equities AI brief",
     placeholder=True,
-    run_analysis=run_analysis,
-)
-"""
-        ).run()
-
-        app.button[0].click().run()
-
-        self.assertTrue(app.session_state["analysis_clicked"])
-
-    def test_ai_analysis_panel_does_not_render_holdings_table(self):
-        app = AppTest.from_string(
-            """
-from features.analysis.panel import render_analysis_brief
-
-render_analysis_brief(
-    None,
-    title="AI Portfolio Analysis",
-    placeholder=True,
-    portfolio_overview=True,
 )
 """
         ).run()
 
         self.assertFalse(app.exception)
-        self.assertEqual(len(app.dataframe), 0)
-        self.assertFalse(
-            any("Portfolio holdings signals" in item.value for item in app.subheader)
-        )
+        self.assertEqual(app.button, [])
+
 
     def test_signed_in_identity_is_icon_text_not_a_button(self):
         app = AppTest.from_string(
@@ -186,42 +140,6 @@ st.button(
         self.assertEqual([button.label for button in app.button], [" "])
         self.assertEqual(app.button[0].proto.type, "primary")
 
-    def test_analysis_and_planning_panels_follow_portfolio_data(self):
-        app = AppTest.from_string(
-            """
-import pandas as pd
-import streamlit as st
-from features.home.workspace import render_home_workspace
-
-def render_portfolio_review():
-    with st.expander(
-        "Portfolio planning & safeguards",
-        icon=":material/shield_with_heart:",
-    ):
-        st.caption("Planning controls")
-
-empty_equities = pd.DataFrame(columns=["Ticker", "Qty", "Avg_Price", "LTP"])
-empty_positions = pd.DataFrame(columns=["Ticker", "Qty", "Avg_Price", "LTP"])
-empty_funds = pd.DataFrame(columns=["Units", "Avg_NAV", "Latest_NAV"])
-render_home_workspace(
-    0.0,
-    empty_equities,
-    empty_positions,
-    empty_funds,
-    live_prices={},
-    live_prices_updated_at=None,
-    run_portfolio_analysis=lambda: None,
-    render_portfolio_review=render_portfolio_review,
-)
-"""
-        ).run()
-
-        expander_labels = [expander.label for expander in app.expander]
-        self.assertLess(
-            expander_labels.index("AI Portfolio Analysis"),
-            expander_labels.index("Portfolio planning & safeguards"),
-        )
-        self.assertFalse(app.expander[0].proto.expanded)
 
 
 if __name__ == "__main__":

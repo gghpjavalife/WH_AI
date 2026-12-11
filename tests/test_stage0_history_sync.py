@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta
-import sqlite3
 import time
 from unittest.mock import patch
 from urllib.parse import quote
@@ -490,42 +489,11 @@ def test_stage2_loader_returns_turso_history_older_than_fifteen_minutes():
     assert frames[NSE_KEY].attrs["updated_at"] == fetched_at
 
 
-def test_stage2_loader_falls_back_to_the_previous_local_history_cache(tmp_path):
-    database = tmp_path / "legacy.sqlite3"
-    connection = sqlite3.connect(database)
-    try:
-        connection.execute(
-            "CREATE TABLE daily_ohlcv_history ("
-            "instrument_key TEXT, trade_date TEXT, open REAL, high REAL, "
-            "low REAL, close REAL, volume INTEGER, "
-            "PRIMARY KEY(instrument_key, trade_date))"
-        )
-        connection.execute(
-            "CREATE TABLE history_sync_meta ("
-            "instrument_key TEXT PRIMARY KEY, last_synced_date TEXT, "
-            "bar_count INTEGER, updated_at REAL)"
-        )
-        connection.executemany(
-            "INSERT INTO daily_ohlcv_history VALUES(?, ?, ?, ?, ?, ?, ?)",
-            [
-                (NSE_KEY, f"2026-11-{day:02d}", 10, 12, 9, 11, 1000)
-                for day in range(1, 4)
-            ],
-        )
-        connection.execute(
-            "INSERT INTO history_sync_meta VALUES(?, ?, ?, ?)",
-            (NSE_KEY, "2026-11-03", 3, 100.0),
-        )
-        connection.commit()
-    finally:
-        connection.close()
-
-    with patch.object(history_sync, "LEGACY_STAGE0_DB_PATH", database):
+def test_stage2_loader_does_not_read_legacy_local_history_cache():
+    with patch("sqlite3.connect", side_effect=AssertionError("unexpected SQLite read")):
         frames = history_sync.load_cached_history_frames(
             ":memory:", [NSE_KEY], limit_bars=260
         )
-        legacy_record = history_sync._read_history(NSE_KEY)
 
-    assert frames[NSE_KEY]["close"].tolist() == [11, 11, 11]
-    assert frames[NSE_KEY].attrs["_normalized_ohlcv"] is True
-    assert legacy_record["last_synced_date"] == "2026-11-03"
+    assert frames == {}
+    assert history_sync._read_history(NSE_KEY) is None

@@ -1,11 +1,10 @@
-"""User profile, broker, AI-provider, and risk settings UI."""
+"""User profile, broker, and AI-provider settings UI."""
 
 from __future__ import annotations
 
 import hashlib
 import re
 from uuid import uuid4
-from math import isfinite
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -13,7 +12,6 @@ import streamlit as st
 
 from core.config import settings
 from core.constants import LLMProvider, LLMProviderBaseURL
-from core.logging import log_failure
 from services.user_settings import load_user_settings, save_user_settings
 from services.database import DatabaseError, DatabaseSecurityError
 
@@ -322,11 +320,6 @@ def apply_settings_to_session(
         for broker in BROKER_CHOICES
     ]
     saved_profile_credentials = _mapping(sensitive.get("broker_profiles"))
-    saved_profiles_by_id = {
-        str(item.get("id")): item
-        for item in saved_profiles
-        if isinstance(item, dict) and item.get("id")
-    }
     broker_credentials: dict[str, dict[str, str]] = {}
     for profile in st.session_state["registered_broker_profiles"]:
         saved_profile = saved_profiles_by_type.get(profile["type"], {})
@@ -484,12 +477,10 @@ def apply_settings_to_session(
             "",
         )
     )
-    st.session_state["max_allocation_pct"] = float(
-        preferences.get("max_allocation_pct", 30.0)
-    )
-    st.session_state["realized_daily_loss_pct"] = float(
-        preferences.get("realized_daily_loss_pct", 0.0)
-    )
+    st.session_state["max_allocation_pct"] = 30.0
+    st.session_state["realized_daily_loss_pct"] = 0.0
+    st.session_state.pop("settings_max_allocation_pct", None)
+    st.session_state.pop("settings_realized_daily_loss_pct", None)
     ai_provider = str(preferences.get("ai_provider", PROVIDER_OPTIONS[0]))
     if initialize_form_state:
         st.session_state["settings_ai_provider"] = (
@@ -498,12 +489,6 @@ def apply_settings_to_session(
     if initialize_form_state:
         st.session_state["settings_ai_custom_base_url"] = str(
             preferences.get("ai_custom_base_url", settings.llm_custom_base_url)
-        )
-        st.session_state["settings_max_allocation_pct"] = float(
-            preferences.get("max_allocation_pct", 30.0)
-        )
-        st.session_state["settings_realized_daily_loss_pct"] = float(
-            preferences.get("realized_daily_loss_pct", 0.0)
         )
         st.session_state["settings_sensitive_consent"] = bool(
             user_settings.get("sensitive_consent", False)
@@ -1455,24 +1440,10 @@ def _save(owner_identifier: str) -> None:
         "ai_custom_provider_name": ai_custom_provider_name,
         "ai_models": ai_models,
         "ai_custom_base_url": ai_base_url,
-        "max_allocation_pct": float(
-            st.session_state.get("settings_max_allocation_pct", 30.0)
-        ),
-        "realized_daily_loss_pct": float(
-            st.session_state.get("settings_realized_daily_loss_pct", 0.0)
-        ),
     }
     callback_error = _validate_callback_url(callback_url)
     if callback_error:
         _show_save_error(callback_error)
-        return
-    allocation = preferences["max_allocation_pct"]
-    daily_loss = preferences["realized_daily_loss_pct"]
-    if not isfinite(allocation) or not 0 <= allocation <= 100:
-        _show_save_error("Maximum scenario allocation must be between 0 and 100%.")
-        return
-    if not isfinite(daily_loss) or not -100 <= daily_loss <= 100:
-        _show_save_error("Realized daily loss must be between -100 and 100%.")
         return
     save_sensitive = bool(
         st.session_state.get("settings_sensitive_consent", False)
@@ -1517,7 +1488,7 @@ def _save(owner_identifier: str) -> None:
         "kind": "success",
         "message": (
             "Settings saved successfully. Your profile, broker preferences, "
-            "AI provider, and risk settings are up to date. "
+            "and AI provider settings are up to date. "
             + (
                 "Confidential fields are encrypted for future sessions."
                 if save_sensitive
@@ -1679,8 +1650,8 @@ def _settings_dialog(owner_identifier: str) -> None:
     if feedback.get("kind") == "error":
         st.error(str(feedback.get("message", "")), icon=":material/error:")
 
-    profile_tab, broker_tab, ai_tab, risk_tab = st.tabs(
-        ["Profile", "Brokers", "AI providers", "Risk"],
+    profile_tab, broker_tab, ai_tab = st.tabs(
+        ["Profile", "Brokers", "AI providers"],
         key="user_settings_tabs",
         on_change="rerun",
     )
@@ -1731,27 +1702,6 @@ def _settings_dialog(owner_identifier: str) -> None:
     with ai_tab:
         _render_ai_provider_configurations(owner_identifier)
 
-    with risk_tab:
-        st.caption(
-            "A reported realized loss of -3% or more activates the 24-hour buy "
-            "circuit breaker. Loss values are user-reported, not broker-verified."
-        )
-        st.number_input(
-            "Maximum scenario allocation (%)",
-            min_value=0.0,
-            max_value=100.0,
-            step=5.0,
-            key="settings_max_allocation_pct",
-        )
-        st.number_input(
-            "Realized daily loss (%)",
-            min_value=-100.0,
-            max_value=100.0,
-            step=0.25,
-            key="settings_realized_daily_loss_pct",
-            help="This is user-reported; broker adapters do not provide a verified realized-P&L feed.",
-        )
-
     st.warning(
         "Serious privacy notice: enabling consent stores your contact details "
         "and entered credentials on this device for future sessions. Streamlit "
@@ -1769,8 +1719,8 @@ def _settings_dialog(owner_identifier: str) -> None:
         ),
     )
     st.caption(
-        "PUBLIC: broker names/types, endpoint URLs/paths, model choices, and "
-        "risk preferences are saved by default. PRIVATE / CONFIDENTIAL: your "
+        "PUBLIC: broker names/types, endpoint URLs/paths, and model choices are "
+        "saved by default. PRIVATE / CONFIDENTIAL: your "
         "name, email, phone, broker keys/secrets/passwords, and AI API keys are "
         "saved only with the consent above; otherwise enter them again in each "
         "new app session. Notification delivery credentials are configured by "
@@ -1804,7 +1754,7 @@ def render_user_settings(owner_identifier: str) -> None:
     st.button(
         "User settings",
         icon=":material/settings:",
-        help="Manage your profile, broker connections, AI providers, and risk preferences.",
+        help="Manage your profile, broker connections, and AI providers.",
         key="open_user_settings",
         on_click=_open_settings_dialog,
         args=(owner_identifier,),

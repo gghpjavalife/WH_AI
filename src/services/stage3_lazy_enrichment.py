@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from datetime import date, datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import date, datetime
 import hashlib
-import json
 import logging
 import math
 from pathlib import Path
-import sqlite3
 import threading
 import time
 from typing import Any
@@ -21,6 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from core.config import configured_value, settings
+from core.http import retry_after_seconds
 from services.cloud import turso_is_configured
 from services.stage_cache import (
     acquire_upstox_options_slot,
@@ -31,7 +29,7 @@ from services.stage_cache import (
     scan_stage_cache,
     write_stage_cache,
 )
-from services.stage0_bootstrap import LEGACY_STAGE0_DB_PATH, STAGE0_DB_PATH
+from services.stage0_bootstrap import STAGE0_DB_PATH
 from curl_cffi.requests.exceptions import RequestException as YahooRequestError
 from yahooquery import Ticker
 
@@ -73,18 +71,7 @@ def _pace_upstox_request() -> None:
 
 
 def _retry_after_seconds(value: str | None) -> float | None:
-    if not value:
-        return None
-    try:
-        return max(0.0, float(value))
-    except ValueError:
-        try:
-            retry_at = parsedate_to_datetime(value)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if retry_at.tzinfo is None:
-            retry_at = retry_at.replace(tzinfo=timezone.utc)
-        return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    return retry_after_seconds(value)
 
 
 async def _upstox_get_with_retries(
@@ -589,42 +576,7 @@ def _read_cache(db_path: str | Path, cache_key: str) -> dict[str, Any] | None:
         cached = _memory_enrichment.get(cache_key)
     if cached is not None:
         return cached if time.time() - float(cached.get("fetched_at", 0)) >= 0 else None
-    if not LEGACY_STAGE0_DB_PATH.is_file():
-        return None
-    connection = sqlite3.connect(
-        f"file:{LEGACY_STAGE0_DB_PATH.as_posix()}?mode=ro",
-        uri=True,
-    )
-    try:
-        exists = connection.execute(
-            "SELECT 1 FROM sqlite_master "
-            "WHERE type = 'table' AND name = 'stage3_stock_cache'"
-        ).fetchone()
-        if exists is None:
-            return None
-        row = connection.execute(
-            "SELECT payload_json, fetched_at FROM stage3_stock_cache "
-            "WHERE cache_key = ?",
-            (cache_key,),
-        ).fetchone()
-    except sqlite3.Error:
-        logger.exception(
-            "Could not read legacy local Stage 3 enrichment cache at %s.",
-            LEGACY_STAGE0_DB_PATH,
-        )
-        return None
-    finally:
-        connection.close()
-    if row is None:
-        return None
-    fetched_at = float(row[1])
-    if time.time() - fetched_at < 0:
-        return None
-    try:
-        payload = json.loads(row[0])
-    except (TypeError, json.JSONDecodeError):
-        return None
-    return {**payload, "fetched_at": fetched_at} if isinstance(payload, dict) else None
+    return None
 
 
 def _write_cache(

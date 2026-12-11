@@ -8,18 +8,12 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-import pandas as pd
-import streamlit as st
-
 from core.config import configured_value
 from core.logging import log_failure
 from services.cloud import execute_turso_query, turso_is_configured
 from services.stage_cache import (
     _timestamp_from_db,
-    backfill_equity_scanner_feature_data,
-    merge_equity_stock_enrichment,
     read_equity_scanner_meta,
-    read_equity_stock_enrichment_records,
 )
 from services.stage3_lazy_enrichment import _cache_key
 
@@ -243,7 +237,6 @@ def _load_enrichment(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]
     return output
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def load_scanner_features_for_holdings(
     holdings: list[dict[str, Any]],
     *,
@@ -269,10 +262,6 @@ def load_scanner_features_for_holdings(
     except Exception as error:
         log_failure("Home holdings scanner cache read", error)
         return {}
-    candidates = backfill_equity_scanner_feature_data(candidates)
-    candidates = merge_equity_stock_enrichment(
-        candidates, read_equity_stock_enrichment_records()
-    )
     missing_enrichment = [
         row
         for row in candidates

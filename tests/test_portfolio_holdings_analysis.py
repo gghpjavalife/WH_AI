@@ -7,7 +7,6 @@ import pandas as pd
 from features.analysis.fundamentals import fetch_company_fundamentals
 from features.analysis.holdings import (
     _build_holding_scan_row,
-    _home_equity_columns,
     _holding_table_columns,
     build_portfolio_holding_rows,
     combine_stock_signal,
@@ -230,9 +229,9 @@ class PortfolioHoldingsAnalysisTests(unittest.TestCase):
         self.assertEqual(payload["allocationPct"], 100.0)
         self.assertEqual(payload["ind"]["fundamental_0"][0], "20.00")
         self.assertIn(
-            ["price", "LTP", 1, "currency"], _holding_table_columns("equity")
+            ["chg", "1D %", 1, "percent"], _holding_table_columns("equity")
         )
-        self.assertIn(["signal", "Signal", 0], _holding_table_columns("equity"))
+        self.assertIn(["signal", "Action", 0], _holding_table_columns("equity"))
         self.assertIn('"Ticker"', html)
         self.assertIn('"Signal"', html)
         self.assertIn(
@@ -244,7 +243,6 @@ class PortfolioHoldingsAnalysisTests(unittest.TestCase):
 
     def test_holdings_table_columns_are_configurable_by_workspace(self):
         equity_columns = _holding_table_columns("equity")
-        home_columns = _home_equity_columns()
         trading_columns = _holding_table_columns("trading")
         scanner_html = render_scan_table(
             [],
@@ -258,36 +256,16 @@ class PortfolioHoldingsAnalysisTests(unittest.TestCase):
         )
 
         self.assertEqual(
-            [column[0] for column in home_columns],
-            [
-                "stock",
-                "signal",
-                "weight_pct",
-                "pnl",
-                "returnPct",
-                "chg",
-                "price",
-                "average",
-                "holdingValue",
-                "investment_tag",
-                "strength",
-                "gate_why",
-                "ai_review",
-            ],
-        )
-        self.assertEqual(
             [column[0] for column in equity_columns],
             [
                 "ticker",
                 "signal",
+                "allocationPct",
                 "pnl",
                 "returnPct",
-                "quantity",
-                "average",
-                "price",
-                "investment",
-                "holdingValue",
-                "allocationPct",
+                "chg",
+                "m1",
+                "m3",
             ],
         )
         self.assertNotEqual(trading_columns, equity_columns)
@@ -441,42 +419,6 @@ render_stock_holdings_table(
             get.call_args.kwargs["params"]["modules"],
             "price,summaryDetail,defaultKeyStatistics,financialData",
         )
-
-    @patch("services.ai.requests.post")
-    def test_portfolio_only_ai_mode_never_requests_deployment_candidates(self, post):
-        response = Mock()
-        response.json.return_value = {
-            "choices": [
-                {
-                    "message": {
-                        "content": (
-                            '{"analysis":"Portfolio concentration is high.",'
-                            '"assessment":{"sentiment":"cautious",'
-                            '"summary":"The portfolio is concentrated.",'
-                            '"strengths":[],"warnings":["Concentration risk."],'
-                            '"suggestions":[]}}'
-                        )
-                    }
-                }
-            ]
-        }
-        post.return_value = response
-
-        result = ask_llm_agent(
-            portfolio_summary='{"equity": []}',
-            api_key="test-key",
-            model="test-model",
-            provider="Custom OpenAI-compatible",
-            base_url="https://llm.example/v1",
-            portfolio_only=True,
-        )
-
-        self.assertEqual(result["cash_deployment_list"], [])
-        prompt = post.call_args.kwargs["json"]["messages"][0]["content"]
-        self.assertIn("Do not make", prompt)
-        self.assertIn("Do not refer to JEV rules", prompt)
-        self.assertNotIn("cash_deployment_list", prompt)
-
 
 if __name__ == "__main__":
     unittest.main()

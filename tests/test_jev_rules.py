@@ -101,7 +101,7 @@ class JevRuleEngineTests(TestCase):
         trades, audit = engine.run()
 
         self.assertEqual(trades, [])
-        self.assertTrue(any("Rule B" in line for line in audit))
+        self.assertTrue(any("Rule 2 (Trading window)" in line for line in audit))
 
     def test_focus_cap_blocks_at_eight_active_positions(self):
         engine = self._engine(active_positions_count=8)
@@ -109,7 +109,7 @@ class JevRuleEngineTests(TestCase):
         trades, audit = engine.run()
 
         self.assertEqual(trades, [])
-        self.assertTrue(any("Rule C" in line for line in audit))
+        self.assertTrue(any("Rule 3 (Position limit)" in line for line in audit))
 
     def test_confidence_boundary_and_allocation_cap_limit_abundant_cash(self):
         targets = [
@@ -131,8 +131,8 @@ class JevRuleEngineTests(TestCase):
 
         self.assertEqual({trade["Ticker"] for trade in trades}, {"TCS", "HDFCBANK"})
         self.assertLessEqual(sum(t["Qty"] * t["Entry_Price"] for t in trades), 20_000)
-        self.assertTrue(any("Rule D" in line for line in audit))
-        self.assertTrue(any("Rule E" in line for line in audit))
+        self.assertTrue(any("Rule 4 (Confidence threshold)" in line for line in audit))
+        self.assertTrue(any("Rule 5 (Capital allocation)" in line for line in audit))
 
     def test_scarce_cash_prioritizes_unheld_sector_before_confidence(self):
         targets = [
@@ -155,7 +155,7 @@ class JevRuleEngineTests(TestCase):
 
         self.assertEqual(len(trades), 1)
         self.assertEqual(trades[0]["Ticker"], "TCS")
-        self.assertTrue(any("Rule F" in line for line in audit))
+        self.assertTrue(any("Rule 6 (Limited-cash prioritization)" in line for line in audit))
 
     def test_selected_rules_can_be_skipped_for_analysis_filtering(self):
         engine = self._engine(

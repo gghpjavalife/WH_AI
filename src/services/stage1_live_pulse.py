@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, MutableMapping, Sequence
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import datetime
 import hashlib
 import math
 from pathlib import Path
@@ -19,6 +18,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from core.config import settings
+from core.http import retry_after_seconds
 from services.cloud import turso_is_configured
 from services.stage_cache import (
     acquire_pipeline_lease,
@@ -162,18 +162,7 @@ def normalize_upstox_quote(
 
 
 def _retry_after_seconds(value: str | None, fallback: float) -> float:
-    if value:
-        try:
-            return max(0.0, float(value))
-        except ValueError:
-            try:
-                retry_at = parsedate_to_datetime(value)
-                if retry_at.tzinfo is None:
-                    retry_at = retry_at.replace(tzinfo=timezone.utc)
-                return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return fallback
+    return retry_after_seconds(value, fallback) or 0.0
 
 
 async def _fetch_single_batch(

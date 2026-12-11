@@ -1,4 +1,4 @@
-"""Technical, fundamental, and news research for portfolio stock holdings."""
+﻿"""Technical, fundamental, and news research for portfolio stock holdings."""
 
 from __future__ import annotations
 
@@ -656,7 +656,7 @@ def _append_scanner_feature_details(
     row: dict[str, Any],
     feature_row: dict[str, Any],
     research: dict[str, Any],
-    published_at_ist: str | None,
+    published_at_ist: str | None = None,
 ) -> None:
     scanner = research.get("scanner")
     if not isinstance(scanner, dict):

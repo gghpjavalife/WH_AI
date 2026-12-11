@@ -7,7 +7,6 @@ import requests
 
 import brokers.factory as broker_factory
 import services.cloud as cloud_services
-from application.help import answer_app_help_question
 from brokers.factory import (
     BrokerCapabilityError,
     GenericDynamicAdapter,
@@ -292,21 +291,7 @@ class CloudServiceTests(unittest.TestCase):
             cloud_services.clear_legacy_dynamic_brokers("person@example.com")
         query.assert_called_once()
 
-    def test_app_help_answers_compound_questions_locally_without_provider_keys(self):
-        answer = answer_app_help_question(
-            "How can I scan stocks without a broker, and is live F&O scanning available?"
-        )
 
-        self.assertIn("Market research and scanner", answer)
-        self.assertIn("works without a broker", answer)
-        self.assertIn("F&O support", answer)
-        self.assertIn("not integrated yet", answer)
-
-    def test_app_help_explains_provider_keys_are_only_for_portfolio_analysis(self):
-        answer = answer_app_help_question("Why do I need an AI API key?")
-
-        self.assertIn("Portfolio analysis is optional", answer)
-        self.assertIn("Ask about this Agent does not use that key", answer)
 
     def test_positional_analysis_signature_uses_selected_provider(self):
         response = Mock()
