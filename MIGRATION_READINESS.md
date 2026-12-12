@@ -197,9 +197,10 @@ items before implementing the new stack.
   bridge; deployed ownership and configuration of the Modal/GitHub scheduled
   jobs; and shared-deployment authentication/isolation. Packaging source of
   truth and exhaustive provider wire contracts also remain unresolved.
-- **Git checkpoint:** pending; record the commit hash after creating the
-  dedicated checkpoint. The unrelated `.idea/wh-ai.iml` worktree modification
-  is excluded.
+- **Git checkpoint:** `7f022406077d300b48db8cd9043dcaf4722beff9`
+  (`chore: checkpoint validated Python reference baseline`). The checkpoint
+  contains the 28 reviewed project files only; the unrelated
+  `.idea/wh-ai.iml` worktree modification is excluded.
 
 **Final status: BLOCKED — Python regression baseline verified; full freeze
 withheld.** The applicable migration/readiness blockers above remain unresolved,
