@@ -4,6 +4,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from features.cart.row import ROW_CSS, ROW_HTML, ROW_JS
@@ -103,6 +104,7 @@ class CartWorkspaceTests(unittest.TestCase):
         self.assertTrue(any("checkout does not place orders" in info.value for info in app.info))
         self.assertTrue(any("Estimated: 2 × LTP ₹50.00 = ₹100.00" in t.value for t in app.text))
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_navigation_count_connected_and_empty(self):
         app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=20)
         app.session_state["app_navigation"] = "Cart"

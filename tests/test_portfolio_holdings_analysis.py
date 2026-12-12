@@ -11,12 +11,18 @@ from features.analysis.holdings import (
     build_portfolio_holding_rows,
     combine_stock_signal,
 )
+from features.portfolio.holdings import (
+    build_portfolio_holding_rows as build_pure_portfolio_holding_rows,
+)
 from features.equities.scan_table import render_scan_table, show_scan_table
 from services.ai import ask_llm_agent
 from streamlit.testing.v1 import AppTest
 
 
 class PortfolioHoldingsAnalysisTests(unittest.TestCase):
+    def test_analysis_module_keeps_compatibility_export_for_pure_transformer(self):
+        self.assertIs(build_portfolio_holding_rows, build_pure_portfolio_holding_rows)
+
     def test_build_portfolio_rows_includes_each_holding_type(self):
         equities = pd.DataFrame(
             [
@@ -60,6 +66,31 @@ class PortfolioHoldingsAnalysisTests(unittest.TestCase):
         self.assertEqual(rows[2]["name"], "Index Fund")
         self.assertEqual(rows[2]["isin"], "INF000000001")
         self.assertEqual(rows[2]["return_pct"], 20)
+
+    def test_build_portfolio_rows_preserves_order_and_normalizes_short_positions(self):
+        rows = build_portfolio_holding_rows(
+            pd.DataFrame(
+                [
+                    {
+                        "Ticker": " abc ",
+                        "Company": " ",
+                        "Qty": -2,
+                        "Avg_Price": 100,
+                        "LTP": 90,
+                    }
+                ]
+            ),
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["type"], "Equity")
+        self.assertEqual(rows[0]["ticker"], "ABC")
+        self.assertEqual(rows[0]["name"], "ABC")
+        self.assertEqual(rows[0]["quantity"], -2)
+        self.assertEqual(rows[0]["current_value"], 180)
+        self.assertEqual(rows[0]["return_pct"], 10)
 
     def test_combined_signal_uses_technical_fundamental_and_news_inputs(self):
         technical = {
@@ -229,9 +260,10 @@ class PortfolioHoldingsAnalysisTests(unittest.TestCase):
         self.assertEqual(payload["allocationPct"], 100.0)
         self.assertEqual(payload["ind"]["fundamental_0"][0], "20.00")
         self.assertIn(
-            ["chg", "1D %", 1, "percent"], _holding_table_columns("equity")
+            ["pnl", "P&L", 1, "currency-change"],
+            _holding_table_columns("equity"),
         )
-        self.assertIn(["signal", "Action", 0], _holding_table_columns("equity"))
+        self.assertIn(["signal", "Signal", 0], _holding_table_columns("equity"))
         self.assertIn('"Ticker"', html)
         self.assertIn('"Signal"', html)
         self.assertIn(
@@ -260,12 +292,14 @@ class PortfolioHoldingsAnalysisTests(unittest.TestCase):
             [
                 "ticker",
                 "signal",
-                "allocationPct",
                 "pnl",
                 "returnPct",
-                "chg",
-                "m1",
-                "m3",
+                "quantity",
+                "average",
+                "price",
+                "investment",
+                "holdingValue",
+                "allocationPct",
             ],
         )
         self.assertNotEqual(trading_columns, equity_columns)

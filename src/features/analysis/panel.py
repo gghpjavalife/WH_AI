@@ -4,7 +4,6 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime
 import html
-import re
 from zoneinfo import ZoneInfo
 
 import pandas as pd

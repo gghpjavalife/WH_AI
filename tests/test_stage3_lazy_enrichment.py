@@ -364,13 +364,23 @@ class Stage3LazyEnrichmentTests(unittest.TestCase):
                     ]
                 )
 
-        with patch.object(stage3.httpx, "AsyncClient", Client):
+        with (
+            patch.object(stage3.httpx, "AsyncClient", Client),
+            patch.object(stage3, "acquire_upstox_options_slot") as acquire_slot,
+        ):
             result = asyncio.run(
                 stage3.fetch_upstox_option_context(
                     "NSE_EQ|INE000A01001", "access-token", spot_price=101
                 )
             )
 
+        self.assertEqual(
+            [call.kwargs for call in acquire_slot.call_args_list],
+            [
+                {"interval_seconds": stage3._UPSTOX_REQUEST_INTERVAL_SECONDS},
+                {"interval_seconds": stage3._UPSTOX_REQUEST_INTERVAL_SECONDS},
+            ],
+        )
         nearest = (today + timedelta(days=7)).isoformat()
         self.assertTrue(result["is_fno_eligible"])
         self.assertEqual(result["expiry"], nearest)

@@ -71,6 +71,8 @@ from services.stage_cache import (
     write_stage_cache,
 )
 
+from .results import stage4_ranked_shortlist as _stage4_ranked_shortlist
+
 _PIPELINE_EXECUTOR = ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="equity-pipeline"
 )
@@ -3842,57 +3844,6 @@ def _stage4_screened_candidates(
             }
         )
     return screened_candidates
-
-
-def _stage4_ranked_shortlist(state: dict[str, Any]) -> list[dict[str, Any]]:
-    results = state.get("stage4_results")
-    rows = state.get("stage2_rows")
-    if not isinstance(results, dict) or not isinstance(rows, list):
-        return []
-    shortlist = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        key = (
-            str(row.get("Instrument_key") or row.get("instrument_key") or "")
-            .strip()
-            .upper()
-            .replace(":", "|")
-        )
-        result = results.get(key)
-        thesis = result.get("thesis") if isinstance(result, dict) else None
-        if not isinstance(thesis, dict):
-            continue
-        try:
-            confidence = float(thesis.get("confidence_score"))
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if not math.isfinite(confidence):
-            continue
-        shortlist.append(
-            {
-                "instrument_key": key,
-                "ticker": str(row.get("Ticker") or thesis.get("symbol") or ""),
-                "horizon": str(thesis.get("time_horizon") or ""),
-                "confidence_score": confidence,
-                "confidence": (
-                    "HIGH"
-                    if confidence >= 0.8
-                    else "MEDIUM"
-                    if confidence >= 0.55
-                    else "LOW"
-                ),
-                "stance": str(thesis.get("stance") or ""),
-                "entry": thesis.get("entry_price"),
-                "stop": thesis.get("stop_loss"),
-                "target": thesis.get("target_price"),
-                "summary": str(thesis.get("executive_thesis") or ""),
-            }
-        )
-    return sorted(
-        shortlist,
-        key=lambda item: (-item["confidence_score"], item["ticker"].casefold()),
-    )
 
 
 def _stage_counts(

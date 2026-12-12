@@ -10,8 +10,11 @@ from features.analysis import holdings as holdings_ui
 from features.home import workspace as home_workspace
 from features.home.equity_portfolio import (
     build_portfolio_ai_payload,
+    home_rebalance_add_budget,
+    home_rebalance_order_quantity,
     holding_research_metrics,
 )
+from features.portfolio.positions import build_trading_position_metrics
 from ui import header as app_header
 
 
@@ -167,6 +170,71 @@ def test_home_actions_respect_watch_and_reject_gates():
     assert watch["gate_why"] == "Tech 9/22 • Watch"
     assert rejected["action"] == "TRIM / EXIT"
     assert rejected["gate_why"] == "Horizon REJECT"
+
+
+def test_home_rebalance_sizing_preserves_cash_cap_and_whole_share_rules():
+    assert home_rebalance_add_budget(10_000.0, 2_000.0, 2) == 250.0
+    assert home_rebalance_add_budget(10_000.0, 40.0, 2) == 20.0
+    assert home_rebalance_add_budget(10_000.0, 100.0, 0) == 0.0
+
+    assert home_rebalance_order_quantity("ADD", 10, 100.0, 250.0) == 2
+    assert home_rebalance_order_quantity("ADD", 10, 0.0, 250.0) == 0
+    assert home_rebalance_order_quantity("TRIM", 10, 100.0, 250.0) == -2
+    assert home_rebalance_order_quantity("TRIM", 2, 100.0, 250.0) == -1
+    assert home_rebalance_order_quantity("TRIM", 0, 100.0, 250.0) == 0
+
+
+def test_home_trading_table_calculations_preserve_signed_pnl_and_gross_allocation():
+    app = AppTest.from_string(
+        """
+import pandas as pd
+import streamlit as st
+from unittest.mock import patch
+from features.home import workspace
+
+equity_holdings = pd.DataFrame()
+trading_positions = pd.DataFrame([
+    {"Ticker": "ABC", "Instrument_Key": "NSE_EQ|ABC", "Qty": 2,
+     "Avg_Price": 100.0, "LTP": 110.0},
+    {"Ticker": "XYZ", "Instrument_Key": "NSE_EQ|XYZ", "Qty": -3,
+     "Avg_Price": 60.0, "LTP": 50.0},
+])
+with patch.object(workspace, "_render_home_equity_pipeline_bar"), \\
+     patch.object(workspace, "render_stock_holdings_table",
+                  side_effect=lambda frame, **kwargs:
+                  st.session_state.__setitem__(
+                      "captured_trading_rows", frame.to_dict("records")
+                  )):
+    workspace._render_home_holdings_content(
+        equity_holdings, trading_positions, pd.DataFrame()
+    )
+"""
+    )
+    app.run()
+
+    assert not app.exception
+    rows = app.session_state["captured_trading_rows"]
+    assert rows[0]["Gross_Exposure"] == 220.0
+    assert rows[0]["P&L"] == 20.0
+    assert rows[0]["Returns_%"] == 10.0
+    assert rows[0]["Allocation_%"] == 220 / 370 * 100
+    assert rows[1]["Gross_Exposure"] == 150.0
+    assert rows[1]["P&L"] == 30.0
+    assert rows[1]["Returns_%"] == 30 / 180 * 100
+    assert rows[1]["Allocation_%"] == 150 / 370 * 100
+
+
+def test_trading_position_metrics_keep_zero_investment_and_zero_total_behavior():
+    positions = pd.DataFrame(
+        [{"Qty": 1, "Avg_Price": 0.0, "LTP": 12.0}]
+    )
+    result = build_trading_position_metrics(positions, 0.0)
+
+    assert result.loc[0, "Gross_Exposure"] == 12.0
+    assert result.loc[0, "P&L"] == 12.0
+    assert result.loc[0, "Returns_%"] == 0.0
+    assert result.loc[0, "Allocation_%"] == 0.0
+    assert "Gross_Exposure" not in positions.columns
 
 
 def test_portfolio_ai_payload_contains_only_broker_session_values_and_cached_research():

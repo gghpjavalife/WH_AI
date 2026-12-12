@@ -8,9 +8,13 @@ from streamlit.testing.v1 import AppTest
 from features.analysis.stock_context import CONTEXT_TTL
 from features.equities.scanner import (
     _append_scan_context,
+    _valid_isin,
     _scanner_identities,
     _selected_history_instrument_keys,
     build_scan_table_payload,
+)
+from features.equities.identifiers import (
+    is_valid_indian_isin,
 )
 from services.stock_context_models import InvestmentHorizon, StockSignalContext
 
@@ -53,6 +57,14 @@ def _universe_mock(load):
 
 
 class ScannerStockContextTests(unittest.TestCase):
+    def test_isin_validation_checks_format_and_checksum(self):
+        self.assertIs(_valid_isin, is_valid_indian_isin)
+        self.assertTrue(_valid_isin("INE002A01018"))
+        self.assertTrue(_valid_isin(" ine002a01018 "))
+        self.assertFalse(_valid_isin("INE002A01019"))
+        self.assertFalse(_valid_isin("IN002A01018"))
+        self.assertFalse(_valid_isin(None))
+
     def test_scan_payload_preserves_currency_and_uses_listed_exchange(self):
         listed, _ = build_scan_table_payload(
             [{

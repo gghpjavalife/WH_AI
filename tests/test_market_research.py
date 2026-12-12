@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pandas as pd
+import pytest
 import requests
 from streamlit.testing.v1 import AppTest
 
@@ -27,6 +28,9 @@ from features.equities.market_data import (
     fetch_nse_equity_master,
     matches_scanner_filters,
     normalize_symbol,
+)
+from features.equities.filtering import (
+    matches_scanner_filters as pure_matches_scanner_filters,
 )
 from ui.helpers import brand_lockup_html
 
@@ -504,6 +508,7 @@ class MarketResearchTests(unittest.TestCase):
         )
 
     def test_scanner_filters_enforce_all_selected_limits(self):
+        self.assertIs(matches_scanner_filters, pure_matches_scanner_filters)
         indicators = {
             "price": 100.0,
             "sma50": 90.0,
@@ -631,6 +636,7 @@ class MarketResearchTests(unittest.TestCase):
         self.assertIn("52w_range_position_%", row)
         self.assertIn("50-day vs 200-day trend", row["Indicator_signals"])
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_home_is_default_and_market_is_available_without_a_broker(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")
@@ -684,6 +690,7 @@ class MarketResearchTests(unittest.TestCase):
         )
         self.assertFalse(any(tab.label == "Market research" for tab in app.tabs))
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_broker_connection_home_uses_the_compact_account_title(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")
@@ -704,6 +711,7 @@ class MarketResearchTests(unittest.TestCase):
             )
         )
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_opening_user_settings_keeps_workspace_rendered(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")
@@ -721,6 +729,7 @@ class MarketResearchTests(unittest.TestCase):
             any(item.key == "selected_broker" for item in app.selectbox)
         )
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_connected_account_context_is_available_only_in_home_tab(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")
@@ -873,6 +882,7 @@ _render_ai_provider_configurations("delete-test-user")
         self.assertEqual(persisted_preferences["ai_provider_configs"], [])
         self.assertNotIn("OpenAI", persisted_preferences["ai_models"])
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_workspace_names_are_not_repeated_as_large_page_titles(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")
@@ -892,6 +902,7 @@ _render_ai_provider_configurations("delete-test-user")
             )
         )
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_disconnected_equities_workspace_shows_scanner(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")
@@ -916,6 +927,7 @@ _render_ai_provider_configurations("delete-test-user")
             any(widget.label == "Choose which stocks to scan" for widget in app.selectbox)
         )
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_equities_workspace_has_no_equities_or_equity_analysis_headings(self):
         app = AppTest.from_file(
             str(Path(__file__).resolve().parents[1] / "app.py")

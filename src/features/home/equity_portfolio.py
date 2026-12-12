@@ -83,6 +83,33 @@ def _action(source: Mapping[str, Any], payload: Mapping[str, Any], positive: int
     return "WATCH"
 
 
+def home_rebalance_add_budget(
+    total_portfolio_value: float,
+    available_cash: float,
+    add_recommendation_count: int,
+) -> float:
+    """Split the existing cash/5%-of-portfolio cap across ADD recommendations."""
+    cash = max(0.0, available_cash)
+    add_budget = min(cash, total_portfolio_value * 0.05)
+    return add_budget / add_recommendation_count if add_recommendation_count else 0.0
+
+
+def home_rebalance_order_quantity(
+    action: str,
+    holding_quantity: int,
+    price: float,
+    per_add_budget: float,
+) -> int:
+    """Return the signed whole-share quantity used by Home rebalance suggestions."""
+    if action == "ADD":
+        order_quantity = int(per_add_budget // price) if price > 0 else 0
+        return order_quantity
+    order_quantity = (
+        max(1, int(holding_quantity * 0.25)) if holding_quantity else 0
+    )
+    return -min(order_quantity, holding_quantity)
+
+
 def holding_research_metrics(
     holding: Mapping[str, Any],
     feature: Mapping[str, Any] | None,

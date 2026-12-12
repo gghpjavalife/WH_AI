@@ -17,9 +17,12 @@ from ..analysis.holdings import render_stock_holdings_table
 from ..analysis.stock_context import holding_identity
 from ..equities.workspace import build_equity_holdings_display
 from ..portfolio.metrics import calculate_allocation
+from ..portfolio.positions import build_trading_position_metrics
 from ..shared.performance import style_returns
 from .equity_portfolio import (
     build_portfolio_ai_payload,
+    home_rebalance_add_budget,
+    home_rebalance_order_quantity,
     holding_research_metrics,
     portfolio_payload_hash,
 )
@@ -144,9 +147,11 @@ def _add_suggested_rebalance_orders(
         if isinstance(item, dict) and item.get("action") == "ADD"
     ]
     total_value = float(payload.get("total_portfolio_value") or 0)
-    cash = max(0.0, float(payload.get("available_cash") or 0))
-    add_budget = min(cash, total_value * 0.05)
-    per_add_budget = add_budget / len(adds) if adds else 0
+    per_add_budget = home_rebalance_add_budget(
+        total_value,
+        float(payload.get("available_cash") or 0),
+        len(adds),
+    )
     existing = {
         str(item.get("id") or "").upper()
         for item in cart
@@ -166,12 +171,12 @@ def _add_suggested_rebalance_orders(
         broker_position = position.get("broker_position", {})
         quantity = int(abs(float(broker_position.get("qty") or 0)))
         price = float(broker_position.get("ltp") or 0)
-        if action["action"] == "ADD":
-            order_quantity = int(per_add_budget // price) if price > 0 else 0
-            signed_quantity = order_quantity
-        else:
-            order_quantity = max(1, int(quantity * 0.25)) if quantity else 0
-            signed_quantity = -min(order_quantity, quantity)
+        signed_quantity = home_rebalance_order_quantity(
+            action["action"],
+            quantity,
+            price,
+            per_add_budget,
+        )
         if signed_quantity == 0:
             skipped += 1
             continue
@@ -663,29 +668,9 @@ def _render_home_holdings_content(
             if trading_positions.empty:
                 st.info("The broker returned no open trading positions.")
             else:
-                trading_display = trading_positions.copy()
-                trading_display["Gross_Exposure"] = (
-                    trading_display["Qty"].abs() * trading_display["LTP"]
-                )
-                trading_display["P&L"] = trading_display["Qty"] * (
-                    trading_display["LTP"] - trading_display["Avg_Price"]
-                )
-                investment = (
-                    trading_display["Qty"].abs() * trading_display["Avg_Price"]
-                )
-                trading_display["Returns_%"] = (
-                    trading_display["P&L"]
-                    .div(investment.where(investment.ne(0)))
-                    .fillna(0.0)
-                    * 100
-                )
-                trading_display["Allocation_%"] = (
-                    trading_display["Gross_Exposure"]
-                    .div(total_investments)
-                    .fillna(0.0)
-                    * 100
-                    if total_investments > 0
-                    else 0.0
+                trading_display = build_trading_position_metrics(
+                    trading_positions,
+                    total_investments,
                 )
                 broker = str(st.session_state.get("broker_name") or "")
                 stock_mask = pd.Series(

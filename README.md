@@ -606,11 +606,18 @@ Optional server-side integration settings are:
 | `RESEND_API_KEY`, `RESEND_SENDER` | Default Resend sender for email delivery; sender/domain must be verified with Resend. |
 | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_SENDER` | Optional server-side WhatsApp delivery configuration; each recipient comes from the signed-in user's profile. |
 | `WEALTH_HOME_REQUIRE_LOGIN` | Set to `true` to require OIDC sign-in. |
+| `DYNAMIC_BROKER_ALLOWED_HOSTS` | Comma-separated operator allow-list of hostnames for optional custom read-only broker APIs. |
 
 These settings can be environment variables on Render or Hugging Face Spaces,
-or top-level values in Streamlit secrets. Broker credentials are configured
-only for the four supported built-in integrations: Upstox, Zerodha, Angel One,
-and Dhan.
+or top-level values in Streamlit secrets. The four built-in broker integrations
+are Upstox, Zerodha, Angel One, and Dhan. An optional **Custom read-only API**
+profile can also read account balance, positions, holdings, and (when configured)
+profile/live-price data. Its base URL must use HTTPS and a hostname explicitly
+allow-listed by the operator in `DYNAMIC_BROKER_ALLOWED_HOSTS`; clients cannot
+select arbitrary hosts. The adapter sends GET requests only, disables redirects,
+and does not support live order placement. The bearer token is entered for the
+active session and is not a shared server credential. This adapter does not
+provide OAuth or verified ATR candle data.
 
 Streamlit browser sessions store user settings and short-lived broker OAuth
 callback state in IndexedDB. Confidential settings and OAuth callback context

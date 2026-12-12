@@ -1,14 +1,17 @@
 import unittest
 import hashlib
+import ipaddress
 import secrets
+import socket
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
-from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from features.mutual_funds.validation import validate_mutual_funds
@@ -173,6 +176,7 @@ class PortfolioFeatureTests(unittest.TestCase):
             "linear-gradient(135deg,#22c55e 0%,#15803d 100%)", button_css
         )
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_broker_login_forms_show_missing_credentials_for_all_builtins(self):
         cases = (
             (
@@ -258,6 +262,7 @@ class PortfolioFeatureTests(unittest.TestCase):
                             )
                         )
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_connect_controls_update_when_credentials_are_entered(self):
         with TemporaryDirectory() as directory:
             database_path = Path(directory) / "user-settings.sqlite3"
@@ -330,6 +335,7 @@ class PortfolioFeatureTests(unittest.TestCase):
                         self.assertFalse(button.disabled)
                         self.assertFalse(app.exception)
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_missing_broker_credentials_can_be_reviewed_and_saved_from_connection_screen(self):
         from services.user_settings import load_user_settings
 
@@ -337,7 +343,22 @@ class PortfolioFeatureTests(unittest.TestCase):
             database_path = Path(directory) / "user-settings.sqlite3"
             with patch(
                 "services.user_settings.settings",
-                replace(settings, oauth_database_path=str(database_path)),
+                replace(
+                    secure_database.settings,
+                    oauth_database_path=str(database_path),
+                ),
+            ), patch("storage.factory.is_browser_runtime", return_value=False), patch(
+                "storage.factory.runtime_settings",
+                replace(
+                    secure_database.settings,
+                    oauth_database_path=str(database_path),
+                ),
+            ), patch(
+                "application.dashboard.settings",
+                replace(
+                    secure_database.settings,
+                    oauth_database_path=str(database_path),
+                ),
             ):
                 app = AppTest.from_file(
                     str(Path(__file__).resolve().parents[1] / "app.py")
@@ -412,7 +433,16 @@ render_user_settings("registry-test-user")
             database_path = Path(directory) / "settings.sqlite3"
             with patch(
                 "services.user_settings.settings",
-                replace(settings, oauth_database_path=str(database_path)),
+                replace(
+                    secure_database.settings,
+                    oauth_database_path=str(database_path),
+                ),
+            ), patch("storage.factory.is_browser_runtime", return_value=False), patch(
+                "storage.factory.runtime_settings",
+                replace(
+                    secure_database.settings,
+                    oauth_database_path=str(database_path),
+                ),
             ):
                 app = AppTest.from_string(app_source).run(timeout=20)
                 app.button(key="open_user_settings").click().run(timeout=20)
@@ -521,14 +551,121 @@ render_user_settings("registry-test-user")
                 )
                 self.assertFalse(app.exception)
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_upstox_callback_can_resume_without_original_streamlit_session(self):
         oauth_state = secrets.token_urlsafe(32)
         with TemporaryDirectory() as directory:
-            database_path = Path(directory) / "oauth.sqlite3"
-            with patch(
-                "security.oauth._database_path",
-                return_value=database_path,
+            temporary_root = Path(directory).resolve()
+            database_path = (temporary_root / "oauth.sqlite3").resolve()
+            test_settings = replace(
+                secure_database.settings,
+                oauth_database_path=str(database_path),
+            )
+            scanner_meta = {
+                "active_batch_id": "baseline-test-batch",
+                "published_at_ist": "2026-12-12 09:00:00+05:30",
+                "total_symbols": 1,
+            }
+            stage0_snapshot = {
+                "server_epoch": 1,
+                "updated_at": 1.0,
+                "universe_updated_at": 1.0,
+                "macro_updated_at": 1.0,
+                "universe": [
+                    {
+                        "symbol": "RELIANCE",
+                        "trading_symbol": "RELIANCE",
+                        "name": "Reliance Industries",
+                        "segment": "NSE_EQ",
+                        "isin": "INE002A01018",
+                        "instrument_key": "NSE_EQ|INE002A01018",
+                    }
+                ],
+                "macro": {},
+            }
+
+            def assert_loopback_address(address):
+                if not isinstance(address, tuple) or not address:
+                    return
+                host = address[0]
+                if str(host).casefold() == "localhost":
+                    return
+                try:
+                    ip_address = ipaddress.ip_address(
+                        str(host).split("%", 1)[0]
+                    )
+                except ValueError as error:
+                    blocked_connections.append(str(host))
+                    raise AssertionError(
+                        "Blocked a non-loopback connection to an unresolved host."
+                    ) from error
+                if not ip_address.is_loopback:
+                    blocked_connections.append(str(host))
+                    raise AssertionError(
+                        "Blocked a non-loopback network connection."
+                    )
+
+            original_connect = socket.socket.connect
+            original_connect_ex = socket.socket.connect_ex
+            original_getaddrinfo = socket.getaddrinfo
+            blocked_connections = []
+
+            def guarded_connect(sock, address):
+                assert_loopback_address(address)
+                return original_connect(sock, address)
+
+            def guarded_connect_ex(sock, address):
+                assert_loopback_address(address)
+                return original_connect_ex(sock, address)
+
+            def guarded_getaddrinfo(host, port, *args, **kwargs):
+                if host is None or str(host).casefold() == "localhost":
+                    return original_getaddrinfo(host, port, *args, **kwargs)
+                try:
+                    ip_address = ipaddress.ip_address(
+                        str(host).split("%", 1)[0]
+                    )
+                except ValueError as error:
+                    blocked_connections.append(str(host))
+                    raise AssertionError(
+                        "Blocked external hostname resolution."
+                    ) from error
+                if not ip_address.is_loopback:
+                    blocked_connections.append(str(host))
+                    raise AssertionError(
+                        "Blocked external hostname resolution."
+                    )
+                return original_getaddrinfo(host, port, *args, **kwargs)
+
+            with (
+                patch("security.oauth._database_path", return_value=database_path),
+                patch("storage.factory.is_browser_runtime", return_value=False),
+                patch("storage.factory.runtime_settings", test_settings),
+                patch("services.database.settings", test_settings),
+                patch("services.user_settings.settings", test_settings),
+                patch("security.oauth.settings", test_settings),
+                patch("application.dashboard.settings", test_settings),
+                patch.object(socket.socket, "connect", guarded_connect),
+                patch.object(socket.socket, "connect_ex", guarded_connect_ex),
+                patch("socket.getaddrinfo", guarded_getaddrinfo),
             ):
+                for configured_path in (
+                    secure_database.settings.oauth_database_path,
+                    user_settings_service.settings.oauth_database_path,
+                    oauth_service.settings.oauth_database_path,
+                    test_settings.oauth_database_path,
+                ):
+                    resolved_path = Path(configured_path).expanduser().resolve()
+                    self.assertTrue(
+                        resolved_path == temporary_root
+                        or temporary_root in resolved_path.parents
+                    )
+                    self.assertEqual(resolved_path, database_path)
+                self.assertFalse(database_path.exists())
+                self.assertEqual(
+                    oauth_service._database_path().resolve(),
+                    database_path,
+                )
                 create_oauth_state(
                     oauth_state,
                     {
@@ -553,68 +690,181 @@ render_user_settings("registry-test-user")
 
                     return fetch
 
-                with (
-                    patch(
-                        "brokers.factory.UpstoxAdapter.authenticate",
-                        return_value="access-token",
-                    ),
-                    patch(
-                        "brokers.factory.UpstoxAdapter.fetch_profile",
-                        return_value={"name": "Test user", "user_id": "test-user"},
-                    ),
-                    patch(
-                        "brokers.factory.UpstoxAdapter.fetch_balance",
-                        side_effect=concurrent_result(0),
-                    ),
-                    patch(
-                        "brokers.factory.UpstoxAdapter.fetch_positions",
-                        side_effect=concurrent_result(
-                            pd.DataFrame(
-                                columns=["Ticker", "Qty", "Avg_Price", "LTP"]
-                            )
-                        ),
-                    ),
-                    patch(
-                        "brokers.factory.UpstoxAdapter.fetch_holdings",
-                        side_effect=concurrent_result(
-                            pd.DataFrame(
-                                columns=["Ticker", "Qty", "Avg_Price", "LTP"]
-                            )
-                        ),
-                    ),
-                    patch(
-                        "brokers.factory.UpstoxAdapter.fetch_mutual_fund_holdings",
-                        side_effect=concurrent_result(
-                            pd.DataFrame(
-                                columns=[
-                                    "Fund",
-                                    "Folio",
-                                    "Units",
-                                    "Avg_NAV",
-                                    "Latest_NAV",
-                                ]
-                            )
-                        ),
-                    ),
-                ):
-                    app.run()
-                    successful_sync_timestamp = app.session_state.last_sync
-                    persistent_sync_status_present = any(
-                        "data loaded" in status.label for status in app.status
-                    )
-                    app.run()
-                    app.session_state["app_navigation"] = "Equities"
-                    app.run()
-                    equities_page_selected = (
-                        app.segmented_control[0].value == "Explore"
-                        and not any(
-                            button.key.startswith("workspace_refresh_")
-                            or button.key.startswith("workspace_disconnect_")
-                            for button in app.button
+                with ExitStack() as app_patches:
+                    app_patches.enter_context(
+                        patch(
+                            "brokers.factory.UpstoxAdapter.authenticate",
+                            return_value="access-token",
                         )
                     )
-                    app.session_state["app_navigation"] = "Home"
+                    app_patches.enter_context(
+                        patch(
+                            "brokers.factory.UpstoxAdapter.fetch_profile",
+                            return_value={
+                                "name": "Test user",
+                                "user_id": "test-user",
+                            },
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "brokers.factory.UpstoxAdapter.fetch_balance",
+                            side_effect=concurrent_result(0),
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "brokers.factory.UpstoxAdapter.fetch_positions",
+                            side_effect=concurrent_result(
+                                pd.DataFrame(
+                                    columns=[
+                                        "Ticker",
+                                        "Qty",
+                                        "Avg_Price",
+                                        "LTP",
+                                    ]
+                                )
+                            ),
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "brokers.factory.UpstoxAdapter.fetch_holdings",
+                            side_effect=concurrent_result(
+                                pd.DataFrame(
+                                    columns=[
+                                        "Ticker",
+                                        "Qty",
+                                        "Avg_Price",
+                                        "LTP",
+                                    ]
+                                )
+                            ),
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "brokers.factory.UpstoxAdapter.fetch_mutual_fund_holdings",
+                            side_effect=concurrent_result(
+                                pd.DataFrame(
+                                    columns=[
+                                        "Fund",
+                                        "Folio",
+                                        "Units",
+                                        "Avg_NAV",
+                                        "Latest_NAV",
+                                    ]
+                                )
+                            ),
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "application.dashboard.turso_is_configured",
+                            return_value=False,
+                        )
+                    )
+                    clear_legacy_brokers = app_patches.enter_context(
+                        patch(
+                            "application.dashboard.clear_legacy_dynamic_brokers"
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "features.home.workspace.turso_is_configured",
+                            return_value=True,
+                        )
+                    )
+                    read_home_scanner_meta = app_patches.enter_context(
+                        patch(
+                            "features.home.workspace.read_equity_scanner_meta",
+                            return_value=scanner_meta,
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "services.home_holdings_cache.turso_is_configured",
+                            return_value=False,
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "features.equities.pipeline.turso_is_configured",
+                            return_value=False,
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "features.equities.pipeline.read_equity_scanner_meta",
+                            return_value=scanner_meta,
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "features.equities.pipeline.read_stage0_cache",
+                            return_value=stage0_snapshot,
+                        )
+                    )
+                    app_patches.enter_context(
+                        patch(
+                            "features.equities.pipeline.read_equity_scanner_snapshot",
+                            return_value=None,
+                        )
+                    )
+                    read_scanner_features = app_patches.enter_context(
+                        patch(
+                            "features.equities.pipeline.read_equity_scanner_features",
+                            return_value=[],
+                        )
+                    )
+                    refresh_stage0 = app_patches.enter_context(
+                        patch(
+                            "features.equities.pipeline.request_stage0_refresh",
+                            side_effect=AssertionError(
+                                "Unexpected Stage 0 refresh during scanner rendering."
+                            ),
+                        )
+                    )
+                    scan_table = app_patches.enter_context(
+                        patch("features.equities.scan_table.show_scan_table")
+                    )
+                    turso_post = app_patches.enter_context(
+                        patch(
+                            "services.cloud._turso_post",
+                            side_effect=AssertionError(
+                                "Unexpected Turso HTTP request."
+                            ),
+                        )
+                    )
                     app.run()
+                    successful_sync_timestamp = app.session_state.last_sync
+                    successful_sync_status_present = any(
+                        "Last sync:" in caption.value for caption in app.caption
+                    )
+                    app.run()
+                    app.segmented_control[0].set_value("Explore").run(timeout=20)
+                    app.segmented_control[1].set_value("Equities").run(timeout=20)
+                    equities_page_selected = (
+                        app.segmented_control[0].value == "Explore"
+                        and app.segmented_control[1].value == "Equities"
+                        and any(
+                            widget.label == "Choose which stocks to scan"
+                            and "Pick individual stocks" in widget.options
+                            for widget in app.selectbox
+                        )
+                    )
+                    app.selectbox(key="market_equities_scan_universe").select(
+                        "Pick individual stocks"
+                    ).run(timeout=20)
+                    scanner_symbol_available = any(
+                        widget.label == "Pick individual stocks"
+                        and any(
+                            "RELIANCE" in str(option)
+                            for option in widget.options
+                        )
+                        for widget in app.multiselect
+                    )
+                    app.segmented_control[0].set_value("Portfolio").run(timeout=20)
 
         self.assertFalse(app.exception)
         self.assertEqual(app.session_state["token"], "access-token")
@@ -625,52 +875,69 @@ render_user_settings("registry-test-user")
                 for item in app.get("html")
             )
         )
-        self.assertFalse(app.sidebar.get("title"))
-        self.assertFalse(app.sidebar.get("caption"))
         self.assertEqual(
             app.session_state["app_navigation"],
             "Home",
         )
-        self.assertFalse(app.tabs)
+        self.assertEqual(
+            [tab.label.split(" · ", 1)[0] for tab in app.tabs],
+            ["Equities", "Trading", "Mutual Funds", "F&O"],
+        )
         self.assertFalse(
             any(
                 title.value == "Welcome to Wealth Home AI"
                 for title in app.title
             )
         )
+        self.assertTrue(
+            {
+                "Invested",
+                "Total portfolio",
+                "Available cash",
+                "Combined P&L",
+            }.issubset({metric.label for metric in app.metric})
+        )
         popovers = app.get("popover")
-        self.assertGreaterEqual(len(popovers), 3)
-        self.assertFalse(
+        self.assertEqual(len(popovers), 2)
+        self.assertTrue(
             any(
-                expander.label == "Share a portfolio update"
-                for expander in app.expander
+                "AI insights" in item.value
+                for item in app.markdown
             )
         )
         self.assertTrue(
-            {"Email full portfolio report", "Share summary via WhatsApp"}.issubset(
-                {button.label for button in app.button}
+            any(
+                "JEV guardrails" in item.value
+                for item in app.markdown
             )
         )
-        self.assertFalse(
-            any(
-                header.value == "Your portfolio at a glance"
-                for header in app.subheader
-            )
+        feature_popover_help = {
+            item.proto.popover.help
+            for item in popovers
+            if item.proto.HasField("popover")
+        }
+        self.assertIn(
+            "What AI insights do and when to use them.",
+            feature_popover_help,
+        )
+        self.assertIn(
+            "How the deterministic JEV checks protect app-issued buys.",
+            feature_popover_help,
         )
         self.assertIsNotNone(successful_sync_timestamp)
-        self.assertFalse(persistent_sync_status_present)
+        self.assertTrue(successful_sync_status_present)
         self.assertTrue(equities_page_selected)
+        self.assertTrue(scanner_symbol_available)
+        clear_legacy_brokers.assert_not_called()
+        read_home_scanner_meta.assert_called_with("ALL_NSE_BSE")
+        read_scanner_features.assert_not_called()
+        refresh_stage0.assert_not_called()
+        scan_table.assert_called()
+        turso_post.assert_not_called()
+        self.assertEqual(blocked_connections, [])
         self.assertTrue(any(button.key == "open_user_settings" for button in app.button))
-        self.assertFalse(
-            any(button.label == "Finish Upstox sign-in" for button in app.button)
-        )
-        self.assertFalse(
-            any(
-                "Re-enter the same developer app credentials" in info.value
-                for info in app.info
-            )
-        )
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_upstox_authorization_is_prepared_only_after_both_credentials_exist(self):
         with TemporaryDirectory() as directory:
             database_path = Path(directory) / "oauth.sqlite3"
@@ -699,6 +966,7 @@ render_user_settings("registry-test-user")
                 self.assertEqual(app.session_state["pending_broker_name"], "Upstox")
                 self.assertTrue(app.session_state["pending_login_url"])
 
+    @pytest.mark.usefixtures("app_test_isolation")
     def test_zerodha_callback_can_resume_without_original_streamlit_session(self):
         oauth_state = secrets.token_urlsafe(32)
         with TemporaryDirectory() as directory:
@@ -706,6 +974,18 @@ render_user_settings("registry-test-user")
             with patch(
                 "security.oauth._database_path",
                 return_value=database_path,
+            ), patch("storage.factory.is_browser_runtime", return_value=False), patch(
+                "storage.factory.runtime_settings",
+                replace(
+                    secure_database.settings,
+                    oauth_database_path=str(database_path),
+                ),
+            ), patch(
+                "application.dashboard.settings",
+                replace(
+                    secure_database.settings,
+                    oauth_database_path=str(database_path),
+                ),
             ):
                 create_oauth_state(
                     oauth_state,
